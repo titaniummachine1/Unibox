@@ -289,6 +289,55 @@ static bool SimWalkTick(CTFPlayer* pLocal, CTFPlayer* pFoe, int iSide, const Vec
 	return !tStorage.m_bFailed && int(vPathOut.size()) >= 2;
 }
 
+static bool SimWalkGhost(CTFPlayer* pLocal, const Vec3& vGoal, int iTicks, std::vector<Vec3>& vPathOut, Vec3& vEndOut, Vec3& vLastDirOut)
+{
+	vPathOut.clear();
+	vEndOut = {};
+	vLastDirOut = {};
+	if (!pLocal || iTicks <= 0)
+		return false;
+
+	MoveStorage tStorage = {};
+	if (!F::MoveSim.Initialize(pLocal, tStorage, false, false, false))
+		return false;
+
+	auto& mv = tStorage.m_MoveData;
+	Vec3 vHoldDir = { 1.f, 0.f, 0.f };
+	{
+		Vec3 vInit = vGoal - mv.m_vecAbsOrigin;
+		vInit.z = 0.f;
+		const float flInitL = vInit.Length2D();
+		if (flInitL >= 1.f)
+			vHoldDir = vInit * (1.f / flInitL);
+	}
+
+	for (int i = 0; i < iTicks; i++)
+	{
+		if (tStorage.m_bFailed)
+			break;
+
+		Vec3 vTo = vGoal - mv.m_vecAbsOrigin;
+		vTo.z = 0.f;
+		const float flL = vTo.Length2D();
+		const Vec3 vDir = (flL >= 1.f) ? (vTo * (1.f / flL)) : vHoldDir;
+		vHoldDir = vDir;
+		vLastDirOut = vDir;
+
+		const float flYaw = atan2f(vDir.y, vDir.x) * TRICKSTAB_RAD2DEG;
+		tStorage.m_flViewYaw = flYaw;
+		mv.m_vecViewAngles = { 0.f, flYaw, 0.f };
+		mv.m_flForwardMove = TRICKSTAB_MOVE_SPEED;
+		mv.m_flSideMove = 0.f;
+		mv.m_flUpMove = 0.f;
+
+		F::MoveSim.RunTick(tStorage, true);
+	}
+
+	vEndOut = mv.m_vecAbsOrigin;
+	vPathOut = tStorage.m_vPath;
+	return !tStorage.m_bFailed && int(vPathOut.size()) >= 2;
+}
+
 bool CAutoTrickstab::SimDir(CTFPlayer* pLocal, float flYawDeg, int iTicks, const Vec3& vLeadPos, const Vec3& vOMin, const Vec3& vOMax, const Vec3& vTMin, const Vec3& vTMax, DirResult_t& tOut)
 {
 	tOut = DirResult_t();
@@ -377,53 +426,70 @@ bool CAutoTrickstab::StabAt(const Vec3& vSimEye, const Vec3& vFoePos, float flFo
 	const float flCompDist = PLAYER_ORIGIN_COMPRESSION / 2.f;
 	const float flExtra = 2.f * flCompDist / flDist;
 
-	const Vec3 vAimAng = Math::CalcAngle(vSimEye, vTargetCenter);
-	Vec3 vOwnerF;
-	Math::AngleVectors(vAimAng, &vOwnerF);
-	vOwnerF.Normalize2D();
-
-	auto fTestYaw = [&](float flYawTest) -> bool
-	{
-		Vec3 vFoeF;
-		Math::AngleVectors({ 0.f, flYawTest, 0.f }, &vFoeF);
-		vFoeF.Normalize2D();
-		return vToTarget.Dot(vFoeF) > 0.f + 0.0031f + flExtra
-			&& vToTarget.Dot(vOwnerF) > 0.5f + flExtra
-			&& vFoeF.Dot(vOwnerF) > -0.3f + 0.0031f;
-	};
-
-	if (!(Vars::Aimbot::Melee::BackstabFlags.Value & Vars::Aimbot::Melee::BackstabFlagsEnum::AccountPing))
-	{
-		if (!fTestYaw(flFoeYaw))
-			return false;
-	}
-	else
-	{
-		if (Vars::Aimbot::Melee::BackstabFlags.Value & Vars::Aimbot::Melee::BackstabFlagsEnum::DoubleTest && !fTestYaw(flFoeYaw))
-			return false;
-		if (!fTestYaw(flFoeYaw + flFoeDeltaYaw))
-			return false;
-	}
-
 	const Vec3 vBoxMins = vFoePos + pTarget->m_vecMins();
 	const Vec3 vBoxMaxs = vFoePos + pTarget->m_vecMaxs();
-	const Vec3 vClosest = vSimEye.Clamp(vBoxMins, vBoxMaxs);
-	if ((vSimEye - vClosest).Length() > flRange)
+	const Vec3 vEpsilon = { 0.03125f, 0.03125f, 0.03125f };
+	const Vec3 vClosestExp = vSimEye.Clamp(vBoxMins - vSwingMaxs + vEpsilon, vBoxMaxs - vSwingMins - vEpsilon);
+	if ((vSimEye - vClosestExp).Length() > flRange)
 		return false;
 
-	const float flLen = (vClosest - vSimEye).Length();
-	const Vec3 vDir = (flLen > 0.001f) ? (vClosest - vSimEye) * (1.f / flLen) : Vec3(1.f, 0.f, 0.f);
+	const Vec3 vClosestBody = vSimEye.Clamp(vBoxMins, vBoxMaxs);
+	const Vec3 vAimPoints[3] = { vTargetCenter, vClosestBody, vClosestExp };
 
-	CTraceFilterHitscan filter(pLocal);
-	CGameTrace trace = {};
-	SDK::TraceHull(vSimEye, vSimEye + vDir * flRange, {}, {}, MASK_SOLID, &filter, &trace);
-	if (trace.fraction < 1.f && trace.m_pEnt != pTarget)
+	auto fTestAim = [&](const Vec3& vAimPos) -> bool
 	{
-		SDK::TraceHull(vSimEye, vSimEye + vDir * flRange, vSwingMins, vSwingMaxs, MASK_SOLID, &filter, &trace);
-		if (trace.m_pEnt != pTarget)
-			return false;
-	}
-	return true;
+		const Vec3 vAimAng = Math::CalcAngle(vSimEye, vAimPos);
+		Vec3 vOwnerF;
+		Math::AngleVectors(vAimAng, &vOwnerF);
+		vOwnerF.Normalize2D();
+
+		auto fTestYaw = [&](float flYawTest) -> bool
+		{
+			Vec3 vFoeF;
+			Math::AngleVectors({ 0.f, flYawTest, 0.f }, &vFoeF);
+			vFoeF.Normalize2D();
+			return vToTarget.Dot(vFoeF) > 0.f + 0.0031f + flExtra
+				&& vToTarget.Dot(vOwnerF) > 0.5f + flExtra
+				&& vFoeF.Dot(vOwnerF) > -0.3f + 0.0031f;
+		};
+
+		if (!(Vars::Aimbot::Melee::BackstabFlags.Value & Vars::Aimbot::Melee::BackstabFlagsEnum::AccountPing))
+		{
+			if (!fTestYaw(flFoeYaw))
+				return false;
+		}
+		else
+		{
+			if (Vars::Aimbot::Melee::BackstabFlags.Value & Vars::Aimbot::Melee::BackstabFlagsEnum::DoubleTest && !fTestYaw(flFoeYaw))
+				return false;
+			if (!fTestYaw(flFoeYaw + flFoeDeltaYaw))
+				return false;
+		}
+
+		Vec3 vForward;
+		Math::AngleVectors(vAimAng, &vForward);
+		const Vec3 vTraceEnd = vSimEye + vForward * flRange;
+
+		CTraceFilterHitscan filter(pLocal);
+		CGameTrace trace = {};
+		SDK::TraceHull(vSimEye, vTraceEnd, {}, {}, MASK_SOLID, &filter, &trace);
+		if (trace.fraction < 1.f && trace.m_pEnt != pTarget)
+		{
+			SDK::TraceHull(vSimEye, vTraceEnd, vSwingMins, vSwingMaxs, MASK_SOLID, &filter, &trace);
+			if (trace.fraction < 1.f && trace.m_pEnt != pTarget)
+				return false;
+		}
+		return true;
+	};
+
+	const bool bCenterClose = (vSimEye - vClosestBody).Length() <= flRange;
+	if (bCenterClose && fTestAim(vAimPoints[0]))
+		return true;
+	if (vClosestBody != vTargetCenter && (vSimEye - vClosestBody).Length() <= flRange && fTestAim(vAimPoints[1]))
+		return true;
+	if (vClosestExp != vClosestBody && fTestAim(vAimPoints[2]))
+		return true;
+	return false;
 }
 
 static bool TrickstabSegBlocked(const Vec3& vA, const Vec3& vB, const Vec3& vMin, const Vec3& vMax)
@@ -755,7 +821,9 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 				}
 			}
 
-			if ((vMyPos - vLead).Length2D() > flMaxReach)
+			const Vec3 vEyeInit = vMyPos + pLocal->m_vecViewOffset();
+			const Vec3 vLeadExpClosest = vEyeInit.Clamp(vLead + pTarget->m_vecMins() - vSwingMaxs, vLead + pTarget->m_vecMaxs() - vSwingMins);
+			if ((vEyeInit - vLeadExpClosest).Length() > flWarpReach + flRange + 2.f && (vMyPos - vLead).Length2D() > flMaxReach)
 				continue;
 
 			struct RecWalk_t { Vec3 vPos, vEye; float flYaw; };
@@ -801,12 +869,31 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 					Math::AngleVectors({ 0.f, flWalkYaw, 0.f }, &vBF);
 					vBF.Normalize2D();
 					const Vec3 vSpotH = vLead + Vec3(-vBF.x, -vBF.y, 0.f) * (vOMax.x + vTMax.x + TRICKSTAB_MINK_PAD + 1.f);
-					Vec3 vToMeH = vMyPos - vLead;
-					vToMeH.z = 0.f;
-					const float flToMeHL = vToMeH.Length2D();
-					const bool bBehindH = flToMeHL < 1.f || (vToMeH * (1.f / flToMeHL)).Dot(vBF) < -0.3f;
-					if (!bBehindH && (vMyPos - vSpotH).Length2D() > float(iTicks) * TRICKSTAB_MOVE_SPEED * TICK_INTERVAL + 120.f + flRange + flHull)
-						continue;
+
+					const int iGhostBudgetTicks = (iBestTickG < INT_MAX) ? std::min(iTicks, iBestTickG + 1) : iTicks;
+					const float flMaxGhostWalk = float(std::max(iGhostBudgetTicks - 1, 0)) * SDK::MaxSpeed(pLocal) * TICK_INTERVAL;
+
+					// Signed distance in front of the ghost's facing plane (positive = in front of ghost).
+					const Vec3 vDelta2D = { vMyPos.x - vLead.x, vMyPos.y - vLead.y, 0.f };
+					const float flFrontDepth = vDelta2D.Dot(vBF);
+					if (flFrontDepth >= 0.f)
+					{
+						// Ghost isn't facing away: dash must strictly exceed front depth to cross behind him.
+						if (flMaxGhostWalk <= flFrontDepth + 1.f)
+							continue;
+						const float flMaxGhostKnife = flRange + flHull * 1.7320508f + 4.f;
+						if ((vMyPos - vSpotH).Length2D() > flMaxGhostWalk + flMaxGhostKnife)
+							continue;
+					}
+					else
+					{
+						// Already behind ghost: exact 3D expanded 36x36 swing-AABB closest-point reach check.
+						const Vec3 vEyeNow = vMyPos + pLocal->m_vecViewOffset();
+						const Vec3 vExpClosest = vEyeNow.Clamp(vLead + vTMin - vSwingMaxs, vLead + vTMax - vSwingMins);
+						if ((vEyeNow - vExpClosest).Length() > flMaxGhostWalk + flRange + 2.f)
+							continue;
+					}
+
 					const Vec3 vLiveH = pTarget->m_vecOrigin();
 					if (TrickstabSegBlocked(vMyPos, vSpotH, vLiveH + (vTMin - vOMax), vLiveH + (vTMax - vOMin)))
 						continue;
@@ -865,7 +952,10 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 					const Vec3 vFarC = t.bCenter ? vCorners[0] : vCorners[t.iCorner ^ 3];
 					DirResult_t& r = aRes[iDirs];
 
-					if (!SimWalkTick(pLocal, pTarget, iSide, vBackOff, vFarC, iHor, vFoePath, flWalkYaw, flFoeYawLive, !bHist, bHist, vOMin, vOMax, vTMin, vTMax, r.vPath, r.vEnd, r.vDir) || r.vPath.empty())
+					const bool bWalkOk = bHist
+						? SimWalkGhost(pLocal, vLead + vBackOff, iHor, r.vPath, r.vEnd, r.vDir)
+						: SimWalkTick(pLocal, pTarget, iSide, vBackOff, vFarC, iHor, vFoePath, flWalkYaw, flFoeYawLive, true, false, vOMin, vOMax, vTMin, vTMax, r.vPath, r.vEnd, r.vDir);
+					if (!bWalkOk || r.vPath.empty())
 						continue;
 
 					r.flScore = ScorePath(pLocal, pTarget, r.vPath, vFoePath, vLead, vLeadEye, flWalkYaw, flFoeDeltaYaw, flRange, vSwingMins, vSwingMaxs, r.vHitPos, r.vHitEye, r.vHitFoe, r.iHitTick, r.iHitCount, r.vHits);
