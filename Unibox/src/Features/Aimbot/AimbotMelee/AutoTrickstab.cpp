@@ -883,8 +883,28 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 					vBF.Normalize2D();
 					const Vec3 vSpotH = vLead + Vec3(-vBF.x, -vBF.y, 0.f) * (vOMax.x + vTMax.x + TRICKSTAB_MINK_PAD + 1.f);
 
+					const Vec3 vLiveH = pTarget->m_vecOrigin();
+					const Vec3 vLiveMin = vLiveH + vTMin;
+					const Vec3 vLiveMax = vLiveH + vTMax;
+					if (vMyPos.z < vLiveMax.z - vOMin.z && vMyPos.z > vLiveMin.z - vOMax.z)
+					{
+						const float flSepX = (vMyPos.x < vLiveMin.x) ? (vLiveMin.x - vMyPos.x) : ((vMyPos.x > vLiveMax.x) ? (vMyPos.x - vLiveMax.x) : 0.f);
+						const float flSepY = (vMyPos.y < vLiveMin.y) ? (vLiveMin.y - vMyPos.y) : ((vMyPos.y > vLiveMax.y) ? (vMyPos.y - vLiveMax.y) : 0.f);
+						if (flSepX >= flSepY && flSepX > 0.f)
+						{
+							if (vMyPos.x < vLiveMin.x ? (vLead.x + vTMin.x >= vLiveMin.x) : (vLead.x + vTMax.x <= vLiveMax.x))
+								continue;
+						}
+						else if (flSepY > 0.f)
+						{
+							if (vMyPos.y < vLiveMin.y ? (vLead.y + vTMin.y >= vLiveMin.y) : (vLead.y + vTMax.y <= vLiveMax.y))
+								continue;
+						}
+					}
+
 					const int iGhostBudgetTicks = (iBestTickG < INT_MAX) ? std::min(iTicks, iBestTickG + 1) : iTicks;
 					const float flMaxGhostWalk = float(std::max(iGhostBudgetTicks - 1, 0)) * SDK::MaxSpeed(pLocal) * TICK_INTERVAL;
+					const float flMaxGhostKnife = flRange + vSwingMaxs.Length() + 4.f;
 
 					// Signed distance in front of the ghost's facing plane (positive = in front of ghost).
 					const Vec3 vDelta2D = { vMyPos.x - vLead.x, vMyPos.y - vLead.y, 0.f };
@@ -894,20 +914,18 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 						// Ghost isn't facing away: dash must strictly exceed front depth to cross behind him.
 						if (flMaxGhostWalk <= flFrontDepth + 1.f)
 							continue;
-						const float flMaxGhostKnife = flRange + flHull * 1.7320508f + 4.f;
 						if ((vMyPos - vSpotH).Length2D() > flMaxGhostWalk + flMaxGhostKnife)
 							continue;
 					}
 					else
 					{
-						// Already behind ghost: exact 3D expanded 36x36 swing-AABB closest-point reach check.
+						// Already behind ghost: exact 3D expanded dynamic swing-AABB closest-point reach check.
 						const Vec3 vEyeNow = vMyPos + pLocal->m_vecViewOffset();
 						const Vec3 vExpClosest = vEyeNow.Clamp(vLead + vTMin - vSwingMaxs, vLead + vTMax - vSwingMins);
 						if ((vEyeNow - vExpClosest).Length() > flMaxGhostWalk + flRange + 2.f)
 							continue;
 					}
 
-					const Vec3 vLiveH = pTarget->m_vecOrigin();
 					if (TrickstabSegBlocked(vMyPos, vSpotH, vLiveH + (vTMin - vOMax), vLiveH + (vTMax - vOMin)))
 						continue;
 				}
