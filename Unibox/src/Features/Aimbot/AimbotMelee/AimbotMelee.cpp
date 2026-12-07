@@ -803,18 +803,27 @@ static bool WarpHitAt(const Vec3& vEye, CTFPlayer* pTarget, const Vec3& vFeet,
 	pTarget->m_vecMins() = vMin + PLAYER_ORIGIN_COMPRESSION;
 	pTarget->m_vecMaxs() = vMax - PLAYER_ORIGIN_COMPRESSION;
 
+	const Vec3 vEpsilon = { 0.03125f, 0.03125f, 0.03125f };
 	const Vec3 vClamp = vEye.Clamp(vFeet + vMin, vFeet + vMax);
-	Vec3 vForward; Math::AngleVectors(Math::CalcAngle(vEye, vClamp), &vForward);
-	const Vec3 vTraceEnd = vEye + vForward * flRange;
+	const Vec3 vExpClamp = vEye.Clamp(vFeet + vMin - vSwingMaxs + vEpsilon, vFeet + vMax - vSwingMins - vEpsilon);
+	const Vec3 vTestPoints[2] = { vClamp, vExpClamp };
+	const int nTestPoints = (vExpClamp != vClamp) ? 2 : 1;
 
+	bool bHit = false;
 	CGameTrace trace = {};
 	CTraceFilterHitscan filter(pLocal);
-	SDK::TraceHull(vEye, vTraceEnd, {}, {}, MASK_SOLID, &filter, &trace);
-	bool bHit = trace.m_pEnt == pTarget;
-	if (!bHit)
+	for (int i = 0; i < nTestPoints && !bHit; i++)
 	{
-		SDK::TraceHull(vEye, vTraceEnd, vSwingMins, vSwingMaxs, MASK_SOLID, &filter, &trace);
+		Vec3 vForward; Math::AngleVectors(Math::CalcAngle(vEye, vTestPoints[i]), &vForward);
+		const Vec3 vTraceEnd = vEye + vForward * flRange;
+
+		SDK::TraceHull(vEye, vTraceEnd, {}, {}, MASK_SOLID, &filter, &trace);
 		bHit = trace.m_pEnt == pTarget;
+		if (!bHit)
+		{
+			SDK::TraceHull(vEye, vTraceEnd, vSwingMins, vSwingMaxs, MASK_SOLID, &filter, &trace);
+			bHit = trace.m_pEnt == pTarget;
+		}
 	}
 
 	pTarget->SetAbsOrigin(vRestoreOrigin);
