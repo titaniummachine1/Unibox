@@ -27,6 +27,15 @@ private:
 	int m_iSimulatedTicks = 0;
 	int m_iDoubletapTicks = 0;
 
+	enum class ChargeState { Idle, Tracking, Aim };
+	ChargeState m_eChargeState = ChargeState::Idle;
+	int m_iChargeTicks = 0;
+	int m_iChargeTarget = -1;
+	bool m_bChargeFired = false;
+	Vec3 m_vChargeAim = {};
+	float m_flLastSmackTime = -1.f;
+	int m_iLastSmackTicks = 0;
+
 	std::unordered_map<int, std::deque<TickRecord>> m_mRecordMap;
 	std::unordered_map<int, std::vector<Vec3>> m_mPaths;
 
@@ -34,6 +43,12 @@ public:
 	void Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd);
 
 	void BacktrackToCrosshair(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd);
+
+	bool m_bFiringSolution = false;
+	float m_flPressRange = 0.f;
+	bool m_bAimbotSwing = false;
+
+	bool IsChargeBusy() const { return m_eChargeState != ChargeState::Idle; }
 };
 
 ADD_FEATURE(CAimbotMelee, AimbotMelee);

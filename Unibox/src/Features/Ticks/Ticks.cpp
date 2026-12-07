@@ -4,6 +4,7 @@
 #include "../PacketManip/AntiAim/AntiAim.h"
 #include "../EnginePrediction/EnginePrediction.h"
 #include "../Aimbot/AutoRocketJump/AutoRocketJump.h"
+#include "../Aimbot/AimbotMelee/AimbotMelee.h"
 #include "../AntiCheatCompatibility/AntiCheatCompatibility.h"
 #include "../Backtrack/Backtrack.h"
 #include "../Createmove/Createmove.h"
@@ -314,6 +315,8 @@ void CTicks::Warp()
 	m_bWarp = false;
 	if (!m_bFinalTick || !CanSendMove(true))
 		return;
+	if (G::PrimaryWeaponType == EWeaponType::MELEE && F::AimbotMelee.IsChargeBusy())
+		return;
 	if (!Vars::Doubletap::Warp.Value && !ShouldPeekWarp()
 		|| !m_iShiftedTicks || m_bDoubletap || m_bRecharge)
 		return;
@@ -335,11 +338,16 @@ void CTicks::Doubletap(CTFPlayer* pLocal, CUserCmd* pCmd)
 	if (!Vars::Doubletap::Doubletap.Value
 		|| m_iWait || m_bWarp || m_bRecharge)
 		return;
-
-	if (!CanShift(H::Entities.GetWeapon()))
+	if (G::PrimaryWeaponType == EWeaponType::MELEE && F::AimbotMelee.IsChargeBusy())
 		return;
 
-	bool bAttacking = G::PrimaryWeaponType == EWeaponType::MELEE ? pCmd->buttons & IN_ATTACK : G::Attacking;
+	auto pWeapon = H::Entities.GetWeapon();
+	if (!CanShift(pWeapon))
+		return;
+
+	bool bAttacking = G::PrimaryWeaponType == EWeaponType::MELEE
+		? (pCmd->buttons & IN_ATTACK) && F::AimbotMelee.m_bFiringSolution && pWeapon && pWeapon->m_flSmackTime() < 0.f
+		: G::Attacking;
 	if (!G::CanPrimaryAttack && !G::Reloading || !bAttacking && !m_bDoubletap || F::AutoRocketJump.IsRunning())
 		return;
 
@@ -347,7 +355,7 @@ void CTicks::Doubletap(CTFPlayer* pLocal, CUserCmd* pCmd)
 	const int iShift = std::min(Vars::Doubletap::TickLimit.Value, std::max(std::min(m_iMaxUsrCmdProcessTicks, MAX_COMMANDS) - I::ClientState->chokedcommands, 0));
 	m_iShiftedGoal = std::max(m_iShiftedTicks - iShift + 1, 0);
 	if (Vars::Doubletap::AntiWarp.Value)
-		m_bAntiWarp = pLocal->m_hGroundEntity();
+		m_bAntiWarp = pLocal->m_hGroundEntity() && !pLocal->InCond(TF_COND_SHIELD_CHARGE);
 }
 
 static Vec3 s_vVelocity = {};
@@ -721,7 +729,8 @@ void CTicks::ManagePacket(CUserCmd* pCmd)
 void CTicks::Start(CTFPlayer* pLocal, CUserCmd* pCmd)
 {
 	Vec2 vOriginalMove; int iOriginalButtons;
-	if (m_bPredictAntiwarp = m_bAntiWarp || GetTicks(H::Entities.GetWeapon()) && Vars::Doubletap::AntiWarp.Value && pLocal->m_hGroundEntity())
+	const bool bChargingNow = pLocal->InCond(TF_COND_SHIELD_CHARGE);
+	if (m_bPredictAntiwarp = !bChargingNow && (m_bAntiWarp || GetTicks(H::Entities.GetWeapon()) && Vars::Doubletap::AntiWarp.Value && pLocal->m_hGroundEntity()))
 	{
 		vOriginalMove = { pCmd->forwardmove, pCmd->sidemove };
 		iOriginalButtons = pCmd->buttons;
