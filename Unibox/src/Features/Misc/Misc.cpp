@@ -1,4 +1,5 @@
 #include "Misc.h"
+#include "../Aimbot/AimbotMelee/AutoTrickstab.h"
 #include "../../Utils/Profiler/Profiler.h"
 #include "../Configs/Configs.h"
 #include "AutoItem/AutoItem.h"
@@ -1229,6 +1230,8 @@ void CMisc::TauntKartControl(CTFPlayer* pLocal, CUserCmd* pCmd)
 
 void CMisc::FastMovement(CTFPlayer* pLocal, CUserCmd* pCmd)
 {
+	if (F::AutoTrickstab.IsCommitting())
+		return;
 	static float flChargeGuard = 0.f;
 	if (pLocal->m_bShieldEquipped() && pCmd->buttons & (IN_ATTACK2 | IN_ATTACK3) && pLocal->m_flChargeMeter() >= 100.f)
 		flChargeGuard = I::GlobalVars->realtime + F::Backtrack.GetReal() + 0.25f;

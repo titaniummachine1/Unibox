@@ -4,6 +4,7 @@
 #include "AimbotHitscan/AimbotHitscan.h"
 #include "AimbotProjectile/AimbotProjectile.h"
 #include "AimbotMelee/AimbotMelee.h"
+#include "AimbotMelee/AutoTrickstab.h"
 #include "AutoDetonate/AutoDetonate.h"
 #include "AutoAirblast/AutoAirblast.h"
 #include "AutoHeal/AutoHeal.h"
@@ -80,7 +81,13 @@ void CAimbot::RunAimbot(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCm
 	{
 	case EWeaponType::HITSCAN: { PERF_SCOPE("Aimbot.Hitscan"); F::AimbotHitscan.Run(pLocal, pWeapon, pCmd); break; }
 	case EWeaponType::PROJECTILE: { PERF_SCOPE("Aimbot.Projectile"); F::AimbotProjectile.Run(pLocal, pWeapon, pCmd); break; }
-	case EWeaponType::MELEE: { PERF_SCOPE("Aimbot.Melee"); F::AimbotMelee.Run(pLocal, pWeapon, pCmd); break; }
+	case EWeaponType::MELEE:
+	{
+		PERF_SCOPE("Aimbot.Melee");
+		F::AutoTrickstab.Run(pLocal, pWeapon, pCmd);
+		F::AimbotMelee.Run(pLocal, pWeapon, pCmd);
+		break;
+	}
 	}
 
 	if (m_bRunningSecondary)

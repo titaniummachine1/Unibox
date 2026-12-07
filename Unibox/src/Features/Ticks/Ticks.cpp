@@ -1,4 +1,5 @@
 #include "Ticks.h"
+#include "../Aimbot/AimbotMelee/AutoTrickstab.h"
 #include "../../Utils/Profiler/Profiler.h"
 
 #include "../PacketManip/AntiAim/AntiAim.h"
@@ -333,7 +334,7 @@ void CTicks::Doubletap(CTFPlayer* pLocal, CUserCmd* pCmd)
 	if (!m_bFinalTick || !CanSendMove(true))
 		return;
 	if (!Vars::Doubletap::Doubletap.Value
-		|| m_iWait || m_bWarp || m_bRecharge)
+		|| m_iWait || m_bWarp || m_bRecharge || F::AutoTrickstab.IsCommitting())
 		return;
 
 	if (!CanShift(H::Entities.GetWeapon()))
@@ -506,7 +507,7 @@ void CTicks::MoveFunc(float accumulated_extra_samples, bool bFinalTick)
 			G::SendPacket = false;
 		else if (I::ClientState->chokedcommands >= std::min(m_iMaxUsrCmdProcessTicks, MAX_COMMANDS) - 1)
 			G::SendPacket = true;
-		else if (m_bDoubletap || m_bWarp && G::Attacking != 1)
+		else if (m_bDoubletap || m_bWarp && (G::Attacking != 1 || F::AutoTrickstab.IsCommitting()))
 			G::SendPacket = bFinalTick && m_iShiftedTicks == m_iShiftedGoal;
 
 		if (I::DemoRecorder->IsRecording())
@@ -677,7 +678,7 @@ void CTicks::CreateMove(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCm
 		const int iShift = std::min(Vars::Doubletap::WarpRate.Value, std::max(std::min(m_iMaxUsrCmdProcessTicks, MAX_COMMANDS) - I::ClientState->chokedcommands, 0));
 		m_iShiftedGoal = std::max(m_iShiftedTicks - iShift + 1, 0);
 	}
-	else if (m_bWarp && !Vars::Doubletap::Warp.Value && !bPeekWarp)
+	else if (m_bWarp && !Vars::Doubletap::Warp.Value && !bPeekWarp && !F::AutoTrickstab.IsCommitting())
 		m_iShiftedGoal = m_iShiftedTicks;
 	AntiWarp(pLocal, pCmd);
 	ManagePacket(pCmd);

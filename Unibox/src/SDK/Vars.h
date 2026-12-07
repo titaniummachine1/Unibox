@@ -506,6 +506,12 @@ NAMESPACE_BEGIN(Vars)
 			CVar(IgnoreRazorback, "Ignore razorback", false);
 			CVar(SwingPrediction, "Swing prediction", true);
 			CVar(WhipTeam, "Whip team", false);
+			CVar(AutoTrickstab, "Auto trickstab", false);
+			CVar(TrickstabAssist, "Trickstab assist", false);
+			CVarEnum(TrickstabSide, "Trickstab side", 0, NONE, nullptr,
+				VA_LIST("Automatic", "Manual"),
+				Automatic, Manual);
+			CVar(TrickstabDraw, "Trickstab draw", false, NOSAVE | DEBUGVAR);
 
 			CVar(SwingTicks, "Swing ticks", 13, NOSAVE | DEBUGVAR | SLIDER_MIN, 0, 14);
 			CVar(SwingPredictLag, "Swing predict lag", true, NOSAVE | DEBUGVAR);
