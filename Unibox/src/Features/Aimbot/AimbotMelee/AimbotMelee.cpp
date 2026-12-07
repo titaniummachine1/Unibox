@@ -574,17 +574,21 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	for (auto pRecord : vRecords)
 	{
 		const Vec3 vBoxMins = pRecord->m_vOrigin + pRecord->m_vMins, vBoxMaxs = pRecord->m_vOrigin + pRecord->m_vMaxs;
-		Vec3 vPoints[2] = { m_vEyePos.Clamp(vBoxMins, vBoxMaxs), {} };
+		const Vec3 vBodyClosest = m_vEyePos.Clamp(vBoxMins, vBoxMaxs);
+		const Vec3 vEpsilon = { 0.03125f, 0.03125f, 0.03125f };
+		const Vec3 vExpClosest = m_vEyePos.Clamp(vBoxMins - vSwingMaxs + vEpsilon, vBoxMaxs - vSwingMins - vEpsilon);
+
+		Vec3 vPoints[3] = { vBodyClosest, {}, {} };
 		int iPoints = 1;
 		if (bBackstab)
-			vPoints[0].x = pRecord->m_vOrigin.x, vPoints[0].y = pRecord->m_vOrigin.y;
-		else
 		{
-			const Vec3 vEpsilon = { 0.03125f, 0.03125f, 0.03125f };
-			vPoints[1] = m_vEyePos.Clamp(vBoxMins - vSwingMaxs + vEpsilon, vBoxMaxs - vSwingMins - vEpsilon);
-			if (vPoints[1] != vPoints[0])
-				iPoints = 2;
+			vPoints[0].x = pRecord->m_vOrigin.x;
+			vPoints[0].y = pRecord->m_vOrigin.y;
+			if (vBodyClosest != vPoints[0])
+				vPoints[iPoints++] = vBodyClosest;
 		}
+		if (vExpClosest != vPoints[0] && (iPoints < 2 || vExpClosest != vPoints[1]))
+			vPoints[iPoints++] = vExpClosest;
 
 		Vec3 vRestoreOrigin = tTarget.m_pEntity->GetAbsOrigin();
 		Vec3 vRestoreMins = tTarget.m_pEntity->m_vecMins();
