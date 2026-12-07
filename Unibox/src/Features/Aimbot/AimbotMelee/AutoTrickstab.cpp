@@ -888,16 +888,16 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 					const Vec3 vLiveMax = vLiveH + vTMax;
 					if (vMyPos.z < vLiveMax.z - vOMin.z && vMyPos.z > vLiveMin.z - vOMax.z)
 					{
-						const float flSepX = (vMyPos.x < vLiveMin.x) ? (vLiveMin.x - vMyPos.x) : ((vMyPos.x > vLiveMax.x) ? (vMyPos.x - vLiveMax.x) : 0.f);
-						const float flSepY = (vMyPos.y < vLiveMin.y) ? (vLiveMin.y - vMyPos.y) : ((vMyPos.y > vLiveMax.y) ? (vMyPos.y - vLiveMax.y) : 0.f);
-						const bool bInX = flSepX > 0.f;
-						const bool bInY = flSepY > 0.f;
-						const bool bBehindX = bInX && (vMyPos.x < vLiveMin.x ? (vLead.x + vTMin.x >= vLiveMin.x) : (vLead.x + vTMax.x <= vLiveMax.x));
-						const bool bBehindY = bInY && (vMyPos.y < vLiveMin.y ? (vLead.y + vTMin.y >= vLiveMin.y) : (vLead.y + vTMax.y <= vLiveMax.y));
-						if (bInX && bInY
+						const Vec3 vGhostClosest = vMyPos.Clamp(vLead + vTMin, vLead + vTMax);
+						const bool bWest = vMyPos.x < vLiveMin.x, bEast = vMyPos.x > vLiveMax.x;
+						const bool bSouth = vMyPos.y < vLiveMin.y, bNorth = vMyPos.y > vLiveMax.y;
+						const bool bBehindX = (bWest && vGhostClosest.x >= vLiveMin.x) || (bEast && vGhostClosest.x <= vLiveMax.x);
+						const bool bBehindY = (bSouth && vGhostClosest.y >= vLiveMin.y) || (bNorth && vGhostClosest.y <= vLiveMax.y);
+						const bool bTwoWalls = (bWest || bEast) && (bSouth || bNorth);
+						if (bTwoWalls
 							? (bBehindX && bBehindY)
-							: ((bBehindX && vLead.y + vTMax.y >= vLiveMin.y && vLead.y + vTMin.y <= vLiveMax.y)
-								|| (bBehindY && vLead.x + vTMax.x >= vLiveMin.x && vLead.x + vTMin.x <= vLiveMax.x)))
+							: ((bBehindX && vGhostClosest.y >= vLiveMin.y && vGhostClosest.y <= vLiveMax.y)
+								|| (bBehindY && vGhostClosest.x >= vLiveMin.x && vGhostClosest.x <= vLiveMax.x)))
 							continue;
 					}
 
