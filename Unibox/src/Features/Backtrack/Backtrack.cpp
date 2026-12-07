@@ -201,10 +201,13 @@ void CBacktrack::GetValidRecords(const std::vector<TickRecord*>& vRecords, std::
 
 	if (!F::AntiCheatCompatibility.Active() && flWindow)
 	{
+		const bool bAllowFuture = Vars::Backtrack::AllowFutureTicks.Value;
 		vReturn.reserve(vRecords.size());
 		for (auto pRecord : vRecords)
 		{
 			if (pRecord->m_bInvalid)
+				continue;
+			if (!bAllowFuture && pRecord->m_bHasAngles && pRecord->m_nTick > iServerTick)
 				continue;
 
 			const float flDelta = flCorrect - TICKS_TO_TIME(iServerTick - TIME_TO_TICKS(pRecord->m_flSimTime));
@@ -281,11 +284,14 @@ void CBacktrack::GetValidRecords(CBaseEntity* pEntity, std::vector<TickRecord*>&
 
 	if (!F::AntiCheatCompatibility.Active() && flWindow)
 	{
+		const bool bAllowFuture = Vars::Backtrack::AllowFutureTicks.Value;
 		vReturn.reserve(nCount);
 		for (int i = 0; i < nCount; i++)
 		{
 			auto& tRecord = pTrack->At(i);
 			if (tRecord.m_bInvalid)
+				continue;
+			if (!bAllowFuture && tRecord.m_bHasAngles && tRecord.m_nTick > iServerTick)
 				continue;
 
 			const float flDelta = flCorrect - TICKS_TO_TIME(iServerTick - TIME_TO_TICKS(tRecord.m_flSimTime));
@@ -565,12 +571,17 @@ void CBacktrack::MakeRecords(bool bBacktrackVisuals, bool bTeamBacktrackVisuals)
 		}
 
 		tCurRecord.m_flSimTime = flSimTime;
+		tCurRecord.m_nTick = TIME_TO_TICKS(flSimTime);
 		tCurRecord.m_vOrigin = pPlayer->m_vecOrigin();
 		tCurRecord.m_vMins = pPlayer->m_vecMins();
 		tCurRecord.m_vMaxs = pPlayer->m_vecMaxs();
 		tCurRecord.m_bOnShot = m_mDidShoot[pPlayer->entindex()];
 		tCurRecord.m_bInvalid = false;
+		tCurRecord.m_bHasAngles = true;
 		tCurRecord.m_vVelocity = pPlayer->m_vecVelocity();
+		tCurRecord.m_vEyePos = pPlayer->m_vecOrigin() + pPlayer->m_vecViewOffset();
+		tCurRecord.m_vEyeAngles = H::Entities.GetEyeAngles(pPlayer->entindex());
+		tCurRecord.m_vDeltaAngles = H::Entities.GetDeltaAngles(pPlayer->entindex());
 		tCurRecord.m_flModelScale = pPlayer->m_flModelScale();
 
 		bool bLagComp = false;
@@ -722,6 +733,8 @@ void CBacktrack::ResolverUpdate(CBaseEntity* pEntity)
 
 	if (bResolved)
 	{
+		tFront.m_vEyeAngles = { flPitch, flYaw, 0.f };
+		tFront.m_bHasAngles = true;
 		pPlayer->m_angEyeAnglesY() = flYaw;
 		pPlayer->m_angEyeAnglesX() = flPitch;
 		const bool bOldUpdating = G::UpdatingAnims;

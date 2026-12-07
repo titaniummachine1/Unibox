@@ -557,6 +557,7 @@ NAMESPACE_BEGIN(Vars)
 		CVar(PreferOnShot, "Prefer on shot", false);
 
 		CVar(Offset, "Offset", 0, NOSAVE | DEBUGVAR, -1, 1);
+		CVar(AllowFutureTicks, "Allow future ticks", false, NOSAVE | DEBUGVAR);
 	NAMESPACE_END(Backtrack)
 
 	NAMESPACE_BEGIN(Doubletap)
