@@ -240,6 +240,12 @@ static void AimbotWeapons()
 		FToggle(Vars::Aimbot::Melee::IgnoreRazorback);
 		FToggle(Vars::Aimbot::Melee::SwingPrediction);
 		FToggle(Vars::Aimbot::Melee::WhipTeam);
+		FToggle(Vars::Aimbot::Melee::AutoWarp);
+		PushTransparent(!Vars::Aimbot::Melee::AutoWarp.Value);
+		{
+			FDropdown(Vars::Aimbot::Melee::AutoWarpMode);
+		}
+		PopTransparent();
 	} EndSection();
 	if (Vars::Debug::Options.Value)
 	{

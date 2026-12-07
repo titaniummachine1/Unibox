@@ -17,6 +17,9 @@ private:
 
 	bool FindNearestBuildPoint(CBaseObject* pBuilding, CTFPlayer* pLocal, Vec3& vPoint);
 	bool RunSapper(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd);
+	bool SolveWarpAim(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pWeapon, const Vec3& vEye, float flRangeOverride = -1.f);
+	void ResetWarp();
+	bool RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd, const std::vector<Target_t>& vTargets);
 
 	Vec3 m_vEyePos = {};
 	float m_flRange = 0.f;
@@ -26,6 +29,16 @@ private:
 	int m_iSwingTicks = 0;
 	int m_iSimulatedTicks = 0;
 	int m_iDoubletapTicks = 0;
+	bool m_bWarpSolving = false;
+
+	bool m_bWarpCommitting = false;
+	int m_iWarpEnt = -1;
+	int m_iWarpStep = 0;
+	int m_iWarpPressAt = 0;
+	Vec3 m_vWarpDest = {};
+	Vec3 m_vWarpAim = {};
+	float m_flWarpSimTime = 0.f;
+	bool m_bWarpBacktrack = false;
 
 	std::unordered_map<int, std::deque<TickRecord>> m_mRecordMap;
 	std::unordered_map<int, std::vector<Vec3>> m_mPaths;
@@ -34,6 +47,7 @@ public:
 	void Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd);
 
 	void BacktrackToCrosshair(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd);
+	bool IsWarpActive() const { return m_bWarpCommitting; }
 };
 
 ADD_FEATURE(CAimbotMelee, AimbotMelee);

@@ -506,6 +506,10 @@ NAMESPACE_BEGIN(Vars)
 			CVar(IgnoreRazorback, "Ignore razorback", false);
 			CVar(SwingPrediction, "Swing prediction", true);
 			CVar(WhipTeam, "Whip team", false);
+			CVar(AutoWarp, "Auto warp", false);
+			CVarEnum(AutoWarpMode, "Warp mode", 0, NONE, nullptr,
+				VA_LIST("Normal", "Full"),
+				Normal, Full);
 
 			CVar(SwingTicks, "Swing ticks", 13, NOSAVE | DEBUGVAR | SLIDER_MIN, 0, 14);
 			CVar(SwingPredictLag, "Swing predict lag", true, NOSAVE | DEBUGVAR);
