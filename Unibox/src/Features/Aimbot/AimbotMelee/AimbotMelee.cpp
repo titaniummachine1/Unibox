@@ -3,6 +3,7 @@
 
 #include "../Aimbot.h"
 #include "../AutoRocketJump/AutoRocketJump.h"
+#include "../../Misc/Misc.h"
 #include "../../Simulation/MovementSimulation/MovementSimulation.h"
 #include "../../EnginePrediction/EnginePrediction.h"
 #include "../../Ticks/Ticks.h"
@@ -588,8 +589,9 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		for (int i = 0; i < iPoints && !bReturn; i++)
 		{
 			tTarget.m_vPos = vPoints[i];
-			Aim(G::CurrentUserCmd->viewangles, Math::CalcAngle(m_vEyePos, tTarget.m_vPos), tTarget.m_vAngleTo);
-			if (!F::AimbotGlobal.ShouldAimAtAngle(tTarget.m_vAngleTo))
+			Aim(G::CurrentUserCmd->viewangles, Math::CalcAngle(m_vEyePos, tTarget.m_vPos), tTarget.m_vAngleTo,
+				m_bWarpSolving ? Vars::Aimbot::General::AimTypeEnum::Silent : Vars::Aimbot::General::AimType.Value);
+			if (!m_bWarpSolving && !F::AimbotGlobal.ShouldAimAtAngle(tTarget.m_vAngleTo))
 				continue;
 			bAimable = true;
 
@@ -783,6 +785,375 @@ void CAimbotMelee::BacktrackToCrosshair(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 	pCmd->tick_count = TIME_TO_TICKS(tBest.m_flSimTime) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp());
 }
 
+bool CAimbotMelee::SolveWarpAim(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pWeapon, const Vec3& vEye, float flRangeOverride)
+{
+	m_mRecordMap.clear();
+	m_vEyePos = vEye;
+	m_flRange = flRangeOverride >= 0.f ? flRangeOverride : pWeapon->GetSwingRange();
+	m_iSimulatedTicks = m_iSwingTicks = GetSwingTime(pWeapon);
+	m_iDoubletapTicks = 0;
+	m_bWarpSolving = true;
+	const int iResult = CanHit(tTarget, pLocal, pWeapon);
+	m_bWarpSolving = false;
+	return iResult == 1;
+}
+
+void CAimbotMelee::ResetWarp()
+{
+	m_bWarpCommitting = false;
+	m_iWarpEnt = -1;
+	m_iWarpStep = 0;
+	m_iWarpPressAt = 0;
+	m_vWarpDest = {};
+	m_vWarpAim = {};
+	m_flWarpSimTime = 0.f;
+	m_bWarpBacktrack = false;
+}
+
+void CAimbotMelee::TryArmChargeReach(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd, int iTargetEnt)
+{
+	if ((pCmd->buttons & IN_ATTACK) && G::CanPrimaryAttack && pWeapon->m_flSmackTime() < 0.f
+		&& Vars::Aimbot::Melee::ChargeReach.Value
+		&& pLocal->m_iClass() == TF_CLASS_DEMOMAN
+		&& pLocal->m_flChargeMeter() >= 100.f
+		&& !pLocal->InCond(TF_COND_SHIELD_CHARGE)
+		&& m_eChargeState == ChargeState::Idle)
+	{
+		m_eChargeState = ChargeState::Tracking;
+		m_iChargeTicks = 0;
+		m_iChargeTarget = iTargetEnt;
+		m_vChargeAim = pCmd->viewangles;
+	}
+}
+
+static void PlantWarpMoveTo(CTFPlayer* pLocal, CUserCmd* pCmd, const Vec3& vDest)
+{
+	Vec3 vTo = vDest - pLocal->m_vecOrigin();
+	vTo.z = 0.f;
+	const float flDist = vTo.Length2D();
+
+	Vec3 vWish = {};
+	float flSpeed = 450.f;
+	if (flDist >= 1.f)
+		vWish = vTo * (1.f / flDist);
+	else
+	{
+		Vec3 vVel = pLocal->m_vecVelocity();
+		vVel.z = 0.f;
+		const float flVel = vVel.Length2D();
+		if (flVel < 5.f)
+		{
+			pCmd->forwardmove = 0.f;
+			pCmd->sidemove = 0.f;
+			pCmd->buttons &= ~(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
+			return;
+		}
+		vWish = vVel * (-1.f / flVel);
+		flSpeed = std::min(flVel, 450.f);
+	}
+
+	const float flYaw = DEG2RAD(pCmd->viewangles.y);
+	const float flC = cosf(flYaw), flS = sinf(flYaw);
+	const float flFwd = vWish.x * flC + vWish.y * flS;
+	const float flSide = vWish.x * flS - vWish.y * flC;
+	pCmd->forwardmove = std::clamp(flFwd * flSpeed, -450.f, 450.f);
+	pCmd->sidemove = std::clamp(flSide * flSpeed, -450.f, 450.f);
+	pCmd->buttons &= ~(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
+	if (pCmd->forwardmove > 1.f) pCmd->buttons |= IN_FORWARD;
+	else if (pCmd->forwardmove < -1.f) pCmd->buttons |= IN_BACK;
+	if (pCmd->sidemove > 1.f) pCmd->buttons |= IN_MOVERIGHT;
+	else if (pCmd->sidemove < -1.f) pCmd->buttons |= IN_MOVELEFT;
+
+	if (Vars::Misc::Movement::AutoStrafe.Value != Vars::Misc::Movement::AutoStrafeEnum::Off)
+		F::Misc.AutoStrafe(pLocal, pCmd);
+}
+
+static bool WarpHitAt(const Vec3& vEye, CTFPlayer* pTarget, const Vec3& vFeet,
+	const Vec3& vMin, const Vec3& vMax, float flRange, const Vec3& vSwingMins,
+	const Vec3& vSwingMaxs, CTFPlayer* pLocal)
+{
+	Vec3 vRestoreOrigin = pTarget->GetAbsOrigin();
+	Vec3 vRestoreMins = pTarget->m_vecMins();
+	Vec3 vRestoreMaxs = pTarget->m_vecMaxs();
+
+	pTarget->SetAbsOrigin(vFeet);
+	pTarget->m_vecMins() = vMin + PLAYER_ORIGIN_COMPRESSION;
+	pTarget->m_vecMaxs() = vMax - PLAYER_ORIGIN_COMPRESSION;
+
+	const Vec3 vClamp = vEye.Clamp(vFeet + vMin, vFeet + vMax);
+	Vec3 vForward; Math::AngleVectors(Math::CalcAngle(vEye, vClamp), &vForward);
+	const Vec3 vTraceEnd = vEye + vForward * flRange;
+
+	CGameTrace trace = {};
+	CTraceFilterHitscan filter(pLocal);
+	SDK::TraceHull(vEye, vTraceEnd, {}, {}, MASK_SOLID, &filter, &trace);
+	bool bHit = trace.m_pEnt == pTarget;
+	if (!bHit)
+	{
+		SDK::TraceHull(vEye, vTraceEnd, vSwingMins, vSwingMaxs, MASK_SOLID, &filter, &trace);
+		bHit = trace.m_pEnt == pTarget;
+	}
+
+	pTarget->SetAbsOrigin(vRestoreOrigin);
+	pTarget->m_vecMins() = vRestoreMins;
+	pTarget->m_vecMaxs() = vRestoreMaxs;
+	return bHit;
+}
+
+bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd, const std::vector<Target_t>& vTargets)
+{
+	if (!Vars::Aimbot::Melee::AutoWarp.Value || pWeapon->GetWeaponID() == TF_WEAPON_KNIFE)
+	{
+		if (m_bWarpCommitting)
+			ResetWarp();
+		return false;
+	}
+
+	if (m_bWarpCommitting)
+	{
+		if (!F::Ticks.m_bWarp || ++m_iWarpStep > 64 || m_bChargeFired || pLocal->InCond(TF_COND_SHIELD_CHARGE))
+		{
+			ResetWarp();
+			return false;
+		}
+
+		auto pEntity = I::ClientEntityList->GetClientEntity(m_iWarpEnt);
+		auto pTarget = pEntity && !pEntity->IsDormant() ? pEntity->As<CTFPlayer>() : nullptr;
+		if (!pTarget || !pTarget->IsAlive())
+		{
+			ResetWarp();
+			return false;
+		}
+
+		if (m_iWarpStep < m_iWarpPressAt && pWeapon->m_flSmackTime() < 0.f)
+			pCmd->buttons &= ~IN_ATTACK;
+
+		PlantWarpMoveTo(pLocal, pCmd, m_vWarpDest);
+
+		const bool bShouldPress = m_iWarpStep >= m_iWarpPressAt && G::CanPrimaryAttack && pWeapon->m_flSmackTime() < 0.f;
+		const bool bInSwing = pWeapon->m_flSmackTime() > 0.f;
+		if (bShouldPress || bInSwing)
+		{
+			Vec3 vAim = m_vWarpAim;
+			float flSimTime = m_flWarpSimTime;
+			bool bBacktrack = m_bWarpBacktrack;
+
+			const Vec3 vEyeNow = pLocal->GetShootPos();
+			const bool bChargeReachLive = Vars::Aimbot::Melee::ChargeReach.Value
+				&& pLocal->m_iClass() == TF_CLASS_DEMOMAN
+				&& (pLocal->m_flChargeMeter() >= 100.f || IsChargeBusy());
+			const float flLiveRange = bChargeReachLive
+				? std::max(SDK::AttribHookValue(pWeapon->GetSwingRange(), "melee_range_multiplier", pWeapon), kChargeReachDistance)
+				: -1.f;
+			Target_t tLive{ pTarget, TargetEnum::Player, pTarget->GetCenter(), Math::CalcAngle(vEyeNow, pTarget->GetCenter()), 0.f, 0.f, 0 };
+			if (SolveWarpAim(tLive, pLocal, pWeapon, vEyeNow, flLiveRange))
+			{
+				vAim = tLive.m_vAngleTo;
+				bBacktrack = tLive.m_bBacktrack && tLive.m_pRecord != nullptr;
+				if (bBacktrack)
+					flSimTime = tLive.m_pRecord->m_flSimTime;
+			}
+
+			if (bShouldPress)
+			{
+				pCmd->buttons |= IN_ATTACK;
+				m_bAimbotSwing = true;
+				m_flPressRange = flLiveRange >= 0.f ? flLiveRange : m_flRange;
+				G::AimTarget = { m_iWarpEnt, I::GlobalVars->tickcount, 0 };
+				G::AimPoint = { m_vWarpDest + pLocal->m_vecViewOffset(), I::GlobalVars->tickcount };
+				TryArmChargeReach(pLocal, pWeapon, pCmd, m_iWarpEnt);
+			}
+
+			if (G::Attacking = SDK::IsAttacking(pLocal, pWeapon, pCmd, true))
+				F::Aimbot.m_eRanType = EWeaponType::MELEE;
+
+			if ((bShouldPress || G::Attacking == 1) && bBacktrack)
+				pCmd->tick_count = TIME_TO_TICKS(flSimTime) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp());
+
+			SDK::FixMovement(pCmd, vAim);
+			pCmd->viewangles = vAim;
+			G::PSilentAngles = true;
+		}
+		else
+		{
+			SDK::FixMovement(pCmd, m_vWarpAim);
+			pCmd->viewangles = m_vWarpAim;
+		}
+		return true;
+	}
+
+	if (F::Ticks.m_bWarp || F::Ticks.m_bDoubletap || IsChargeBusy()
+		|| pLocal->InCond(TF_COND_SHIELD_CHARGE) || pLocal->InCond(TF_COND_HALLOWEEN_KART) || F::AutoRocketJump.IsRunning())
+		return false;
+	if (pWeapon->m_flSmackTime() >= 0.f || !G::CanPrimaryAttack)
+		return false;
+
+	const int iMaxPacket = std::max(std::min({
+		F::Ticks.m_iShiftedTicks,
+		F::Ticks.m_iMaxUsrCmdProcessTicks - I::ClientState->chokedcommands - 1,
+		MAX_COMMANDS - I::ClientState->chokedcommands - 1 }), 0);
+	const int iSmackTicks = std::max(int(ceilf(pWeapon->GetSmackDelay() / TICK_INTERVAL)), 1);
+	if (iMaxPacket < iSmackTicks)
+		return false;
+
+	const bool bFull = Vars::Aimbot::Melee::AutoWarpMode.Value == Vars::Aimbot::Melee::AutoWarpModeEnum::Full;
+	const int iWindow = bFull ? std::max(iMaxPacket - iSmackTicks, 0) : iSmackTicks;
+
+	float flRange = SDK::AttribHookValue(pWeapon->GetSwingRange(), "melee_range_multiplier", pWeapon);
+	float flHull = SDK::AttribHookValue(18, "melee_bounds_multiplier", pWeapon);
+	if (pLocal->m_flModelScale() > 1.0f)
+	{
+		flRange *= pLocal->m_flModelScale();
+		flHull *= pLocal->m_flModelScale();
+	}
+	const bool bChargeReachReady = Vars::Aimbot::Melee::ChargeReach.Value
+		&& pLocal->m_iClass() == TF_CLASS_DEMOMAN
+		&& pLocal->m_flChargeMeter() >= 100.f
+		&& !pLocal->InCond(TF_COND_SHIELD_CHARGE);
+	const float flUseRange = bChargeReachReady ? std::max(flRange, kChargeReachDistance) : flRange;
+	const Vec3 vSwingMins = { -flHull, -flHull, -flHull };
+	const Vec3 vSwingMaxs = { flHull, flHull, flHull };
+	const Vec3 vEyeOff = pLocal->m_vecViewOffset();
+	const Vec3 vMyPos = pLocal->m_vecOrigin();
+
+	CTFPlayer* pBestEnt = nullptr;
+	Vec3 vBestDest = {};
+	Vec3 vSolvedAngle = {};
+	int iBestLen = -1;
+	float flBestSimTime = 0.f;
+	bool bBestBacktrack = false;
+	bool bFound = false;
+
+	for (const auto& tTarget : vTargets)
+	{
+		if (tTarget.m_iTargetType != TargetEnum::Player || !tTarget.m_pEntity)
+			continue;
+		auto pTarget = tTarget.m_pEntity->As<CTFPlayer>();
+		if (!pTarget || !pTarget->IsAlive() || pTarget->IsDormant() || pTarget->m_iTeamNum() == pLocal->m_iTeamNum())
+			continue;
+
+		const Vec3 vTMin = pTarget->m_vecMins(), vTMax = pTarget->m_vecMaxs();
+		const TickRecord* pRec = F::Backtrack.GetFirstValidRecord(pTarget);
+
+		MoveStorage tLS = {};
+		F::MoveSim.Initialize(pLocal, tLS, false, false, false);
+		Vec3 vSim = tLS.m_MoveData.m_vecAbsOrigin;
+
+		{
+			const Vec3 vEye0 = vSim + vEyeOff;
+			bool bHit0 = WarpHitAt(vEye0, pTarget, pTarget->m_vecOrigin(), vTMin, vTMax, flUseRange, vSwingMins, vSwingMaxs, pLocal);
+			if (!bHit0 && pRec)
+				bHit0 = WarpHitAt(vEye0, pTarget, pRec->m_vOrigin, pRec->m_vMins, pRec->m_vMaxs, flUseRange, vSwingMins, vSwingMaxs, pLocal);
+			if (bHit0)
+			{
+				const Vec3 vCenter0 = pTarget->GetCenter();
+				Target_t tCand0{ pTarget, TargetEnum::Player, vCenter0, Math::CalcAngle(vEye0, vCenter0), 0.f, vEye0.DistToSqr(vCenter0), 0 };
+				if (SolveWarpAim(tCand0, pLocal, pWeapon, vEye0, flUseRange))
+				{
+					bFound = true;
+					pBestEnt = pTarget;
+					iBestLen = 0;
+					bBestBacktrack = tCand0.m_bBacktrack && tCand0.m_pRecord != nullptr;
+					flBestSimTime = bBestBacktrack ? tCand0.m_pRecord->m_flSimTime : pTarget->m_flSimulationTime();
+					vSolvedAngle = tCand0.m_vAngleTo;
+					vBestDest = vSim;
+					break;
+				}
+			}
+		}
+
+		for (int t = 1; t <= iWindow && !bFound; t++)
+		{
+			Vec3 vTo = pTarget->m_vecOrigin() - vSim;
+			vTo.z = 0.f;
+			const float flD = vTo.Length2D();
+			if (flD < 1.f)
+				break;
+
+			const float flYaw = RAD2DEG(atan2f(vTo.y, vTo.x));
+			tLS.m_flViewYaw = flYaw;
+			tLS.m_MoveData.m_vecViewAngles = { 0.f, flYaw, 0.f };
+			tLS.m_MoveData.m_flForwardMove = 450.f;
+			tLS.m_MoveData.m_flSideMove = 0.f;
+			tLS.m_MoveData.m_flUpMove = 0.f;
+
+			const Vec3 vPrev = vSim;
+			F::MoveSim.RunTick(tLS);
+			vSim = tLS.m_MoveData.m_vecAbsOrigin;
+			const bool bBlocked = (vSim - vPrev).Length2D() < 0.5f;
+
+			const Vec3 vEye = vSim + vEyeOff;
+			bool bHit = WarpHitAt(vEye, pTarget, pTarget->m_vecOrigin(), vTMin, vTMax, flUseRange, vSwingMins, vSwingMaxs, pLocal);
+			if (!bHit && pRec)
+				bHit = WarpHitAt(vEye, pTarget, pRec->m_vOrigin, pRec->m_vMins, pRec->m_vMaxs, flUseRange, vSwingMins, vSwingMaxs, pLocal);
+			if (bHit)
+			{
+				const Vec3 vCenter = pTarget->GetCenter();
+				Target_t tCand{ pTarget, TargetEnum::Player, vCenter, Math::CalcAngle(vEye, vCenter), 0.f, vEye.DistToSqr(vCenter), 0 };
+				if (SolveWarpAim(tCand, pLocal, pWeapon, vEye, flUseRange))
+				{
+					bFound = true;
+					pBestEnt = pTarget;
+					iBestLen = t;
+					bBestBacktrack = tCand.m_bBacktrack && tCand.m_pRecord != nullptr;
+					flBestSimTime = bBestBacktrack ? tCand.m_pRecord->m_flSimTime : pTarget->m_flSimulationTime();
+					vSolvedAngle = tCand.m_vAngleTo;
+					vBestDest = vSim;
+					break;
+				}
+			}
+
+			if (bBlocked)
+				break;
+		}
+		if (bFound)
+			break;
+	}
+
+	if (!bFound || iBestLen < 0 || !pBestEnt)
+		return false;
+
+	const int iSwingSim = bFull ? iBestLen : 0;
+	const int iLen = iSwingSim + iSmackTicks;
+	if (iLen <= 0 || iLen > iMaxPacket)
+		return false;
+
+	m_bWarpCommitting = true;
+	m_iWarpEnt = pBestEnt->entindex();
+	m_iWarpStep = 0;
+	m_iWarpPressAt = iSwingSim;
+	m_vWarpDest = vBestDest;
+	m_vWarpAim = vSolvedAngle;
+	m_flWarpSimTime = flBestSimTime;
+	m_bWarpBacktrack = bBestBacktrack;
+
+	F::Ticks.m_bWarp = true;
+	F::Ticks.m_iShiftedGoal = std::max(F::Ticks.m_iShiftedTicks - iLen + 1, 0);
+
+	if (iBestLen > 0)
+		PlantWarpMoveTo(pLocal, pCmd, m_vWarpDest);
+
+	if (m_iWarpStep >= m_iWarpPressAt)
+	{
+		pCmd->buttons |= IN_ATTACK;
+		m_bAimbotSwing = true;
+		m_flPressRange = flUseRange;
+		G::AimTarget = { m_iWarpEnt, I::GlobalVars->tickcount, 0 };
+		G::AimPoint = { m_vWarpDest + vEyeOff, I::GlobalVars->tickcount };
+		TryArmChargeReach(pLocal, pWeapon, pCmd, m_iWarpEnt);
+		if (G::Attacking = SDK::IsAttacking(pLocal, pWeapon, pCmd, true))
+			F::Aimbot.m_eRanType = EWeaponType::MELEE;
+	}
+	if (m_bWarpBacktrack)
+		pCmd->tick_count = TIME_TO_TICKS(m_flWarpSimTime) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp());
+
+	SDK::FixMovement(pCmd, m_vWarpAim);
+	pCmd->viewangles = m_vWarpAim;
+	if (m_iWarpStep >= m_iWarpPressAt)
+		G::PSilentAngles = true;
+	return true;
+}
+
 void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 {
 	m_bFiringSolution = false;
@@ -922,38 +1293,27 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 
 	std::vector<Target_t> vTargets;
 	{ PERF_SCOPE("Melee.ManageTargets"); vTargets = F::AimbotGlobal.ManageTargets(GetTargets, pLocal, pWeapon, Vars::Aimbot::General::TargetSelectionMelee.Value); }
+
+	if (m_bWarpCommitting && RunAutoWarp(pLocal, pWeapon, pCmd, vTargets))
+		return;
+
 	if (vTargets.empty())
 		return;
 
 	UpdateInfo(pLocal, pWeapon, pCmd, vTargets);
-
-	auto ArmChargeTracking = [&](const Target_t& tTarget)
-	{
-		if ((pCmd->buttons & IN_ATTACK) && G::CanPrimaryAttack && pWeapon->m_flSmackTime() < 0.f
-			&& Vars::Aimbot::Melee::ChargeReach.Value
-			&& pLocal->m_iClass() == TF_CLASS_DEMOMAN
-			&& pLocal->m_flChargeMeter() >= 100.f
-			&& !pLocal->InCond(TF_COND_SHIELD_CHARGE)
-			&& m_eChargeState == ChargeState::Idle)
-		{
-			m_eChargeState = ChargeState::Tracking;
-			m_iChargeTicks = 0;
-			m_iChargeTarget = tTarget.m_pEntity->entindex();
-			m_vChargeAim = pCmd->viewangles;
-		}
-	};
-
+	bool bHitAny = false;
 	for (auto& tTarget : vTargets)
 	{
 		const auto iResult = CanHit(tTarget, pLocal, pWeapon);
 		if (!iResult) continue;
+		bHitAny = true;
 		m_bFiringSolution = true;
 		G::AimTarget = { tTarget.m_pEntity->entindex(), I::GlobalVars->tickcount, 0 };
 		if (iResult == 2)
 		{
 			G::AimPoint = { tTarget.m_vPos, I::GlobalVars->tickcount };
 			Aim(pCmd, tTarget.m_vAngleTo);
-			ArmChargeTracking(tTarget);
+			TryArmChargeReach(pLocal, pWeapon, pCmd, tTarget.m_pEntity->entindex());
 			break;
 		}
 
@@ -991,7 +1351,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 
 		if (G::Attacking = SDK::IsAttacking(pLocal, pWeapon, pCmd, true))
 			F::Aimbot.m_eRanType = EWeaponType::MELEE;
-		ArmChargeTracking(tTarget);
+		TryArmChargeReach(pLocal, pWeapon, pCmd, tTarget.m_pEntity->entindex());
 		if (G::Attacking == 1)
 		{
 			if (tTarget.m_bBacktrack)
@@ -1015,6 +1375,9 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		}
 		break;
 	}
+
+	if (!bHitAny && Vars::Aimbot::General::AutoShoot.Value)
+		RunAutoWarp(pLocal, pWeapon, pCmd, vTargets);
 }
 
 static inline int GetAttachment(CBaseObject* pBuilding, int i)

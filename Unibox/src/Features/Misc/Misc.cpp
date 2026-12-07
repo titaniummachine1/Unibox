@@ -10,6 +10,7 @@
 #include "../Players/PlayerUtils.h"
 #include "../Players/SteamProfileCache.h"
 #include "../Aimbot/AutoRocketJump/AutoRocketJump.h"
+#include "../Aimbot/AimbotMelee/AimbotMelee.h"
 #include "../AntiCheatCompatibility/AntiCheatCompatibility.h"
 #include "../EnginePrediction/EnginePrediction.h"
 #include "../NavBot/NavEngine.h"
@@ -1229,6 +1230,8 @@ void CMisc::TauntKartControl(CTFPlayer* pLocal, CUserCmd* pCmd)
 
 void CMisc::FastMovement(CTFPlayer* pLocal, CUserCmd* pCmd)
 {
+	if (F::AimbotMelee.IsWarpActive())
+		return;
 	static float flChargeGuard = 0.f;
 	if (pLocal->m_bShieldEquipped() && pCmd->buttons & (IN_ATTACK2 | IN_ATTACK3) && pLocal->m_flChargeMeter() >= 100.f)
 		flChargeGuard = I::GlobalVars->realtime + F::Backtrack.GetReal() + 0.25f;

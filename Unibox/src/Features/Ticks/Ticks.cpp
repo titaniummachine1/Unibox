@@ -311,6 +311,8 @@ void CTicks::Warp()
 {
 	if (!m_bGoalReached)
 		return;
+	if (F::AimbotMelee.IsWarpActive())
+		return;
 
 	m_bWarp = false;
 	if (!m_bFinalTick || !CanSendMove(true))
@@ -338,7 +340,7 @@ void CTicks::Doubletap(CTFPlayer* pLocal, CUserCmd* pCmd)
 	if (!Vars::Doubletap::Doubletap.Value
 		|| m_iWait || m_bWarp || m_bRecharge)
 		return;
-	if (G::PrimaryWeaponType == EWeaponType::MELEE && F::AimbotMelee.IsChargeBusy())
+	if (G::PrimaryWeaponType == EWeaponType::MELEE && (F::AimbotMelee.IsChargeBusy() || F::AimbotMelee.IsWarpActive()))
 		return;
 
 	auto pWeapon = H::Entities.GetWeapon();
@@ -514,7 +516,7 @@ void CTicks::MoveFunc(float accumulated_extra_samples, bool bFinalTick)
 			G::SendPacket = false;
 		else if (I::ClientState->chokedcommands >= std::min(m_iMaxUsrCmdProcessTicks, MAX_COMMANDS) - 1)
 			G::SendPacket = true;
-		else if (m_bDoubletap || m_bWarp && G::Attacking != 1)
+		else if (m_bDoubletap || m_bWarp && (G::Attacking != 1 || F::AimbotMelee.IsWarpActive()))
 			G::SendPacket = bFinalTick && m_iShiftedTicks == m_iShiftedGoal;
 
 		if (I::DemoRecorder->IsRecording())
@@ -685,7 +687,7 @@ void CTicks::CreateMove(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCm
 		const int iShift = std::min(Vars::Doubletap::WarpRate.Value, std::max(std::min(m_iMaxUsrCmdProcessTicks, MAX_COMMANDS) - I::ClientState->chokedcommands, 0));
 		m_iShiftedGoal = std::max(m_iShiftedTicks - iShift + 1, 0);
 	}
-	else if (m_bWarp && !Vars::Doubletap::Warp.Value && !bPeekWarp)
+	else if (m_bWarp && !Vars::Doubletap::Warp.Value && !bPeekWarp && !F::AimbotMelee.IsWarpActive())
 		m_iShiftedGoal = m_iShiftedTicks;
 	AntiWarp(pLocal, pCmd);
 	ManagePacket(pCmd);
@@ -714,7 +716,7 @@ void CTicks::ManagePacket(CUserCmd* pCmd)
 	}
 	else
 	{
-		if (m_bWarp && G::Attacking == 1)
+		if (m_bWarp && G::Attacking == 1 && !F::AimbotMelee.IsWarpActive())
 		{
 			G::SendPacket = true;
 			return;

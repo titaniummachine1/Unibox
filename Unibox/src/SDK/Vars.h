@@ -506,6 +506,10 @@ NAMESPACE_BEGIN(Vars)
 			CVar(IgnoreRazorback, "Ignore razorback", false);
 			CVar(SwingPrediction, "Swing prediction", true);
 			CVar(WhipTeam, "Whip team", false);
+			CVar(AutoWarp, "Auto warp", false);
+			CVarEnum(AutoWarpMode, "Warp mode", 0, NONE, nullptr,
+				VA_LIST("Normal", "Full"),
+				Normal, Full);
 			CVar(ChargeReach, "Charge reach", false);
 			CVarEnum(ChargeTiming, "Charge timing", 1, NONE, nullptr,
 				VA_LIST("Early", "Late"),
