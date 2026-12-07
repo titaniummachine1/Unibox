@@ -647,7 +647,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 	if (auto* pRecX = F::Backtrack.GetFirstValidRecord(pExec); pRecX && !pRecX->m_bInvalid)
 	{
 		vLeadX = pRecX->m_vOrigin;
-		vLeadEyeX = vRecX->m_vOrigin + pExec->m_vecViewOffset();
+		vLeadEyeX = pRecX->m_vOrigin + pExec->m_vecViewOffset();
 		vFoeVelX = pRecX->m_vVelocity;
 	}
 	if (auto pNetChanX = I::EngineClient->GetNetChannelInfo())
