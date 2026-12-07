@@ -979,6 +979,13 @@ static void HvHTicks()
 		PushDisabled(F::AntiCheatCompatibility.Active());
 		{
 			FToggle(Vars::AutoPeek::Warp);
+			FToggle(Vars::AutoPeek::FakePeek);
+			PushTransparent(!Vars::AutoPeek::FakePeek.Value);
+			{
+				FSlider(Vars::AutoPeek::FakePeekWindow);
+				FToggle(Vars::AutoPeek::WarpBack);
+			}
+			PopTransparent();
 		}
 		PopDisabled();
 	} EndSection();
@@ -1002,6 +1009,8 @@ static void HvHTicks()
 			PopTransparent();
 			FToggle(Vars::Fakelag::UnchokeOnAttack);
 			FToggle(Vars::Fakelag::RetainBlastJump);
+			FToggle(Vars::Fakelag::FakeDuck);
+			FToggle(Vars::Fakelag::MeleeSwingBuffer);
 		}
 		PopDisabled();
 	} EndSection();

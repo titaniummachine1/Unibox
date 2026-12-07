@@ -7,6 +7,7 @@
 #include "../../Simulation/MovementSimulation/MovementSimulation.h"
 #include "../../EnginePrediction/EnginePrediction.h"
 #include "../../Ticks/Ticks.h"
+#include "../../PacketManip/PacketBuffer/PacketBuffer.h"
 #include "../../Visuals/Visuals.h"
 #include "../../NavBot/BotUtils.h"
 #include "../../AntiCheatCompatibility/AntiCheatCompatibility.h"
@@ -1299,6 +1300,46 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 
 	if (vTargets.empty())
 		return;
+
+	int iSwingOffset = 0;
+	if (!m_iDoubletapTicks && Vars::Aimbot::General::AutoShoot.Value
+		&& F::PacketBuffer.CanMeleeBufferSwing(pLocal, pWeapon, iSwingOffset))
+	{
+		m_mRecordMap.clear(); m_mPaths.clear();
+		m_vEyePos = pLocal->GetShootPos();
+		m_flRange = pWeapon->GetSwingRange();
+		m_iSimulatedTicks = m_iSwingTicks = 0;
+
+		for (auto& tTarget : vTargets)
+		{
+			if (CanHit(tTarget, pLocal, pWeapon) != 1)
+				continue;
+
+			if (Vars::Aimbot::General::AimType.Value == Vars::Aimbot::General::AimTypeEnum::LegitForBots
+				&& !F::BotUtils.IsLegitAimReady(tTarget.m_pEntity->entindex()))
+				continue;
+
+			pCmd->buttons &= ~IN_ATTACK;
+			if (tTarget.m_bBacktrack && tTarget.m_pRecord)
+				pCmd->tick_count = TIME_TO_TICKS(tTarget.m_pRecord->m_flSimTime) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp());
+
+			Aim(pCmd, tTarget.m_vAngleTo);
+			if (Vars::Aimbot::General::AimType.Value == Vars::Aimbot::General::AimTypeEnum::Silent
+				|| Vars::Aimbot::General::AimType.Value == Vars::Aimbot::General::AimTypeEnum::Locking)
+			{
+				SDK::FixMovement(pCmd, tTarget.m_vAngleTo);
+				pCmd->viewangles = tTarget.m_vAngleTo;
+				G::PSilentAngles = true;
+			}
+
+			G::AimTarget = { tTarget.m_pEntity->entindex(), I::GlobalVars->tickcount, 0 };
+			G::AimPoint = { tTarget.m_vPos, I::GlobalVars->tickcount };
+			DrawVisuals(pLocal, pWeapon, pCmd, tTarget, m_mPaths);
+			F::PacketBuffer.RequestMeleeSwing(pCmd->command_number - iSwingOffset);
+			G::SendPacket = true;
+			return;
+		}
+	}
 
 	UpdateInfo(pLocal, pWeapon, pCmd, vTargets);
 	bool bHitAny = false;

@@ -591,6 +591,8 @@ NAMESPACE_BEGIN(Vars)
 		CVar(RandomTicks, "Random ticks", IntRange_t(14, 18), SLIDER_CLAMP, 1, 22, 1, "%i - %i");
 		CVar(UnchokeOnAttack, "Unchoke on attack", true);
 		CVar(RetainBlastJump, "Retain blastjump", false);
+		CVar(FakeDuck, "Fake duck", false);
+		CVar(MeleeSwingBuffer, "Melee buffer swing", false);
 
 		CVar(RetainSoldierOnly, "Retain blastjump soldier only", true, NOSAVE | DEBUGVAR);
 	NAMESPACE_END(Fakelag)
@@ -598,6 +600,9 @@ NAMESPACE_BEGIN(Vars)
 	NAMESPACE_BEGIN(AutoPeek, Auto Peek)
 		CVar(Enabled, VA_LIST("Enabled", "Auto peek"), false);
 		CVar(Warp, VA_LIST("Warp", "Auto peek warp"), false);
+		CVar(FakePeek, "Fake peek", false);
+		CVar(FakePeekWindow, "Fake peek max window", 150, SLIDER_CLAMP, 50, 500);
+		CVar(WarpBack, "Warp back on commit", false);
 	NAMESPACE_END(AutoPeek)
 
 	NAMESPACE_BEGIN(AntiAim, Antiaim)

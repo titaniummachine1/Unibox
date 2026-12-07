@@ -1,4 +1,5 @@
 #include "Ticks.h"
+#include "../PacketManip/PacketBuffer/PacketBuffer.h"
 #include "../../Utils/Profiler/Profiler.h"
 
 #include "../PacketManip/AntiAim/AntiAim.h"
@@ -304,7 +305,7 @@ void CTicks::Recharge(CTFPlayer* pLocal)
 
 static bool ShouldPeekWarp()
 {
-	return Vars::AutoPeek::Enabled.Value && Vars::AutoPeek::Warp.Value && F::Misc.IsPeekReturning() && !F::AntiCheatCompatibility.Active();
+	return Vars::AutoPeek::Enabled.Value && (Vars::AutoPeek::Warp.Value && F::Misc.IsPeekReturning() || F::PacketBuffer.ShouldWarpBack()) && !F::AntiCheatCompatibility.Active();
 }
 
 void CTicks::Warp()
@@ -516,11 +517,16 @@ void CTicks::MoveFunc(float accumulated_extra_samples, bool bFinalTick)
 			G::SendPacket = false;
 		else if (I::ClientState->chokedcommands >= std::min(m_iMaxUsrCmdProcessTicks, MAX_COMMANDS) - 1)
 			G::SendPacket = true;
-		else if (m_bDoubletap || m_bWarp && (G::Attacking != 1 || F::AimbotMelee.IsWarpActive()))
+		else if (m_bDoubletap || m_bWarp && ((G::Attacking != 1 && !F::PacketBuffer.HasPendingMeleeSwing()) || F::AimbotMelee.IsWarpActive()))
 			G::SendPacket = bFinalTick && m_iShiftedTicks == m_iShiftedGoal;
 
 		if (I::DemoRecorder->IsRecording())
 			I::DemoRecorder->RecordUserInput(nNextCommandNr);
+
+		CUserCmd* pMoveCmd = &I::Input->m_pCommands[nNextCommandNr % MULTIPLAYER_BACKUP];
+		if (G::SendPacket)
+			F::PacketBuffer.Release(pMoveCmd, true);
+		F::PacketBuffer.Snapshot(pMoveCmd, G::SendPacket);
 
 		if (!G::SendPacket)
 		{
