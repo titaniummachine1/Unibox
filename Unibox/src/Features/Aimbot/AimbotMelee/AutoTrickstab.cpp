@@ -125,8 +125,6 @@ static bool SimWalkTick(CTFPlayer* pLocal, CTFPlayer* pFoe, int iSide, const Vec
 
 	const bool bPoseFoe = (pFoe != nullptr);
 	const Vec3 vFoeOrgSave = bPoseFoe ? pFoe->m_vecOrigin() : Vec3{};
-	if (bPoseFoe && bDirect && !vFoePath.empty())
-		pFoe->SetAbsOrigin(pFoe->m_vecOrigin() = vFoePath[0]);
 
 	auto& mv = tStorage.m_MoveData;
 	const int iFoeN = int(vFoePath.size());
@@ -151,7 +149,8 @@ static bool SimWalkTick(CTFPlayer* pLocal, CTFPlayer* pFoe, int iSide, const Vec
 	const Vec3 vLocalOrgSave = pLocal->m_vecOrigin();
 	if (bPoseFoe)
 	{
-		for (int iF = 0; iF < 2; iF++)
+		const int iUnstickCount = bDirect ? 1 : 2;
+		for (int iF = 0; iF < iUnstickCount; iF++)
 		{
 			const Vec3 vFC = (iF == 0) ? pFoe->m_vecOrigin() : vFoePath[0];
 			Vec3 vP = mv.m_vecAbsOrigin;
@@ -1060,11 +1059,18 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 
 		if (bAbortFace)
 			fnCancelCommit();
+		else if (m_iCommitLeft == 0 && (m_vCommitDir - vMyPos).Length2D() < 16.f)
+		{
+			// Final stopped-time stab tick at arrival: hold position cleanly so ProcessMovement doesn't overshoot.
+			pCmd->forwardmove = 0.f;
+			pCmd->sidemove = 0.f;
+			pCmd->buttons &= ~(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
+		}
 		else
 		{
 			if (s_vCommitPath.size() >= 2)
 			{
-				const int iWp = std::clamp(s_iCommitLen - m_iCommitLeft, 0, int(s_vCommitPath.size()) - 1);
+				const int iWp = std::clamp(s_iCommitLen - m_iCommitLeft + 1, 1, int(s_vCommitPath.size()) - 1);
 				Vec3 vWp = s_vCommitPath[size_t(iWp)] - vMyPos;
 				vWp.z = 0.f;
 				if (vWp.Length2D() >= 1.f)
@@ -1180,7 +1186,8 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 		F::Ticks.m_iMaxUsrCmdProcessTicks - I::ClientState->chokedcommands - 1,
 		MAX_COMMANDS - I::ClientState->chokedcommands - 1 }), 0);
 
-	if (!m_bCommitting && m_bBestHittable && m_iMinTicks > 0 && pBestEnt
+	if (!m_bCommitting && m_bBestHittable && m_iMinTicks >= 2 && iBestTickG >= 1 && pBestEnt
+		&& G::CanPrimaryAttack && pWeapon->m_flSmackTime() < 0.f
 		&& !F::Ticks.m_bWarp && !F::Ticks.m_bDoubletap
 		&& m_iTotalPoints >= 1 && iMaxPacket >= m_iMinTicks)
 	{
