@@ -75,12 +75,17 @@ struct HitboxInfo_t
 struct TickRecord
 {
 	float m_flSimTime = 0.f;
+	int m_nTick = 0;
 	Vec3 m_vOrigin = {};
 	Vec3 m_vMins = {};
 	Vec3 m_vMaxs = {};
 	bool m_bOnShot = false;
 	bool m_bInvalid = false;
+	bool m_bHasAngles = false;
 	Vec3 m_vVelocity = {};
+	Vec3 m_vEyePos = {};
+	Vec3 m_vEyeAngles = {};
+	Vec3 m_vDeltaAngles = {};
 	float m_flModelScale = 1.f;
 	matrix3x4 m_aBones[MAXSTUDIOBONES];
 	std::shared_ptr<std::array<matrix3x4, MAXSTUDIOBONES>> m_pRenderBones = {};

@@ -198,6 +198,7 @@ static void AimbotGeneral()
 			if (DebugRow("Backtrack"))
 			{
 				FSlider(Vars::Backtrack::Offset);
+				FToggle(Vars::Backtrack::AllowFutureTicks);
 
 				EndPopup();
 			}

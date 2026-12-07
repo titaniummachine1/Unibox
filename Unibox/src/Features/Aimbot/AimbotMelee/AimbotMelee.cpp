@@ -392,7 +392,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	}
 }
 
-bool CAimbotMelee::CanBackstab(CBaseEntity* pTarget, CTFPlayer* pLocal, CTFWeaponBase* pWeapon, Vec3 vEyeAngles)
+bool CAimbotMelee::CanBackstab(CBaseEntity* pTarget, CTFPlayer* pLocal, CTFWeaponBase* pWeapon, Vec3 vEyeAngles, const TickRecord* pRecord)
 {
 	if (!pTarget->IsPlayer() || pTarget->m_iTeamNum() == pLocal->m_iTeamNum())
 		return false;
@@ -474,10 +474,11 @@ bool CAimbotMelee::CanBackstab(CBaseEntity* pTarget, CTFPlayer* pLocal, CTFWeapo
 		const float flPosVsOwnerViewDot = vToTarget.Dot(vOwnerForward);
 		const float flViewAnglesDot = vTargetForward.Dot(vOwnerForward);
 
-		return flPosVsTargetViewDot > 0.f && flPosVsOwnerViewDot > 0.5f && flViewAnglesDot > -0.3f;
+		return flPosVsTargetViewDot > 0.0031f && flPosVsOwnerViewDot > 0.5f && flViewAnglesDot > -0.3f + 0.0031f;
 	};
 
-	Vec3 vTargetAngles = { 0.f, H::Entities.GetEyeAngles(pTarget->entindex()).y, 0.f };
+	const bool bUseRecordAngles = pRecord && pRecord->m_bHasAngles;
+	Vec3 vTargetAngles = { 0.f, bUseRecordAngles ? pRecord->m_vEyeAngles.y : H::Entities.GetEyeAngles(pTarget->entindex()).y, 0.f };
 	if (!(Vars::Aimbot::Melee::BackstabFlags.Value & Vars::Aimbot::Melee::BackstabFlagsEnum::AccountPing))
 	{
 		if (!fTestDots(vTargetAngles))
@@ -488,7 +489,7 @@ bool CAimbotMelee::CanBackstab(CBaseEntity* pTarget, CTFPlayer* pLocal, CTFWeapo
 		if (Vars::Aimbot::Melee::BackstabFlags.Value & Vars::Aimbot::Melee::BackstabFlagsEnum::DoubleTest && !fTestDots(vTargetAngles))
 			return false;
 
-		vTargetAngles.y += H::Entities.GetDeltaAngles(pTarget->entindex()).y;
+		vTargetAngles.y += bUseRecordAngles ? pRecord->m_vDeltaAngles.y : H::Entities.GetDeltaAngles(pTarget->entindex()).y;
 		if (!fTestDots(vTargetAngles))
 			return false;
 	}
@@ -540,15 +541,23 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	else
 	{
 		F::Backtrack.m_tRecord.m_flSimTime = tTarget.m_pEntity->m_flSimulationTime();
+		F::Backtrack.m_tRecord.m_nTick = TIME_TO_TICKS(tTarget.m_pEntity->m_flSimulationTime());
 		F::Backtrack.m_tRecord.m_vOrigin = tTarget.m_pEntity->m_vecOrigin();
 		F::Backtrack.m_tRecord.m_vMins = tTarget.m_pEntity->m_vecMins();
 		F::Backtrack.m_tRecord.m_vMaxs = tTarget.m_pEntity->m_vecMaxs();
 		F::Backtrack.m_tRecord.m_bOnShot = false;
 		F::Backtrack.m_tRecord.m_bInvalid = false;
+		F::Backtrack.m_tRecord.m_bHasAngles = tTarget.m_pEntity->IsPlayer();
+		F::Backtrack.m_tRecord.m_vEyePos = tTarget.m_pEntity->m_vecOrigin();
+		F::Backtrack.m_tRecord.m_vEyeAngles = {};
+		F::Backtrack.m_tRecord.m_vDeltaAngles = {};
 		F::Backtrack.m_tRecord.m_flModelScale = tTarget.m_pEntity->As<CBaseAnimating>()->m_flModelScale();
 		F::Backtrack.m_tRecord.m_pRenderBones.reset();
 		if (tTarget.m_pEntity->IsPlayer())
 		{
+			F::Backtrack.m_tRecord.m_vEyePos += tTarget.m_pEntity->As<CTFPlayer>()->m_vecViewOffset();
+			F::Backtrack.m_tRecord.m_vEyeAngles = H::Entities.GetEyeAngles(tTarget.m_pEntity->entindex());
+			F::Backtrack.m_tRecord.m_vDeltaAngles = H::Entities.GetDeltaAngles(tTarget.m_pEntity->entindex());
 			F::Backtrack.SetSettingUpBones(true);
 			const bool bSetup = tTarget.m_pEntity->As<CBaseAnimating>()->SetupAimBones(F::Backtrack.m_tRecord.m_aBones, MAXSTUDIOBONES, BONE_USED_BY_HITBOX, tTarget.m_pEntity->m_flSimulationTime());
 			F::Backtrack.SetSettingUpBones(false);
@@ -608,7 +617,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			}
 
 			if (bReturn && bBackstab)
-				bReturn = CanBackstab(tTarget.m_pEntity, pLocal, pWeapon, tTarget.m_vAngleTo);
+				bReturn = CanBackstab(tTarget.m_pEntity, pLocal, pWeapon, tTarget.m_vAngleTo, pRecord);
 		}
 
 		tTarget.m_pEntity->SetAbsOrigin(vRestoreOrigin);
