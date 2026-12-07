@@ -240,6 +240,18 @@ static void AimbotWeapons()
 		FToggle(Vars::Aimbot::Melee::IgnoreRazorback);
 		FToggle(Vars::Aimbot::Melee::SwingPrediction);
 		FToggle(Vars::Aimbot::Melee::WhipTeam);
+		FToggle(Vars::Aimbot::Melee::ChargeReach);
+		PushTransparent(!Vars::Aimbot::Melee::ChargeReach.Value);
+		{
+			FDropdown(Vars::Aimbot::Melee::ChargeTiming);
+		}
+		PopTransparent();
+		FToggle(Vars::Aimbot::Melee::ChargeBot);
+		PushTransparent(!Vars::Aimbot::Melee::ChargeBot.Value);
+		{
+			FSlider(Vars::Aimbot::Melee::ChargeBotFOV);
+		}
+		PopTransparent();
 	} EndSection();
 	if (Vars::Debug::Options.Value)
 	{

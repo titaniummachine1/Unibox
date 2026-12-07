@@ -506,6 +506,12 @@ NAMESPACE_BEGIN(Vars)
 			CVar(IgnoreRazorback, "Ignore razorback", false);
 			CVar(SwingPrediction, "Swing prediction", true);
 			CVar(WhipTeam, "Whip team", false);
+			CVar(ChargeReach, "Charge reach", false);
+			CVarEnum(ChargeTiming, "Charge timing", 1, NONE, nullptr,
+				VA_LIST("Early", "Late"),
+				Early, Late);
+			CVar(ChargeBot, "Charge bot", false);
+			CVar(ChargeBotFOV, "Charge bot FOV", 30.f, SLIDER_CLAMP | SLIDER_PRECISION, 5.f, 90.f);
 
 			CVar(SwingTicks, "Swing ticks", 13, NOSAVE | DEBUGVAR | SLIDER_MIN, 0, 14);
 			CVar(SwingPredictLag, "Swing predict lag", true, NOSAVE | DEBUGVAR);
