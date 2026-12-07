@@ -890,16 +890,15 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 					{
 						const float flSepX = (vMyPos.x < vLiveMin.x) ? (vLiveMin.x - vMyPos.x) : ((vMyPos.x > vLiveMax.x) ? (vMyPos.x - vLiveMax.x) : 0.f);
 						const float flSepY = (vMyPos.y < vLiveMin.y) ? (vLiveMin.y - vMyPos.y) : ((vMyPos.y > vLiveMax.y) ? (vMyPos.y - vLiveMax.y) : 0.f);
-						if (flSepX >= flSepY && flSepX > 0.f)
-						{
-							if (vMyPos.x < vLiveMin.x ? (vLead.x + vTMin.x >= vLiveMin.x) : (vLead.x + vTMax.x <= vLiveMax.x))
-								continue;
-						}
-						else if (flSepY > 0.f)
-						{
-							if (vMyPos.y < vLiveMin.y ? (vLead.y + vTMin.y >= vLiveMin.y) : (vLead.y + vTMax.y <= vLiveMax.y))
-								continue;
-						}
+						const bool bInX = flSepX > 0.f;
+						const bool bInY = flSepY > 0.f;
+						const bool bBehindX = bInX && (vMyPos.x < vLiveMin.x ? (vLead.x + vTMin.x >= vLiveMin.x) : (vLead.x + vTMax.x <= vLiveMax.x));
+						const bool bBehindY = bInY && (vMyPos.y < vLiveMin.y ? (vLead.y + vTMin.y >= vLiveMin.y) : (vLead.y + vTMax.y <= vLiveMax.y));
+						if (bInX && bInY
+							? (bBehindX && bBehindY)
+							: ((bBehindX && vLead.y + vTMax.y >= vLiveMin.y && vLead.y + vTMin.y <= vLiveMax.y)
+								|| (bBehindY && vLead.x + vTMax.x >= vLiveMin.x && vLead.x + vTMin.x <= vLiveMax.x)))
+							continue;
 					}
 
 					const int iGhostBudgetTicks = (iBestTickG < INT_MAX) ? std::min(iTicks, iBestTickG + 1) : iTicks;
