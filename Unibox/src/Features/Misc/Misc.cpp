@@ -1,4 +1,5 @@
 #include "Misc.h"
+#include "../PacketManip/PacketBuffer/PacketBuffer.h"
 #include "../../Utils/Profiler/Profiler.h"
 #include "../Configs/Configs.h"
 #include "AutoItem/AutoItem.h"
@@ -1318,7 +1319,7 @@ void CMisc::AutoPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool bPost)
 		{
 			Vec3 vLocalPos = pLocal->m_vecOrigin();
 
-			if (m_bPeekReturning)
+			if (!Vars::AutoPeek::FakePeek.Value && m_bPeekReturning)
 			{
 				if (vLocalPos.DistTo2D(m_vPeekReturnPos) < 8.f)
 				{
@@ -1329,25 +1330,33 @@ void CMisc::AutoPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool bPost)
 				SDK::WalkTo(pCmd, pLocal, m_vPeekReturnPos);
 				pCmd->buttons &= ~IN_JUMP;
 			}
-			else if (!pLocal->m_hGroundEntity())
+			else if (!Vars::AutoPeek::FakePeek.Value && !pLocal->m_hGroundEntity())
 				m_bPeekPlaced = false;
 
 			if (!m_bPeekPlaced)
 			{
 				m_vPeekReturnPos = vLocalPos;
 				m_bPeekPlaced = true;
+				F::PacketBuffer.m_bPeekPlaced = true;
+				F::PacketBuffer.m_vPeekPivot = vLocalPos;
+				F::PacketBuffer.m_vPeekPivotAng = pCmd->viewangles;
 			}
 			else
 			{
+				F::PacketBuffer.m_bPeekPlaced = true;
+				F::PacketBuffer.m_vPeekPivot = m_vPeekReturnPos;
 				static Timer tTimer = {};
 				if (tTimer.Run(0.7f))
 					H::Particles.DispatchParticleEffect("ping_circle", m_vPeekReturnPos, {});
 			}
 		}
 		else
+		{
 			m_bPeekPlaced = m_bPeekReturning = false;
+			F::PacketBuffer.m_bPeekPlaced = false;
+		}
 	}
-	else if (G::Attacking && m_bPeekPlaced && pLocal->m_vecOrigin().DistTo2D(m_vPeekReturnPos) >= 8.f)
+	else if (!Vars::AutoPeek::FakePeek.Value && G::Attacking && m_bPeekPlaced && pLocal->m_vecOrigin().DistTo2D(m_vPeekReturnPos) >= 8.f)
 		m_bPeekReturning = true;
 }
 

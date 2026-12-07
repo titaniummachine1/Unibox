@@ -2,6 +2,7 @@
 
 #include "../../Ticks/Ticks.h"
 #include "../../Aimbot/AutoRocketJump/AutoRocketJump.h"
+#include "../PacketBuffer/PacketBuffer.h"
 
 bool CFakeLag::IsAllowed(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 {
@@ -14,17 +15,22 @@ bool CFakeLag::IsAllowed(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 		return true;
 	}
 
-	if (!(Vars::Fakelag::Fakelag.Value || m_bUnducking)
+	const bool bPeekChoke = F::PacketBuffer.PeekWantsChoke(pLocal);
+	const bool bMeleeChoke = F::PacketBuffer.MeleeWantsChoke(pLocal, pWeapon);
+
+	if (!(Vars::Fakelag::Fakelag.Value || m_bUnducking || bPeekChoke || bMeleeChoke)
 		|| !F::Ticks.CanChoke(false, F::Ticks.m_iMaxShift)
 		|| F::Ticks.m_iShiftedGoal != F::Ticks.m_iShiftedTicks || F::Ticks.m_bRecharge)
 		return false;
 
-	if (G::Attacking == 1 && Vars::Fakelag::UnchokeOnAttack.Value || F::AutoRocketJump.IsRunning()
+	if (G::Attacking == 1 && Vars::Fakelag::UnchokeOnAttack.Value
+		|| F::PacketBuffer.HasPendingMeleeSwing()
+		|| F::AutoRocketJump.IsRunning()
 		|| Vars::Fakelag::Options.Value & Vars::Fakelag::OptionsEnum::NotAirborne && !pLocal->m_hGroundEntity()
 		|| pWeapon && pWeapon->m_iItemDefinitionIndex() == Soldier_m_TheBeggarsBazooka && pCmd->buttons & IN_ATTACK && !(G::LastUserCmd->buttons & IN_ATTACK)) // try to prevent issues
 		return false;
 
-	if (m_bUnducking)
+	if (m_bUnducking || bPeekChoke || bMeleeChoke)
 		return true;
 	
 	const bool bMoving = !(Vars::Fakelag::Options.Value & Vars::Fakelag::OptionsEnum::OnlyMoving) || pLocal->m_vecVelocity().Length2D() > 10.f;
