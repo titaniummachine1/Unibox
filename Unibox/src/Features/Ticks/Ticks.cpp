@@ -518,7 +518,7 @@ void CTicks::MoveFunc(float accumulated_extra_samples, bool bFinalTick)
 			G::SendPacket = false;
 		else if (I::ClientState->chokedcommands >= std::min(m_iMaxUsrCmdProcessTicks, MAX_COMMANDS) - 1)
 			G::SendPacket = true;
-		else if (m_bDoubletap || m_bWarp && ((G::Attacking != 1 && !F::PacketBuffer.HasPendingMeleeSwing()) || F::AimbotMelee.IsWarpActive() || F::AutoTrickstab.IsCommitting()))
+		else if (m_bDoubletap || m_bWarp && ((G::Attacking != 1 && !F::PacketBuffer.HasPendingMeleeSwing()) || F::AimbotMelee.IsWarpActive()))
 			G::SendPacket = bFinalTick && m_iShiftedTicks == m_iShiftedGoal;
 
 		if (I::DemoRecorder->IsRecording())
@@ -696,6 +696,11 @@ void CTicks::CreateMove(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCm
 	}
 	else if (m_bWarp && !Vars::Doubletap::Warp.Value && !bPeekWarp && !F::AimbotMelee.IsWarpActive() && !F::AutoTrickstab.IsCommitting())
 		m_iShiftedGoal = m_iShiftedTicks;
+	if (F::AutoTrickstab.IsCommitting() && G::Attacking == 1)
+	{
+		m_bWarp = false;
+		m_iShiftedGoal = m_iShiftedTicks;
+	}
 	AntiWarp(pLocal, pCmd);
 	ManagePacket(pCmd);
 

@@ -125,8 +125,6 @@ static bool SimWalkTick(CTFPlayer* pLocal, CTFPlayer* pFoe, int iSide, const Vec
 
 	const bool bPoseFoe = (pFoe != nullptr);
 	const Vec3 vFoeOrgSave = bPoseFoe ? pFoe->m_vecOrigin() : Vec3{};
-	if (bPoseFoe && bDirect && !vFoePath.empty())
-		pFoe->SetAbsOrigin(pFoe->m_vecOrigin() = vFoePath[0]);
 
 	auto& mv = tStorage.m_MoveData;
 	const int iFoeN = int(vFoePath.size());
@@ -151,7 +149,8 @@ static bool SimWalkTick(CTFPlayer* pLocal, CTFPlayer* pFoe, int iSide, const Vec
 	const Vec3 vLocalOrgSave = pLocal->m_vecOrigin();
 	if (bPoseFoe)
 	{
-		for (int iF = 0; iF < 2; iF++)
+		const int iUnstickCount = bDirect ? 1 : 2;
+		for (int iF = 0; iF < iUnstickCount; iF++)
 		{
 			const Vec3 vFC = (iF == 0) ? pFoe->m_vecOrigin() : vFoePath[0];
 			Vec3 vP = mv.m_vecAbsOrigin;
@@ -648,8 +647,10 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 	if (auto* pRecX = F::Backtrack.GetFirstValidRecord(pExec); pRecX && !pRecX->m_bInvalid)
 	{
 		vLeadX = pRecX->m_vOrigin;
-		vLeadEyeX = vRecX->m_vOrigin + pExec->m_vecViewOffset();
+		vLeadEyeX = pRecX->m_bHasAngles ? pRecX->m_vEyePos : (pRecX->m_vOrigin + pExec->m_vecViewOffset());
 		vFoeVelX = pRecX->m_vVelocity;
+		if (pRecX->m_bHasAngles)
+			flFoeYawX = pRecX->m_vEyeAngles.y;
 	}
 	if (auto pNetChanX = I::EngineClient->GetNetChannelInfo())
 	{
@@ -716,6 +717,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 	Vec3 vLeadB = {}, vLeadEyeB = {};
 	Vec3 vCornersB[4] = {};
 	float flFoeYawB = 0.f;
+	float flFoeDeltaB = 0.f;
 	int iBestMinTG = -1;
 	std::vector<Vec3> vBestPathG;
 
@@ -737,8 +739,8 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 			if (fnHasRazorback(pTarget))
 				continue;
 
-			const float flFoeYaw = H::Entities.GetEyeAngles(pTarget->entindex()).y;
-			const float flFoeDeltaYaw = H::Entities.GetDeltaAngles(pTarget->entindex()).y;
+			float flFoeYaw = H::Entities.GetEyeAngles(pTarget->entindex()).y;
+			float flFoeDeltaYaw = H::Entities.GetDeltaAngles(pTarget->entindex()).y;
 			Vec3 vLead = pTarget->m_vecOrigin();
 			Vec3 vLeadEye = vLead + pTarget->m_vecViewOffset();
 
@@ -751,18 +753,24 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 				F::Backtrack.GetValidRecords(vRawRecsT, vValidRecsT);
 				if (!vValidRecsT.empty() && !vValidRecsT.front()->m_bInvalid)
 				{
-					vLead = vValidRecsT.front()->m_vOrigin;
-					vLeadEye = vLead + pTarget->m_vecViewOffset();
+					const TickRecord* pFront = vValidRecsT.front();
+					vLead = pFront->m_vOrigin;
+					vLeadEye = pFront->m_bHasAngles ? pFront->m_vEyePos : (vLead + pTarget->m_vecViewOffset());
+					if (pFront->m_bHasAngles)
+					{
+						flFoeYaw = pFront->m_vEyeAngles.y;
+						flFoeDeltaYaw = pFront->m_vDeltaAngles.y;
+					}
 				}
 			}
 
 			if ((vMyPos - vLead).Length2D() > flMaxReach)
 				continue;
 
-			struct RecWalk_t { Vec3 vPos, vEye; float flYaw; };
+			struct RecWalk_t { Vec3 vPos, vEye; float flYaw, flDeltaYaw; };
 			RecWalk_t aRW[TRICKSTAB_HIST_DEPTH] = {};
 			int nRW = 0;
-			aRW[nRW++] = { vLead, vLeadEye, flFoeYaw };
+			aRW[nRW++] = { vLead, vLeadEye, flFoeYaw, flFoeDeltaYaw };
 			if (!vValidRecsT.empty())
 			{
 				const bool bFrontUsed = !vValidRecsT.front()->m_bInvalid;
@@ -777,7 +785,10 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 					const float flGhostBudget = 0.12f - float(iDrain) * TICK_INTERVAL;
 					if (flGhostBudget <= 0.02f || I::GlobalVars->curtime - pR->m_flSimTime > flGhostBudget)
 						continue;
-					aRW[nRW++] = { pR->m_vOrigin, pR->m_vOrigin + pTarget->m_vecViewOffset(), flFoeYaw };
+					const Vec3 vREye = pR->m_bHasAngles ? pR->m_vEyePos : (pR->m_vOrigin + pTarget->m_vecViewOffset());
+					const float flRYaw = pR->m_bHasAngles ? pR->m_vEyeAngles.y : flFoeYaw;
+					const float flRDelta = pR->m_bHasAngles ? pR->m_vDeltaAngles.y : flFoeDeltaYaw;
+					aRW[nRW++] = { pR->m_vOrigin, vREye, flRYaw, flRDelta };
 				}
 			}
 
@@ -793,7 +804,8 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 			for (int iRW = 0; iRW < nRW; iRW++)
 			{
 				const bool bHist = (iRW > 0);
-				float flWalkYaw = aRW[iRW].flYaw;
+				const float flWalkYaw = aRW[iRW].flYaw;
+				const float flWalkDelta = aRW[iRW].flDeltaYaw;
 				if (bHist)
 				{
 					vLead = aRW[iRW].vPos;
@@ -869,7 +881,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 					if (!SimWalkTick(pLocal, pTarget, iSide, vBackOff, vFarC, iHor, vFoePath, flWalkYaw, flFoeYawLive, !bHist, bHist, vOMin, vOMax, vTMin, vTMax, r.vPath, r.vEnd, r.vDir) || r.vPath.empty())
 						continue;
 
-					r.flScore = ScorePath(pLocal, pTarget, r.vPath, vFoePath, vLead, vLeadEye, flWalkYaw, flFoeDeltaYaw, flRange, vSwingMins, vSwingMaxs, r.vHitPos, r.vHitEye, r.vHitFoe, r.iHitTick, r.iHitCount, r.vHits);
+					r.flScore = ScorePath(pLocal, pTarget, r.vPath, vFoePath, vLead, vLeadEye, flWalkYaw, flWalkDelta, flRange, vSwingMins, vSwingMaxs, r.vHitPos, r.vHitEye, r.vHitFoe, r.iHitTick, r.iHitCount, r.vHits);
 					r.bHittable = r.flScore >= 0.f;
 					r.bValid = true;
 
@@ -899,7 +911,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 							{
 								std::vector<Vec3> vPT(r.vPath.begin() + nExit, r.vPath.end());
 								std::vector<Vec3> vFT(vFoePath.begin() + nExit, vFoePath.end());
-								r.flScore = ScorePath(pLocal, pTarget, vPT, vFT, vLead, vLeadEye, flWalkYaw, flFoeDeltaYaw, flRange, vSwingMins, vSwingMaxs, r.vHitPos, r.vHitEye, r.vHitFoe, r.iHitTick, r.iHitCount, r.vHits);
+								r.flScore = ScorePath(pLocal, pTarget, vPT, vFT, vLead, vLeadEye, flWalkYaw, flWalkDelta, flRange, vSwingMins, vSwingMaxs, r.vHitPos, r.vHitEye, r.vHitFoe, r.iHitTick, r.iHitCount, r.vHits);
 								r.bHittable = r.flScore >= 0.f;
 								if (r.bHittable)
 									r.iHitTick += int(nExit);
@@ -922,7 +934,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 								{
 									std::vector<Vec3> vPT(r.vPath.begin(), r.vPath.begin() + iEntry);
 									std::vector<Vec3> vFT(vFoePath.begin(), vFoePath.begin() + std::min(size_t(iEntry), vFoePath.size()));
-									r.flScore = ScorePath(pLocal, pTarget, vPT, vFT, vLead, vLeadEye, flWalkYaw, flFoeDeltaYaw, flRange, vSwingMins, vSwingMaxs, r.vHitPos, r.vHitEye, r.vHitFoe, r.iHitTick, r.iHitCount, r.vHits);
+									r.flScore = ScorePath(pLocal, pTarget, vPT, vFT, vLead, vLeadEye, flWalkYaw, flWalkDelta, flRange, vSwingMins, vSwingMaxs, r.vHitPos, r.vHitEye, r.vHitFoe, r.iHitTick, r.iHitCount, r.vHits);
 									r.bHittable = r.flScore >= 0.f;
 								}
 							}
@@ -983,6 +995,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 						for (int i = 0; i < 4; i++)
 							vCornersB[i] = vCorners[i];
 						flFoeYawB = flWalkYaw;
+						flFoeDeltaB = flWalkDelta;
 					}
 				}
 
@@ -1060,11 +1073,18 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 
 		if (bAbortFace)
 			fnCancelCommit();
+		else if (m_iCommitLeft == 0 && (m_vCommitDir - vMyPos).Length2D() < 16.f)
+		{
+			// Final stopped-time stab tick at arrival: hold position cleanly so ProcessMovement doesn't overshoot.
+			pCmd->forwardmove = 0.f;
+			pCmd->sidemove = 0.f;
+			pCmd->buttons &= ~(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
+		}
 		else
 		{
 			if (s_vCommitPath.size() >= 2)
 			{
-				const int iWp = std::clamp(s_iCommitLen - m_iCommitLeft, 0, int(s_vCommitPath.size()) - 1);
+				const int iWp = std::clamp(s_iCommitLen - m_iCommitLeft + 1, 1, int(s_vCommitPath.size()) - 1);
 				Vec3 vWp = s_vCommitPath[size_t(iWp)] - vMyPos;
 				vWp.z = 0.f;
 				if (vWp.Length2D() >= 1.f)
@@ -1180,12 +1200,12 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 		F::Ticks.m_iMaxUsrCmdProcessTicks - I::ClientState->chokedcommands - 1,
 		MAX_COMMANDS - I::ClientState->chokedcommands - 1 }), 0);
 
-	if (!m_bCommitting && m_bBestHittable && m_iMinTicks > 0 && pBestEnt
+	if (!m_bCommitting && m_bBestHittable && m_iMinTicks >= 2 && iBestTickG >= 1 && pBestEnt
+		&& G::CanPrimaryAttack && pWeapon->m_flSmackTime() < 0.f
 		&& !F::Ticks.m_bWarp && !F::Ticks.m_bDoubletap
 		&& m_iTotalPoints >= 1 && iMaxPacket >= m_iMinTicks)
 	{
 		const float flBehind = TrickstabBehind(vBestHitPosG, vBestHitFoeG, flFoeYawB);
-		const float flFoeDeltaB = H::Entities.GetDeltaAngles(pBestEnt->entindex()).y;
 		if (flBehind >= 0.5f && StabAt(vBestHitEyeG, vBestHitFoeG, flFoeYawB, flFoeDeltaB, flRange, vSwingMins, vSwingMaxs, pLocal, pBestEnt))
 		{
 			m_bCommitting = true;
