@@ -11,7 +11,6 @@ private:
 	void AutoJumpbug(CTFPlayer* pLocal, CUserCmd* pCmd);
 	void AutoEdgebug(CTFPlayer* pLocal, CUserCmd* pCmd);
 	void AutoRevJump(CTFPlayer* pLocal, CUserCmd* pCmd);
-	void AutoStrafe(CTFPlayer* pLocal, CUserCmd* pCmd);
 	void MovementLock(CTFPlayer* pLocal, CUserCmd* pCmd);
 	void BreakJump(CTFPlayer* pLocal, CUserCmd* pCmd);
 	void BreakShootSound(CTFPlayer* pLocal, CUserCmd* pCmd);
@@ -116,6 +115,7 @@ private:
 	float m_flBuybotStallClock = 0.f;
 
 public:
+	void AutoStrafe(CTFPlayer* pLocal, CUserCmd* pCmd);
 	bool JumpReleased(CTFPlayer* pLocal);
 	bool CanGroundJump(CTFPlayer* pLocal);
 	struct ProfileDumpResult_t

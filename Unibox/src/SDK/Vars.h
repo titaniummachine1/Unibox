@@ -506,6 +506,11 @@ NAMESPACE_BEGIN(Vars)
 			CVar(IgnoreRazorback, "Ignore razorback", false);
 			CVar(SwingPrediction, "Swing prediction", true);
 			CVar(WhipTeam, "Whip team", false);
+			CVar(AutoTrickstab, "Auto trickstab", false);
+			CVar(TrickstabAssist, "Trickstab assist", false);
+			CVarEnum(TrickstabSide, "Trickstab side", 0, NONE, nullptr,
+				VA_LIST("Automatic", "Manual"),
+				Automatic, Manual);
 			CVar(AutoWarp, "Auto warp", false);
 			CVarEnum(AutoWarpMode, "Warp mode", 0, NONE, nullptr,
 				VA_LIST("Normal", "Full"),
@@ -516,6 +521,7 @@ NAMESPACE_BEGIN(Vars)
 				Early, Late);
 			CVar(ChargeBot, "Charge bot", false);
 			CVar(ChargeBotFOV, "Charge bot FOV", 30.f, SLIDER_CLAMP | SLIDER_PRECISION, 5.f, 90.f);
+			CVar(TrickstabDraw, "Trickstab draw", false, NOSAVE | DEBUGVAR);
 
 			CVar(SwingTicks, "Swing ticks", 13, NOSAVE | DEBUGVAR | SLIDER_MIN, 0, 14);
 			CVar(SwingPredictLag, "Swing predict lag", true, NOSAVE | DEBUGVAR);

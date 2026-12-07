@@ -240,6 +240,17 @@ static void AimbotWeapons()
 		FToggle(Vars::Aimbot::Melee::IgnoreRazorback);
 		FToggle(Vars::Aimbot::Melee::SwingPrediction);
 		FToggle(Vars::Aimbot::Melee::WhipTeam);
+		FToggle(Vars::Aimbot::Melee::AutoTrickstab);
+		PushTransparent(!Vars::Aimbot::Melee::AutoTrickstab.Value);
+		{
+			FToggle(Vars::Aimbot::Melee::TrickstabAssist);
+			PushTransparent(!Vars::Aimbot::Melee::TrickstabAssist.Value);
+			{
+				FDropdown(Vars::Aimbot::Melee::TrickstabSide);
+			}
+			PopTransparent();
+		}
+		PopTransparent();
 		FToggle(Vars::Aimbot::Melee::AutoWarp);
 		PushTransparent(!Vars::Aimbot::Melee::AutoWarp.Value);
 		{
@@ -357,6 +368,7 @@ static void AimbotWeapons()
 				FToggle(Vars::Aimbot::Melee::SwingAccountPing);
 				FDropdown(Vars::Aimbot::Melee::SwingValidateMode);
 				FDropdown(Vars::Aimbot::Melee::BackstabFlags);
+				FToggle(Vars::Aimbot::Melee::TrickstabDraw);
 
 				EndPopup();
 			}
