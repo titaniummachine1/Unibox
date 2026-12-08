@@ -867,7 +867,7 @@ static void PlantWarpMoveTo(CTFPlayer* pLocal, CUserCmd* pCmd, const Vec3& vDest
 		flSpeed = std::min(flVel, 450.f);
 	}
 
-	const float flYaw = DEG2RAD(pCmd->viewangles.y);
+	const float flYaw = Math::Deg2Rad(pCmd->viewangles.y);
 	const float flC = cosf(flYaw), flS = sinf(flYaw);
 	const float flFwd = vWish.x * flC + vWish.y * flS;
 	const float flSide = vWish.x * flS - vWish.y * flC;
@@ -997,10 +997,8 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 			if (G::Attacking = SDK::IsAttacking(pLocal, pWeapon, pCmd, true))
 				F::Aimbot.m_eRanType = EWeaponType::MELEE;
 
-			const int iTicksToSmack = pWeapon->m_flSmackTime() > 0.f
-				? TIME_TO_TICKS(std::max(pWeapon->m_flSmackTime() - I::GlobalVars->curtime, 0.f))
-				: 0;
-			const bool bApplyAim = (!bChargingNow && !bChargePress) || (bChargingNow && bSolvedLive && iTicksToSmack <= 1);
+			const bool bSmackNow = pWeapon->m_flSmackTime() > 0.f && (I::GlobalVars->curtime + 1e-4f > pWeapon->m_flSmackTime());
+			const bool bApplyAim = (!bChargingNow && !bChargePress) || (bChargingNow && bSolvedLive && bSmackNow);
 			if (bApplyAim)
 			{
 				if ((bShouldPress || G::Attacking == 1) && bBacktrack)
@@ -1029,7 +1027,7 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		F::Ticks.m_iShiftedTicks,
 		F::Ticks.m_iMaxUsrCmdProcessTicks - I::ClientState->chokedcommands - 1,
 		MAX_COMMANDS - I::ClientState->chokedcommands - 1 }), 0);
-	const int iSmackTicks = std::max(int(ceilf(pWeapon->GetSmackDelay() / TICK_INTERVAL)) + 1, 2);
+	const int iSmackTicks = std::max(int(floorf((pWeapon->GetSmackDelay() + 1e-4f) / TICK_INTERVAL)) + 1, 2);
 	if (iMaxPacket < iSmackTicks + 1)
 		return false;
 
@@ -1063,7 +1061,7 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		if (vTo.Length2D() < 1.f)
 			return false;
 
-		const float flYaw = RAD2DEG(atan2f(vTo.y, vTo.x));
+		const float flYaw = Math::Rad2Deg(atan2f(vTo.y, vTo.x));
 		tS.m_flViewYaw = flYaw;
 		tS.m_MoveData.m_vecViewAngles = { 0.f, flYaw, 0.f };
 		tS.m_MoveData.m_flForwardMove = 450.f;
@@ -1137,15 +1135,15 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 
 		if (bEarlyCharge)
 		{
-			// Early ChargeReach: swing -> 2-tick post-swing delay (+swing tick = 3 walk ticks) -> 750u/s charge -> 128u smack
+			// Early ChargeReach: swing on C_0 -> IN_ATTACK2 on C_1 (2 walk ticks C_0..C_1) -> Charge ticks C_2..C_S -> Smack on C_S
 			auto fTryEarlyFrom = [&](const MoveStorage& tPreSwing, int iPreTicks) -> bool
 			{
 				MoveStorage tCharge = tPreSwing;
 				tCharge.m_iCacheSlot = -1;
-				for (int k = 0; k < 3; k++)
+				for (int k = 0; k < 2; k++)
 					fStepToward(tCharge, pTarget, false);
 				fStartChargeSim(tCharge);
-				for (int k = 3; k < iSmackTicks; k++)
+				for (int k = 2; k <= iSmackTicks; k++)
 					fStepToward(tCharge, pTarget, true);
 				return fTryHit(tCharge.m_MoveData.m_vecAbsOrigin, iPreTicks);
 			};
@@ -1299,18 +1297,32 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				if (m_flLastSmackTime != pWeapon->m_flSmackTime())
 					m_iChargeTicks = 0;
 				m_iChargeTicks++;
-				const int iTicksToSmack = TIME_TO_TICKS(std::max(pWeapon->m_flSmackTime() - I::GlobalVars->curtime, 0.f));
-				const int iSmackFull = GetSwingTime(pWeapon, false);
 				const bool bEarly = Vars::Aimbot::Melee::ChargeTiming.Value == Vars::Aimbot::Melee::ChargeTimingEnum::Early;
-				const int iPressAt = bEarly ? 2 : std::max(iSmackFull - 2, 1);
-				const bool bSmackJumped = m_flLastSmackTime == pWeapon->m_flSmackTime() && m_iLastSmackTicks - iTicksToSmack > 1;
+				const float flCurTime = I::GlobalVars->curtime;
+				// Exact TF2 ItemPostFrame ordering:
+				// - Early: press IN_ATTACK2 on C_1 (1 tick after IN_ATTACK so PrimaryAttack/EndClassSpecialSkill never cancels charge).
+				// - Late: press IN_ATTACK2 on C_{S-1} (exact tick before curtime > m_flSmackTime so Smack() runs on C_S with TF_COND_SHIELD_CHARGE).
+				const bool bNextTickSmacks = (flCurTime + TICK_INTERVAL - 1e-4f) > pWeapon->m_flSmackTime();
+				const bool bTriggerCharge = bEarly ? (m_iChargeTicks >= 1) : bNextTickSmacks;
 				m_flLastSmackTime = pWeapon->m_flSmackTime();
-				m_iLastSmackTicks = iTicksToSmack;
-				const bool bCompressed = bSmackJumped || (iTicksToSmack <= 3 && (F::Ticks.m_bWarp || F::Ticks.m_bDoubletap));
-				const int iMinTicks = bEarly ? 2 : 1;
-				if ((m_iChargeTicks >= iPressAt || bCompressed) && m_iChargeTicks >= iMinTicks)
-					m_eChargeState = ChargeState::Aim;
-				else if (m_iChargeTicks > 25)
+				m_iLastSmackTicks = TIME_TO_TICKS(std::max(pWeapon->m_flSmackTime() - flCurTime, 0.f));
+				if (bTriggerCharge)
+				{
+					pCmd->viewangles.x = m_vChargeAim.x;
+					pCmd->viewangles.y = m_vChargeAim.y;
+					pCmd->buttons |= IN_ATTACK2;
+					m_bChargeFired = true;
+					if (!F::Ticks.m_bDoubletap && !F::Ticks.m_bWarp)
+						G::SendPacket = true;
+					if (F::Ticks.m_bDoubletap && F::Ticks.GetTicks(pWeapon) > 0)
+					{
+						F::Ticks.m_bDoubletap = true;
+						F::Ticks.m_iShiftedGoal = std::min(F::Ticks.m_iShiftedGoal, std::max(F::Ticks.m_iShiftedTicks - std::max(m_iLastSmackTicks, 1), 0));
+					}
+					m_iChargeTarget = -1;
+					m_eChargeState = ChargeState::Idle;
+				}
+				else if (m_iChargeTicks > 30)
 				{
 					m_eChargeState = ChargeState::Idle;
 					m_iChargeTarget = -1;

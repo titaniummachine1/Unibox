@@ -1,5 +1,6 @@
 #include "AutoTrickstab.h"
 #include "AimbotMelee.h"
+#include "../../../Utils/Profiler/Profiler.h"
 
 #include "../AimbotGlobal/AimbotGlobal.h"
 #include "../../Simulation/MovementSimulation/MovementSimulation.h"

@@ -3417,10 +3417,12 @@ struct DmlBackend {
         if (FAILED(api.fn_DMLCreateDevice(d3d_device.Get(), DML_CREATE_DEVICE_FLAG_NONE, IID_PPV_ARGS(&dml_device)))) return false;
 
         const DML_FEATURE_LEVEL levels[] = {
-            DML_FEATURE_LEVEL_1_0, DML_FEATURE_LEVEL_2_0, DML_FEATURE_LEVEL_2_1,
-            DML_FEATURE_LEVEL_3_0, DML_FEATURE_LEVEL_4_0, DML_FEATURE_LEVEL_5_0, DML_FEATURE_LEVEL_6_0
+            DML_FEATURE_LEVEL_1_0, DML_FEATURE_LEVEL_2_0,
+            static_cast<DML_FEATURE_LEVEL>(0x2100), static_cast<DML_FEATURE_LEVEL>(0x3000),
+            static_cast<DML_FEATURE_LEVEL>(0x4000), static_cast<DML_FEATURE_LEVEL>(0x5000),
+            static_cast<DML_FEATURE_LEVEL>(0x6000)
         };
-        DML_FEATURE_QUERY_FEATURE_LEVELS fq{ _countof(levels), levels };
+        DML_FEATURE_QUERY_FEATURE_LEVELS fq{ static_cast<UINT>(std::size(levels)), levels };
         DML_FEATURE_DATA_FEATURE_LEVELS fd{};
         if (SUCCEEDED(dml_device->CheckFeatureSupport(DML_FEATURE_FEATURE_LEVELS, sizeof(fq), &fq, sizeof(fd), &fd))) {
             max_feature_level = fd.MaxSupportedFeatureLevel;
