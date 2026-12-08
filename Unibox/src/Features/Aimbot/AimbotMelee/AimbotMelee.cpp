@@ -294,9 +294,19 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			return;
 
 		Vec3 vOrigin = Vars::Aimbot::Melee::SwingPredictLag.Value ? tMoveStorage.m_vPredictedOrigin : tMoveStorage.m_MoveData.m_vecAbsOrigin;
-		auto& tRecord = m_mRecordMap[iIndex].emplace_front(
-			tTarget.m_pEntity->m_flSimulationTime() + TICKS_TO_TIME(iTick), vOrigin, tTarget.m_pEntity->m_vecMins(), tTarget.m_pEntity->m_vecMaxs()
-		);
+		auto& tRecord = m_mRecordMap[iIndex].emplace_front();
+		tRecord.m_flSimTime = tTarget.m_pEntity->m_flSimulationTime() + TICKS_TO_TIME(iTick);
+		tRecord.m_nTick = TIME_TO_TICKS(tRecord.m_flSimTime);
+		tRecord.m_vOrigin = vOrigin;
+		tRecord.m_vMins = tTarget.m_pEntity->m_vecMins();
+		tRecord.m_vMaxs = tTarget.m_pEntity->m_vecMaxs();
+		tRecord.m_bHasAngles = tTarget.m_pEntity->IsPlayer();
+		if (tRecord.m_bHasAngles)
+		{
+			tRecord.m_vEyePos = vOrigin + tTarget.m_pEntity->As<CTFPlayer>()->m_vecViewOffset();
+			tRecord.m_vEyeAngles = H::Entities.GetEyeAngles(iIndex);
+			tRecord.m_vDeltaAngles = H::Entities.GetDeltaAngles(iIndex);
+		}
 		tRecord.m_flModelScale = tTarget.m_pEntity->As<CBaseAnimating>()->m_flModelScale();
 	};
 
