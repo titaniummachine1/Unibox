@@ -39,6 +39,7 @@ private:
 	Vec3 m_vWarpAim = {};
 	float m_flWarpSimTime = 0.f;
 	bool m_bWarpBacktrack = false;
+	bool m_bWarpSwung = false;
 
 	std::unordered_map<int, std::deque<TickRecord>> m_mRecordMap;
 	std::unordered_map<int, std::vector<Vec3>> m_mPaths;

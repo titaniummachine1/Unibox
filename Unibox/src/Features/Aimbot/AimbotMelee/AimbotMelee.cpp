@@ -747,6 +747,7 @@ void CAimbotMelee::ResetWarp()
 	m_vWarpAim = {};
 	m_flWarpSimTime = 0.f;
 	m_bWarpBacktrack = false;
+	m_bWarpSwung = false;
 }
 
 static void PlantWarpMoveTo(CTFPlayer* pLocal, CUserCmd* pCmd, const Vec3& vDest)
@@ -843,7 +844,9 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 
 	if (m_bWarpCommitting)
 	{
-		if (!F::Ticks.m_bWarp || ++m_iWarpStep > 64)
+		if (pWeapon->m_flSmackTime() > 0.f)
+			m_bWarpSwung = true;
+		if (!F::Ticks.m_bWarp || ++m_iWarpStep > 64 || (m_bWarpSwung && pWeapon->m_flSmackTime() < 0.f))
 		{
 			ResetWarp();
 			return false;
@@ -914,12 +917,12 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		F::Ticks.m_iShiftedTicks,
 		F::Ticks.m_iMaxUsrCmdProcessTicks - I::ClientState->chokedcommands - 1,
 		MAX_COMMANDS - I::ClientState->chokedcommands - 1 }), 0);
-	const int iSmackTicks = std::max(int(ceilf(pWeapon->GetSmackDelay() / TICK_INTERVAL)), 1);
-	if (iMaxPacket < iSmackTicks)
+	const int iSmackTicks = std::max(int(ceilf(pWeapon->GetSmackDelay() / TICK_INTERVAL)) + 1, 2);
+	if (iMaxPacket < iSmackTicks + 1)
 		return false;
 
 	const bool bFull = Vars::Aimbot::Melee::AutoWarpMode.Value == Vars::Aimbot::Melee::AutoWarpModeEnum::Full;
-	const int iWindow = bFull ? std::max(iMaxPacket - iSmackTicks, 0) : iSmackTicks;
+	const int iWindow = bFull ? std::max(iMaxPacket - iSmackTicks - 1, 0) : iSmackTicks;
 
 	float flRange = SDK::AttribHookValue(pWeapon->GetSwingRange(), "melee_range_multiplier", pWeapon);
 	float flHull = SDK::AttribHookValue(18, "melee_bounds_multiplier", pWeapon);
@@ -1031,7 +1034,7 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		return false;
 
 	const int iSwingSim = bFull ? iBestLen : 0;
-	const int iLen = iSwingSim + iSmackTicks;
+	const int iLen = iSwingSim + iSmackTicks + 1;
 	if (iLen <= 0 || iLen > iMaxPacket)
 		return false;
 
@@ -1043,6 +1046,7 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	m_vWarpAim = vSolvedAngle;
 	m_flWarpSimTime = flBestSimTime;
 	m_bWarpBacktrack = bBestBacktrack;
+	m_bWarpSwung = pWeapon->m_flSmackTime() > 0.f;
 
 	F::Ticks.m_bWarp = true;
 	F::Ticks.m_iShiftedGoal = std::max(F::Ticks.m_iShiftedTicks - iLen + 1, 0);
