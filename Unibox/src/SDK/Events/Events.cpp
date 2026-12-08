@@ -4,6 +4,7 @@
 #include "../../Utils/Log/Log.h"
 #include "../../Utils/Profiler/Profiler.h"
 #include "../../Features/Aimbot/AutoHeal/AutoHeal.h"
+#include "../../Features/Aimbot/AimbotMelee/CombatTelemetry.h"
 #include "../../Features/Backtrack/Backtrack.h"
 #include "../../Features/CritHack/CritHack.h"
 #include "../../Features/Misc/Misc.h"
@@ -127,6 +128,15 @@ void CEventListener::FireGameEvent(IGameEvent* pEvent)
 	{
 		F::Resolver.PlayerHurt(pEvent);
 		const int iVictim = I::EngineClient->GetPlayerForUserID(pEvent->GetInt("userid"));
+		const int iAttacker = I::EngineClient->GetPlayerForUserID(pEvent->GetInt("attacker"));
+		if (pLocal && iAttacker == pLocal->entindex())
+		{
+			g_CombatTelemetry.LogEvent("PLAYER_HURT", std::format(
+				"{{\"victim\":{},\"dmg\":{},\"crit\":{},\"custom\":{},\"wid\":{},\"hp\":{}}}",
+				iVictim, pEvent->GetInt("damageamount"), pEvent->GetBool("crit") ? 1 : 0,
+				pEvent->GetInt("custom"), pEvent->GetInt("weaponid"), pEvent->GetInt("health")
+			));
+		}
 		if (iVictim > 0 && iVictim < CNeuralPrediction::kMaxPlayers)
 			F::NeuralPred.OnPlayerEvent(iVictim, false);
 		return;
@@ -134,6 +144,14 @@ void CEventListener::FireGameEvent(IGameEvent* pEvent)
 	case FNV1A::Hash32Const("player_death"):
 	{
 		const int iVictim = I::EngineClient->GetPlayerForUserID(pEvent->GetInt("userid"));
+		const int iAttacker = I::EngineClient->GetPlayerForUserID(pEvent->GetInt("attacker"));
+		if (pLocal && iAttacker == pLocal->entindex())
+		{
+			g_CombatTelemetry.LogEvent("PLAYER_DEATH", std::format(
+				"{{\"victim\":{},\"customkill\":{},\"weapon\":\"{}\"}}",
+				iVictim, pEvent->GetInt("customkill"), pEvent->GetString("weapon")
+			));
+		}
 		if (iVictim > 0 && iVictim < CNeuralPrediction::kMaxPlayers)
 			F::NeuralPred.OnPlayerEvent(iVictim, true);
 		return;

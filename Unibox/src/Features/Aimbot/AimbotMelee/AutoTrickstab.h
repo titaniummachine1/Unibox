@@ -32,6 +32,9 @@ private:
 public:
 	void Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd);
 	bool IsCommitting() const { return m_bCommitting; }
+	bool IsOldCommit() const { return m_bCommitOld; }
+	int GetCommitLeft() const { return m_iCommitLeft; }
+	int GetBonusLeft() const { return m_iBonusLeft; }
 
 	Vec3 m_vBestDir = {};
 	bool m_bHasBest = false;
@@ -41,6 +44,7 @@ public:
 
 private:
 	bool m_bCommitting = false;
+	bool m_bCommitOld = false;
 	int m_iClaimTick = 0;
 	Vec3 m_vCommitDir = {};
 	int m_iCommitLeft = 0;

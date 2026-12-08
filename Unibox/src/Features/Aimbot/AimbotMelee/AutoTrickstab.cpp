@@ -1,5 +1,6 @@
 #include "AutoTrickstab.h"
 #include "AimbotMelee.h"
+#include "CombatTelemetry.h"
 #include "../../../Utils/Profiler/Profiler.h"
 
 #include "../AimbotGlobal/AimbotGlobal.h"
@@ -656,6 +657,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 	auto fnCancelCommit = [&]()
 	{
 		m_bCommitting = false;
+		m_bCommitOld = false;
 		m_iCommitLeft = 0;
 		m_iBonusLeft = 0;
 		s_iCommitEnt = -1;
@@ -1317,6 +1319,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 		if (flBehind >= 0.5f && StabAt(vBestHitEyeG, vBestHitFoeG, flFoeYawB, flFoeDeltaB, flRange, vSwingMins, vSwingMaxs, pLocal, pBestEnt))
 		{
 			m_bCommitting = true;
+			m_bCommitOld = bOldG;
 			m_vCommitDir = vBestDestG;
 			m_iClaimTick = I::GlobalVars->tickcount;
 			m_iCommitLeft = m_iMinTicks;
@@ -1329,6 +1332,12 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 
 			F::Ticks.m_bWarp = true;
 			F::Ticks.m_iShiftedGoal = std::max(F::Ticks.m_iShiftedTicks - m_iMinTicks + 1, 0);
+
+			g_CombatTelemetry.Trigger("TRICKSTAB_CLAIM", std::format(
+				"{{\"ent\":{},\"old\":{},\"bestTick\":{},\"minT\":{},\"bank\":{},\"behind\":{:.3f},\"yaw\":{:.2f},\"dest\":[{:.1f},{:.1f},{:.1f}],\"foe\":[{:.1f},{:.1f},{:.1f}]}}",
+				s_iCommitEnt, bOldG ? 1 : 0, iBestTickG, m_iMinTicks, iBank, flBehind, flFoeYawB,
+				vBestDestG.x, vBestDestG.y, vBestDestG.z, vBestHitFoeG.x, vBestHitFoeG.y, vBestHitFoeG.z
+			));
 
 			// Claim tick immediately steers toward the first step so tick 0 isn't unsteered.
 			const Vec3 vClaimTarget = s_vCommitPath.size() >= 2 ? s_vCommitPath[1] : vBestDestG;

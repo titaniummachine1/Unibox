@@ -2,6 +2,9 @@
 #include "../../Utils/Profiler/Profiler.h"
 
 #include "../Aimbot/Aimbot.h"
+#include "../Aimbot/AimbotMelee/AimbotMelee.h"
+#include "../Aimbot/AimbotMelee/AutoTrickstab.h"
+#include "../Aimbot/AimbotMelee/CombatTelemetry.h"
 #include "../Aimbot/AutoDetonate/AutoDetonate.h"
 #include "../Backtrack/Backtrack.h"
 #include "../CritHack/CritHack.h"
@@ -118,6 +121,57 @@ void CCreateMove::Run(int nSequenceNum, float flInputSampleFrametime)
 		{ PERF_SCOPE("Visuals.CreateMove"); F::Visuals.CreateMove(pLocal, pWeapon, pCmd); }
 		{ PERF_SCOPE("Visuals.LocalAnimations"); F::Visuals.LocalAnimations(pLocal, pWeapon, pCmd); }
 #endif
+	}
+	{
+		CCombatTelemetry::TickSnap_t tSnap{};
+		tSnap.m_iTickCount = I::GlobalVars->tickcount;
+		tSnap.m_flCurTime = I::GlobalVars->curtime;
+		tSnap.m_iCmdNum = pCmd->command_number;
+		tSnap.m_iCmdTickCount = pCmd->tick_count;
+		tSnap.m_iTickBase = pLocal->m_nTickBase();
+		tSnap.m_iShiftedTicks = F::Ticks.m_iShiftedTicks;
+		tSnap.m_iShiftedGoal = F::Ticks.m_iShiftedGoal;
+		tSnap.m_iChoked = I::ClientState->chokedcommands;
+		tSnap.m_bWarp = F::Ticks.m_bWarp;
+		tSnap.m_bSendPacket = G::SendPacket;
+		tSnap.m_bPSilent = G::PSilentAngles;
+		tSnap.m_iAttacking = G::Attacking;
+		tSnap.m_iButtons = pCmd->buttons;
+		tSnap.m_vLocalPos = pLocal->m_vecOrigin();
+		tSnap.m_vLocalVel = pLocal->m_vecVelocity();
+		tSnap.m_vCmdView = pCmd->viewangles;
+		tSnap.m_vEngineView = I::EngineClient->GetViewAngles();
+		tSnap.m_bInCharge = pLocal->InCond(TF_COND_SHIELD_CHARGE);
+		tSnap.m_flChargeMeter = pLocal->m_flChargeMeter();
+		tSnap.m_flSmackTime = pWeapon ? pWeapon->m_flSmackTime() : -1.f;
+		tSnap.m_iChargeState = F::AimbotMelee.GetChargeStateInt();
+		tSnap.m_bWarpCommit = F::AimbotMelee.IsWarpActive();
+		tSnap.m_iWarpStep = F::AimbotMelee.GetWarpStep();
+		tSnap.m_bTrickCommit = F::AutoTrickstab.IsCommitting();
+		tSnap.m_iTrickLeft = F::AutoTrickstab.GetCommitLeft();
+		tSnap.m_iTrickBonus = F::AutoTrickstab.GetBonusLeft();
+
+		float flBestD2 = 1e30f;
+		for (auto pE : H::Entities.GetGroup(EntityEnum::PlayerEnemy))
+		{
+			if (!pE || pE->IsDormant())
+				continue;
+			auto pFoe = pE->As<CTFPlayer>();
+			if (!pFoe || !pFoe->IsAlive())
+				continue;
+			const float flD2 = tSnap.m_vLocalPos.DistToSqr(pFoe->m_vecOrigin());
+			if (flD2 < flBestD2)
+			{
+				flBestD2 = flD2;
+				tSnap.m_iTargetEnt = pFoe->entindex();
+				tSnap.m_vTargetPos = pFoe->m_vecOrigin();
+				tSnap.m_flTargetYaw = H::Entities.GetEyeAngles(pFoe->entindex()).y;
+				tSnap.m_flTargetDist = sqrtf(flD2);
+			}
+		}
+		const bool bBurst = F::Ticks.m_bWarp || F::AimbotMelee.IsWarpActive() || F::AimbotMelee.IsChargeBusy()
+			|| F::AutoTrickstab.IsCommitting() || tSnap.m_bInCharge;
+		g_CombatTelemetry.RecordTick(tSnap, bBurst);
 	}
 	{ PERF_SCOPE("EnginePrediction.End"); F::EnginePrediction.End(pLocal, pCmd); }
 		{ PERF_SCOPE("Resolver.CreateMove"); F::Resolver.CreateMove(); }

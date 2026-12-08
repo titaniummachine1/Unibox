@@ -696,13 +696,16 @@ void CTicks::CreateMove(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCm
 	}
 	else if (m_bWarp && !Vars::Doubletap::Warp.Value && !bPeekWarp && !F::AimbotMelee.IsWarpActive() && !F::AutoTrickstab.IsCommitting())
 		m_iShiftedGoal = m_iShiftedTicks;
-	if (F::AutoTrickstab.IsCommitting() && G::Attacking == 1)
+	const bool bTrickstabStab = F::AutoTrickstab.IsCommitting() && G::Attacking == 1;
+	if (bTrickstabStab)
 	{
 		m_bWarp = false;
 		m_iShiftedGoal = m_iShiftedTicks;
 	}
 	AntiWarp(pLocal, pCmd);
 	ManagePacket(pCmd);
+	if (bTrickstabStab && CanSendMove(m_bFinalTick))
+		G::SendPacket = true;
 
 	SaveShootPos(pLocal);
 	SaveShootAngle(pCmd);

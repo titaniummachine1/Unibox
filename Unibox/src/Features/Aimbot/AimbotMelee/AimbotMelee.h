@@ -41,6 +41,8 @@ private:
 	float m_flWarpSimTime = 0.f;
 	bool m_bWarpBacktrack = false;
 	bool m_bWarpSwung = false;
+	float m_flWarpSmackTime = -1.f;
+	bool m_bWarpSmacked = false;
 
 	enum class ChargeState { Idle, Tracking, Aim };
 	ChargeState m_eChargeState = ChargeState::Idle;
@@ -50,6 +52,8 @@ private:
 	Vec3 m_vChargeAim = {};
 	float m_flLastSmackTime = -1.f;
 	int m_iLastSmackTicks = 0;
+	float m_flChargeLockYaw = 0.f;
+	bool m_bChargeLockActive = false;
 
 	std::unordered_map<int, std::deque<TickRecord>> m_mRecordMap;
 	std::unordered_map<int, std::vector<Vec3>> m_mPaths;
@@ -65,6 +69,8 @@ public:
 
 	bool IsChargeBusy() const { return m_eChargeState != ChargeState::Idle; }
 	bool IsWarpActive() const { return m_bWarpCommitting; }
+	int GetWarpStep() const { return m_iWarpStep; }
+	int GetChargeStateInt() const { return int(m_eChargeState); }
 };
 
 ADD_FEATURE(CAimbotMelee, AimbotMelee);

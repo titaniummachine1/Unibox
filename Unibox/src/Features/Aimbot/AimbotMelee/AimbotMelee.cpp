@@ -1,4 +1,6 @@
 #include "AimbotMelee.h"
+#include "AutoTrickstab.h"
+#include "CombatTelemetry.h"
 #include "../../../Utils/Profiler/Profiler.h"
 
 #include "../Aimbot.h"
@@ -211,11 +213,19 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	m_vEyePos = pLocal->GetShootPos();
 	m_flRange = pWeapon->GetSwingRange();
 
-	if (Vars::Aimbot::Melee::ChargeReach.Value
+	const bool bLateChargeIdle = Vars::Aimbot::Melee::ChargeReach.Value
+		&& pLocal->m_iClass() == TF_CLASS_DEMOMAN
+		&& pLocal->m_flChargeMeter() >= 100.f
+		&& !Vars::Aimbot::Melee::AutoWarp.Value
+		&& Vars::Aimbot::Melee::ChargeTiming.Value == Vars::Aimbot::Melee::ChargeTimingEnum::Late
+		&& Vars::Aimbot::General::AutoShoot.Value;
+
+	if (bLateChargeIdle
+		|| (Vars::Aimbot::Melee::ChargeReach.Value
 		&& pLocal->m_iClass() == TF_CLASS_DEMOMAN
 		&& (pLocal->InCond(TF_COND_SHIELD_CHARGE)
 		|| (m_bChargeFired && pLocal->m_flChargeMeter() > 0.f)
-		|| (m_eChargeState != ChargeState::Idle && pLocal->m_flChargeMeter() > 0.f)))
+		|| (m_eChargeState != ChargeState::Idle && pLocal->m_flChargeMeter() > 0.f))))
 	{
 		m_flRange = kChargeReachDistance;
 	}
@@ -373,7 +383,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	m_vEyePos = vResolveOrigin + pLocal->m_vecViewOffset();
 	if (!Vars::Aimbot::Melee::ChargeReach.Value
 		|| pLocal->m_iClass() != TF_CLASS_DEMOMAN
-		|| !(pLocal->InCond(TF_COND_SHIELD_CHARGE) || (m_bChargeFired && pLocal->m_flChargeMeter() > 0.f) || (m_eChargeState != ChargeState::Idle && pLocal->m_flChargeMeter() > 0.f)))
+		|| !(bLateChargeIdle || pLocal->InCond(TF_COND_SHIELD_CHARGE) || (m_bChargeFired && pLocal->m_flChargeMeter() > 0.f) || (m_eChargeState != ChargeState::Idle && pLocal->m_flChargeMeter() > 0.f)))
 	{
 		m_flRange = pWeapon->GetSwingRange();
 	}
@@ -454,6 +464,7 @@ bool CAimbotMelee::CanBackstab(CBaseEntity* pTarget, CTFPlayer* pLocal, CTFWeapo
 
 		G::Attacking = true;
 		Aim(pCmd, vEyeAngles, Vars::Aimbot::General::AimTypeEnum::Plain);
+		SDK::FixMovement(pCmd, pCmd->viewangles);
 		F::Ticks.Start(pLocal, pCmd);
 		vEyeAngles = pCmd->viewangles;
 		vEyePos = pLocal->GetShootPos();
@@ -487,8 +498,9 @@ bool CAimbotMelee::CanBackstab(CBaseEntity* pTarget, CTFPlayer* pLocal, CTFWeapo
 		return flPosVsTargetViewDot > 0.0031f && flPosVsOwnerViewDot > 0.5f && flViewAnglesDot > -0.3f + 0.0031f;
 	};
 
+	const Vec3 vLiveEyeAngles = { 0.f, H::Entities.GetEyeAngles(pTarget->entindex()).y, 0.f };
 	const bool bUseRecordAngles = pRecord && pRecord->m_bHasAngles;
-	Vec3 vTargetAngles = { 0.f, bUseRecordAngles ? pRecord->m_vEyeAngles.y : H::Entities.GetEyeAngles(pTarget->entindex()).y, 0.f };
+	Vec3 vTargetAngles = bUseRecordAngles ? Vec3{ 0.f, pRecord->m_vEyeAngles.y, 0.f } : vLiveEyeAngles;
 	if (!(Vars::Aimbot::Melee::BackstabFlags.Value & Vars::Aimbot::Melee::BackstabFlagsEnum::AccountPing))
 	{
 		if (!fTestDots(vTargetAngles))
@@ -503,6 +515,9 @@ bool CAimbotMelee::CanBackstab(CBaseEntity* pTarget, CTFPlayer* pLocal, CTFWeapo
 		if (!fTestDots(vTargetAngles))
 			return false;
 	}
+	// TF2 server lag compensation does not rewind m_angEyeAngles (EyeAngles()); verify current live yaw too on past records.
+	if (bUseRecordAngles && !fTestDots(vLiveEyeAngles))
+		return false;
 
 	return true;
 }
@@ -533,6 +548,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	static thread_local std::vector<TickRecord*> vRecords = {};
 	vRawRecords.clear();
 	vRecords.clear();
+	const bool bBackstab = Vars::Aimbot::Melee::AutoBackstab.Value && pWeapon->GetWeaponID() == TF_WEAPON_KNIFE;
 	if (F::Backtrack.GetRecords(tTarget.m_pEntity, vRawRecords))
 	{
 		const auto vTimeMods = GetTimeMods();
@@ -541,12 +557,14 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			vRawRecords.push_back(&tRecord);
 		for (auto iTimeMod : vTimeMods)
 		{
-			F::Backtrack.GetValidRecords(vRawRecords, vRecords, pLocal, true, -TICKS_TO_TIME(iTimeMod));
+			F::Backtrack.GetValidRecords(vRawRecords, vRecords, pLocal, !(bBackstab && F::AutoTrickstab.IsCommitting() && !F::AutoTrickstab.IsOldCommit()), -TICKS_TO_TIME(iTimeMod));
 			vRawRecords.swap(vRecords);
 		}
 		vRecords.swap(vRawRecords);
 		if (vRecords.empty())
 			return false;
+		if (bBackstab && F::AutoTrickstab.IsCommitting() && !F::AutoTrickstab.IsOldCommit() && vRecords.size() > 1)
+			vRecords.resize(1);
 	}
 	else
 	{
@@ -580,7 +598,6 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 
 	CGameTrace trace = {};
 	CTraceFilterHitscan filter(pLocal);
-	const bool bBackstab = Vars::Aimbot::Melee::AutoBackstab.Value && pWeapon->GetWeaponID() == TF_WEAPON_KNIFE;
 	for (auto pRecord : vRecords)
 	{
 		const Vec3 vBoxMins = pRecord->m_vOrigin + pRecord->m_vMins, vBoxMaxs = pRecord->m_vOrigin + pRecord->m_vMaxs;
@@ -822,6 +839,15 @@ bool CAimbotMelee::SolveWarpAim(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponB
 	return iResult == 1;
 }
 
+static float CalcChargeTurnCap(CTFPlayer* pLocal)
+{
+	float flOrig = I::GlobalVars->frametime;
+	I::GlobalVars->frametime = TICK_INTERVAL;
+	float flCap = S::CTFPlayerShared_CalculateChargeCap.Call<float>(pLocal->m_Shared()) * 2.5f;
+	I::GlobalVars->frametime = flOrig;
+	return std::max(flCap, 0.1f);
+}
+
 void CAimbotMelee::ResetWarp()
 {
 	m_bWarpCommitting = false;
@@ -833,6 +859,10 @@ void CAimbotMelee::ResetWarp()
 	m_flWarpSimTime = 0.f;
 	m_bWarpBacktrack = false;
 	m_bWarpSwung = false;
+	m_flWarpSmackTime = -1.f;
+	m_bWarpSmacked = false;
+	m_flChargeLockYaw = 0.f;
+	m_bChargeLockActive = false;
 }
 
 void CAimbotMelee::TryArmChargeReach(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd, int iTargetEnt)
@@ -848,6 +878,20 @@ void CAimbotMelee::TryArmChargeReach(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, 
 		m_iChargeTicks = 0;
 		m_iChargeTarget = iTargetEnt;
 		m_vChargeAim = pCmd->viewangles;
+		if (iTargetEnt > 0)
+		{
+			if (auto pE = I::ClientEntityList->GetClientEntity(iTargetEnt); pE && !pE->IsDormant())
+			{
+				if (auto pFoe = pE->As<CTFPlayer>(); pFoe && pFoe->IsAlive() && pFoe->m_iTeamNum() != pLocal->m_iTeamNum())
+					m_vChargeAim = Math::CalcAngle(pLocal->GetShootPos(), pFoe->GetCenter());
+			}
+		}
+		const char* szTag = "CHARGEREACH_ARM";
+		g_CombatTelemetry.Trigger(szTag, std::format(
+			"{{\"ent\":{},\"timing\":{},\"warp\":{},\"camYaw\":{:.2f},\"aimYaw\":{:.2f}}}",
+			iTargetEnt, int(Vars::Aimbot::Melee::ChargeTiming.Value), F::Ticks.m_bWarp ? 1 : 0,
+			G::OriginalCmd.viewangles.y, m_vChargeAim.y
+		));
 	}
 }
 
@@ -946,9 +990,19 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	if (m_bWarpCommitting)
 	{
 		if (pWeapon->m_flSmackTime() > 0.f)
-			m_bWarpSwung = true;
-		if (!F::Ticks.m_bWarp || ++m_iWarpStep > 64 || (m_bWarpSwung && pWeapon->m_flSmackTime() < 0.f))
 		{
+			m_bWarpSwung = true;
+			m_flWarpSmackTime = pWeapon->m_flSmackTime();
+		}
+		const bool bSmackTickGrace = m_bWarpSwung && pWeapon->m_flSmackTime() < 0.f
+			&& !m_bWarpSmacked && m_flWarpSmackTime > 0.f
+			&& I::GlobalVars->curtime <= m_flWarpSmackTime + TICK_INTERVAL + 1e-4f;
+		if (!F::Ticks.m_bWarp || ++m_iWarpStep > 64 || (m_bWarpSwung && pWeapon->m_flSmackTime() < 0.f && !bSmackTickGrace))
+		{
+			g_CombatTelemetry.LogEvent("AUTOWARP_END", std::format(
+				"{{\"step\":{},\"swung\":{},\"smacked\":{},\"tw\":{}}}",
+				m_iWarpStep, m_bWarpSwung ? 1 : 0, m_bWarpSmacked ? 1 : 0, F::Ticks.m_bWarp ? 1 : 0
+			));
 			ResetWarp();
 			return false;
 		}
@@ -961,7 +1015,7 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 			return false;
 		}
 
-		if (m_iWarpStep < m_iWarpPressAt && pWeapon->m_flSmackTime() < 0.f)
+		if (m_iWarpStep < m_iWarpPressAt && pWeapon->m_flSmackTime() < 0.f && !bSmackTickGrace)
 			pCmd->buttons &= ~IN_ATTACK;
 
 		const bool bChargingNow = pLocal->InCond(TF_COND_SHIELD_CHARGE);
@@ -969,8 +1023,8 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		if (!bChargingNow && !bChargePress)
 			PlantWarpMoveTo(pLocal, pCmd, m_vWarpDest);
 
-		const bool bShouldPress = m_iWarpStep >= m_iWarpPressAt && G::CanPrimaryAttack && pWeapon->m_flSmackTime() < 0.f;
-		const bool bInSwing = pWeapon->m_flSmackTime() > 0.f;
+		const bool bShouldPress = m_iWarpStep >= m_iWarpPressAt && G::CanPrimaryAttack && pWeapon->m_flSmackTime() < 0.f && !m_bWarpSwung;
+		const bool bInSwing = pWeapon->m_flSmackTime() > 0.f || bSmackTickGrace;
 		if (bShouldPress || bInSwing)
 		{
 			Vec3 vAim = m_vWarpAim;
@@ -1007,11 +1061,52 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 			if (G::Attacking = SDK::IsAttacking(pLocal, pWeapon, pCmd, true))
 				F::Aimbot.m_eRanType = EWeaponType::MELEE;
 
-			const bool bSmackNow = pWeapon->m_flSmackTime() > 0.f && (I::GlobalVars->curtime + 1e-4f > pWeapon->m_flSmackTime());
-			const bool bApplyAim = (!bChargingNow && !bChargePress) || (bChargingNow && bSolvedLive && bSmackNow);
-			if (bApplyAim)
+			const float flSmackRef = pWeapon->m_flSmackTime() > 0.f ? pWeapon->m_flSmackTime() : m_flWarpSmackTime;
+			const bool bSmackNow = bSmackTickGrace || (flSmackRef > 0.f && (I::GlobalVars->curtime + 1e-4f > flSmackRef));
+			if (bSmackNow)
+				m_bWarpSmacked = true;
+
+			if (bChargePress)
 			{
-				if ((bShouldPress || G::Attacking == 1) && bBacktrack)
+				// Pre-charge IN_ATTACK2 tick in frozen time: silently lock client & server eye yaw toward target (0 turn restriction).
+				SDK::FixMovement(pCmd, m_vChargeAim);
+				pCmd->viewangles = m_vChargeAim;
+				G::PSilentAngles = true;
+				m_flChargeLockYaw = m_vChargeAim.y;
+				m_bChargeLockActive = true;
+			}
+			else if (bChargingNow)
+			{
+				// Active shield charge in frozen time: NEVER let viewangles jump back to mouse camera (triggers tf_playermove.cpp SnapEyeAngles).
+				const float flTurnCap = CalcChargeTurnCap(pLocal) * 0.95f;
+				if (!m_bChargeLockActive)
+				{
+					m_flChargeLockYaw = m_vChargeAim.y;
+					m_bChargeLockActive = true;
+				}
+				const Vec3 vC = pTarget->GetAbsOrigin() + (pTarget->m_vecMins() + pTarget->m_vecMaxs()) * 0.5f;
+				const float flLeadT = std::clamp(vEyeNow.DistTo(vC) / 750.f, 0.f, 0.25f);
+				const Vec3 vWant = Math::CalcAngle(vEyeNow, vC + pTarget->m_vecVelocity() * flLeadT);
+				const float flDesiredYaw = (bSmackNow && bSolvedLive) ? vAim.y : vWant.y;
+				m_flChargeLockYaw = Math::NormalizeAngle(m_flChargeLockYaw + std::clamp(Math::DeltaAngle(flDesiredYaw, m_flChargeLockYaw), -flTurnCap, flTurnCap));
+
+				Vec3 vCmdAng = pCmd->viewangles;
+				vCmdAng.y = m_flChargeLockYaw;
+				if (bSmackNow && bSolvedLive)
+				{
+					vCmdAng.x = vAim.x;
+					if (fabsf(Math::DeltaAngle(vAim.y, m_flChargeLockYaw)) <= flTurnCap)
+						vCmdAng.y = vAim.y;
+					if (bBacktrack)
+						pCmd->tick_count = TIME_TO_TICKS(flSimTime) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp());
+				}
+				SDK::FixMovement(pCmd, vCmdAng);
+				pCmd->viewangles = vCmdAng;
+				G::PSilentAngles = true;
+			}
+			else
+			{
+				if ((bShouldPress || G::Attacking == 1 || bSmackNow) && bBacktrack)
 					pCmd->tick_count = TIME_TO_TICKS(flSimTime) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp());
 
 				SDK::FixMovement(pCmd, vAim);
@@ -1019,10 +1114,30 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 				G::PSilentAngles = true;
 			}
 		}
-		else if (!bChargingNow && !bChargePress)
+		else if (bChargingNow)
+		{
+			const float flTurnCap = CalcChargeTurnCap(pLocal) * 0.95f;
+			if (!m_bChargeLockActive)
+			{
+				m_flChargeLockYaw = m_vChargeAim.y;
+				m_bChargeLockActive = true;
+			}
+			const Vec3 vEyeNow = pLocal->GetShootPos();
+			const Vec3 vC = pTarget->GetAbsOrigin() + (pTarget->m_vecMins() + pTarget->m_vecMaxs()) * 0.5f;
+			const float flLeadT = std::clamp(vEyeNow.DistTo(vC) / 750.f, 0.f, 0.25f);
+			const float flWantYaw = Math::CalcAngle(vEyeNow, vC + pTarget->m_vecVelocity() * flLeadT).y;
+			m_flChargeLockYaw = Math::NormalizeAngle(m_flChargeLockYaw + std::clamp(Math::DeltaAngle(flWantYaw, m_flChargeLockYaw), -flTurnCap, flTurnCap));
+			Vec3 vCmdAng = pCmd->viewangles;
+			vCmdAng.y = m_flChargeLockYaw;
+			SDK::FixMovement(pCmd, vCmdAng);
+			pCmd->viewangles = vCmdAng;
+			G::PSilentAngles = true;
+		}
+		else if (!bChargePress)
 		{
 			SDK::FixMovement(pCmd, m_vWarpAim);
 			pCmd->viewangles = m_vWarpAim;
+			G::PSilentAngles = true;
 		}
 		return true;
 	}
@@ -1063,6 +1178,7 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	const Vec3 vEyeOff = pLocal->m_vecViewOffset();
 	const Vec3 vMyPos = pLocal->m_vecOrigin();
 
+	const float flSimTurnCap = bEarlyCharge ? CalcChargeTurnCap(pLocal) * 0.95f : 360.f;
 	auto fStepToward = [&](MoveStorage& tS, CTFPlayer* pTarget, bool bCharge) -> bool
 	{
 		const Vec3 vPrev = tS.m_MoveData.m_vecAbsOrigin;
@@ -1071,7 +1187,9 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		if (vTo.Length2D() < 1.f)
 			return false;
 
-		const float flYaw = Math::Rad2Deg(atan2f(vTo.y, vTo.x));
+		float flYaw = Math::Rad2Deg(atan2f(vTo.y, vTo.x));
+		if (bCharge)
+			flYaw = Math::NormalizeAngle(tS.m_flViewYaw + std::clamp(Math::DeltaAngle(flYaw, tS.m_flViewYaw), -flSimTurnCap, flSimTurnCap));
 		tS.m_flViewYaw = flYaw;
 		tS.m_MoveData.m_vecViewAngles = { 0.f, flYaw, 0.f };
 		tS.m_MoveData.m_flForwardMove = 450.f;
@@ -1152,6 +1270,14 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 				tCharge.m_iCacheSlot = -1;
 				for (int k = 0; k < 2; k++)
 					fStepToward(tCharge, pTarget, false);
+				Vec3 vToC = pTarget->m_vecOrigin() - tCharge.m_MoveData.m_vecAbsOrigin;
+				vToC.z = 0.f;
+				if (vToC.Length2D() >= 1.f)
+				{
+					const float flLaunchYaw = Math::Rad2Deg(atan2f(vToC.y, vToC.x));
+					tCharge.m_flViewYaw = flLaunchYaw;
+					tCharge.m_MoveData.m_vecViewAngles = { 0.f, flLaunchYaw, 0.f };
+				}
 				fStartChargeSim(tCharge);
 				for (int k = 2; k <= iSmackTicks; k++)
 					fStepToward(tCharge, pTarget, true);
@@ -1209,9 +1335,17 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	m_flWarpSimTime = flBestSimTime;
 	m_bWarpBacktrack = bBestBacktrack;
 	m_bWarpSwung = pWeapon->m_flSmackTime() > 0.f;
+	m_flWarpSmackTime = pWeapon->m_flSmackTime();
+	m_bWarpSmacked = false;
 
 	F::Ticks.m_bWarp = true;
 	F::Ticks.m_iShiftedGoal = std::max(F::Ticks.m_iShiftedTicks - iLen + 1, 0);
+
+	g_CombatTelemetry.Trigger("AUTOWARP_COMMIT", std::format(
+		"{{\"ent\":{},\"bestLen\":{},\"len\":{},\"smackT\":{},\"full\":{},\"early\":{},\"chgReady\":{},\"range\":{:.1f},\"dest\":[{:.1f},{:.1f},{:.1f}],\"pos\":[{:.1f},{:.1f},{:.1f}]}}",
+		m_iWarpEnt, iBestLen, iLen, iSmackTicks, bFull ? 1 : 0, bEarlyCharge ? 1 : 0, bChargeReachReady ? 1 : 0, flUseRange,
+		m_vWarpDest.x, m_vWarpDest.y, m_vWarpDest.z, vMyPos.x, vMyPos.y, vMyPos.z
+	));
 
 	if (iBestLen > 0)
 		PlantWarpMoveTo(pLocal, pCmd, m_vWarpDest);
@@ -1248,7 +1382,8 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 
 	if (Vars::Aimbot::Melee::ChargeBot.Value
 		&& pLocal->m_iClass() == TF_CLASS_DEMOMAN
-		&& pLocal->InCond(TF_COND_SHIELD_CHARGE))
+		&& pLocal->InCond(TF_COND_SHIELD_CHARGE)
+		&& !m_bWarpCommitting)
 	{
 		CBaseEntity* pFoe = nullptr;
 		auto fValidFoe = [&](IClientEntity* pE) -> CBaseEntity*
@@ -1278,9 +1413,21 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			const float flLeadT = std::clamp(flDist / 750.f, 0.f, 0.5f);
 			Vec3 vAimAt = vC + pFoe->As<CTFPlayer>()->m_vecVelocity() * flLeadT;
 			const Vec3 vWant = Math::CalcAngle(vEyeNow, vAimAt);
-			if (vWant.DeltaAngle(pCmd->viewangles).Length2D() <= Vars::Aimbot::Melee::ChargeBotFOV.Value)
-				pCmd->viewangles.y = vWant.y;
+			const float flRefYaw = m_bChargeLockActive ? m_flChargeLockYaw : pCmd->viewangles.y;
+			if (fabsf(Math::DeltaAngle(vWant.y, pCmd->viewangles.y)) <= Vars::Aimbot::Melee::ChargeBotFOV.Value
+				|| m_bChargeLockActive)
+			{
+				const float flTurnCap = CalcChargeTurnCap(pLocal) * 0.95f;
+				const float flNewYaw = Math::NormalizeAngle(flRefYaw + std::clamp(Math::DeltaAngle(vWant.y, flRefYaw), -flTurnCap, flTurnCap));
+				m_flChargeLockYaw = flNewYaw;
+				m_bChargeLockActive = true;
+				pCmd->viewangles.y = flNewYaw;
+			}
 		}
+	}
+	else if (!pLocal->InCond(TF_COND_SHIELD_CHARGE) && m_eChargeState == ChargeState::Idle && !m_bWarpCommitting)
+	{
+		m_bChargeLockActive = false;
 	}
 
 	if (Vars::Aimbot::Melee::ChargeReach.Value
@@ -1301,7 +1448,13 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 					if (auto pE = I::ClientEntityList->GetClientEntity(m_iChargeTarget); pE && !pE->IsDormant())
 					{
 						if (auto pFoe = pE->As<CTFPlayer>(); pFoe && pFoe->IsAlive() && pFoe->m_iTeamNum() != pLocal->m_iTeamNum())
-							m_vChargeAim = Math::CalcAngle(pLocal->GetShootPos(), pFoe->GetCenter());
+						{
+							const Vec3 vC = pFoe->GetCenter();
+							const Vec3 vEyeNow = pLocal->GetShootPos();
+							const float flRem = std::max(pWeapon->m_flSmackTime() - I::GlobalVars->curtime, 0.f);
+							const float flLeadT = std::clamp(vEyeNow.DistTo(vC) / 750.f, 0.f, std::max(flRem, TICK_INTERVAL));
+							m_vChargeAim = Math::CalcAngle(vEyeNow, vC + pFoe->m_vecVelocity() * flLeadT);
+						}
 					}
 				}
 				if (m_flLastSmackTime != pWeapon->m_flSmackTime())
@@ -1318,17 +1471,45 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				m_iLastSmackTicks = TIME_TO_TICKS(std::max(pWeapon->m_flSmackTime() - flCurTime, 0.f));
 				if (bTriggerCharge)
 				{
-					pCmd->viewangles.x = m_vChargeAim.x;
-					pCmd->viewangles.y = m_vChargeAim.y;
-					pCmd->buttons |= IN_ATTACK2;
-					m_bChargeFired = true;
-					if (!F::Ticks.m_bDoubletap && !F::Ticks.m_bWarp)
-						G::SendPacket = true;
-					if (F::Ticks.m_bDoubletap && F::Ticks.GetTicks(pWeapon) > 0)
+					bool bBaseAlreadyHits = false;
+					if (!bEarly && m_iChargeTarget > 0)
 					{
-						F::Ticks.m_bDoubletap = true;
-						F::Ticks.m_iShiftedGoal = std::min(F::Ticks.m_iShiftedGoal, std::max(F::Ticks.m_iShiftedTicks - std::max(m_iLastSmackTicks, 1), 0));
+						if (auto pE = I::ClientEntityList->GetClientEntity(m_iChargeTarget); pE && !pE->IsDormant())
+						{
+							if (auto pFoe = pE->As<CTFPlayer>(); pFoe && pFoe->IsAlive())
+							{
+								float flBaseR = SDK::AttribHookValue(pWeapon->GetSwingRange(), "melee_range_multiplier", pWeapon);
+								float flHullR = SDK::AttribHookValue(18, "melee_bounds_multiplier", pWeapon);
+								if (pLocal->m_flModelScale() > 1.f) { flBaseR *= pLocal->m_flModelScale(); flHullR *= pLocal->m_flModelScale(); }
+								bBaseAlreadyHits = WarpHitAt(pLocal->GetShootPos(), pFoe, pFoe->m_vecOrigin(), pFoe->m_vecMins(), pFoe->m_vecMaxs(),
+									flBaseR, { -flHullR, -flHullR, -flHullR }, { flHullR, flHullR, flHullR }, pLocal);
+							}
+						}
 					}
+
+					if (!bBaseAlreadyHits)
+					{
+						SDK::FixMovement(pCmd, m_vChargeAim);
+						pCmd->viewangles.x = m_vChargeAim.x;
+						pCmd->viewangles.y = m_vChargeAim.y;
+						pCmd->buttons |= IN_ATTACK2;
+						m_bChargeFired = true;
+						m_flChargeLockYaw = m_vChargeAim.y;
+						m_bChargeLockActive = true;
+						G::PSilentAngles = true;
+						if (!F::Ticks.m_bDoubletap && !F::Ticks.m_bWarp)
+							G::SendPacket = true;
+						if (F::Ticks.m_bDoubletap && F::Ticks.GetTicks(pWeapon) > 0)
+						{
+							F::Ticks.m_bDoubletap = true;
+							F::Ticks.m_iShiftedGoal = std::min(F::Ticks.m_iShiftedGoal, std::max(F::Ticks.m_iShiftedTicks - std::max(m_iLastSmackTicks, 1), 0));
+						}
+					}
+					g_CombatTelemetry.LogEvent("CHARGEREACH_TRIGGER", std::format(
+						"{{\"early\":{},\"skipBase\":{},\"ct\":{:.4f},\"smack\":{:.4f},\"cTicks\":{},\"yaw\":{:.2f},\"warp\":{}}}",
+						bEarly ? 1 : 0, bBaseAlreadyHits ? 1 : 0, flCurTime, pWeapon->m_flSmackTime(),
+						m_iChargeTicks, m_vChargeAim.y, F::Ticks.m_bWarp ? 1 : 0
+					));
 					m_iChargeTarget = -1;
 					m_eChargeState = ChargeState::Idle;
 				}
@@ -1501,6 +1682,23 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		{
 			if (tTarget.m_bBacktrack)
 				pCmd->tick_count = TIME_TO_TICKS(tTarget.m_pRecord->m_flSimTime) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp());
+			if (pWeapon->GetWeaponID() == TF_WEAPON_KNIFE && (F::AutoTrickstab.IsCommitting() || Vars::Aimbot::Melee::AutoBackstab.Value))
+			{
+				const Vec3 vPEye = tTarget.m_pEntity->IsPlayer() ? H::Entities.GetEyeAngles(tTarget.m_pEntity->entindex()) : Vec3{};
+				const Vec3 vPO = tTarget.m_pRecord ? tTarget.m_pRecord->m_vOrigin : tTarget.m_pEntity->m_vecOrigin();
+				const Vec3 vPE = tTarget.m_pEntity->m_vecOrigin();
+				g_CombatTelemetry.LogEvent("KNIFE_ATTACK", std::format(
+					"{{\"ent\":{},\"cmd\":{},\"ctc\":{},\"bt\":{},\"recSim\":{:.4f},\"liveSim\":{:.4f},\"lerp\":{:.4f},\"recAng\":{:.2f},\"liveAng\":{:.2f},\"aim\":[{:.2f},{:.2f}],\"myEye\":[{:.1f},{:.1f},{:.1f}],\"recPos\":[{:.1f},{:.1f},{:.1f}],\"livePos\":[{:.1f},{:.1f},{:.1f}],\"tcommit\":{}}}",
+					tTarget.m_pEntity->entindex(), pCmd->command_number, pCmd->tick_count, tTarget.m_bBacktrack ? 1 : 0,
+					tTarget.m_pRecord ? tTarget.m_pRecord->m_flSimTime : 0.f, tTarget.m_pEntity->m_flSimulationTime(),
+					F::Backtrack.GetFakeInterp(),
+					tTarget.m_pRecord ? tTarget.m_pRecord->m_vEyeAngles.y : vPEye.y, vPEye.y,
+					tTarget.m_vAngleTo.x, tTarget.m_vAngleTo.y,
+					m_vEyePos.x, m_vEyePos.y, m_vEyePos.z,
+					vPO.x, vPO.y, vPO.z, vPE.x, vPE.y, vPE.z,
+					F::AutoTrickstab.IsCommitting() ? 1 : 0
+				));
+			}
 		}
 		else
 		{
@@ -1519,6 +1717,19 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			G::PSilentAngles = true;
 		}
 		break;
+	}
+
+	if (!bHitAny && (pCmd->buttons & IN_ATTACK) && G::CanPrimaryAttack && pWeapon->m_flSmackTime() < 0.f)
+	{
+		for (const auto& tTarget : vTargets)
+		{
+			if (tTarget.m_iTargetType == TargetEnum::Player && tTarget.m_pEntity
+				&& pLocal->m_vecOrigin().DistToSqr(tTarget.m_pEntity->m_vecOrigin()) <= 450.f * 450.f)
+			{
+				TryArmChargeReach(pLocal, pWeapon, pCmd, tTarget.m_pEntity->entindex());
+				break;
+			}
+		}
 	}
 
 	if (!bHitAny && Vars::Aimbot::General::AutoShoot.Value)
