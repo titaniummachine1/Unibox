@@ -40,6 +40,7 @@ private:
 	Vec3 m_vWarpAim = {};
 	float m_flWarpSimTime = 0.f;
 	bool m_bWarpBacktrack = false;
+	bool m_bWarpSwung = false;
 
 	enum class ChargeState { Idle, Tracking, Aim };
 	ChargeState m_eChargeState = ChargeState::Idle;
