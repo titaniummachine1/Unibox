@@ -47,6 +47,24 @@ private:
 	void CancelRollingSend();
 
 public:
+	// Server-visible vs local pose for the fake-peek test. The server's position is
+	// the predicted origin of the LAST RELEASED command (what it has actually
+	// applied); the local one is the live predicted player. While the roll is
+	// healthy the two must not follow the peek movement - that is the property the
+	// unit test asserts, and the reason the peek cannot be seen.
+	struct RollingDebug_t
+	{
+		bool m_bActive = false;
+		int m_iPending = 0;
+		int m_iDepth = 0;
+		int m_iLastReleased = 0;
+		bool m_bServerValid = false;
+		Vec3 m_vServerOrigin = {};
+		Vec3 m_vLocalOrigin = {};
+		Vec3 m_vAnchorOrigin = {};
+	};
+	RollingDebug_t GetRollingDebug(CTFPlayer* pLocal) const;
+
 	bool m_bPeekPlaced = false;
 	Vec3 m_vPeekPivot = {};
 	Vec3 m_vPeekPivotAng = {};

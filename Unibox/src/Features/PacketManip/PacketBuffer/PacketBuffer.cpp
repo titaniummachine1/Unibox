@@ -79,6 +79,32 @@ bool FakePeekGetCapture(int iSequence, MoveStorage& tMove)
 	return true;
 }
 
+CPacketBuffer::RollingDebug_t CPacketBuffer::GetRollingDebug(CTFPlayer* pLocal) const
+{
+	RollingDebug_t tDebug = {};
+	tDebug.m_bActive = m_tRollingWindow.Active();
+	tDebug.m_iPending = static_cast<int>(m_tRollingWindow.Size());
+	tDebug.m_iDepth = m_iRollingDepth;
+	tDebug.m_iLastReleased = m_tRollingWindow.LastReleased();
+	tDebug.m_vAnchorOrigin = m_vPeekPivot;
+	if (pLocal)
+		tDebug.m_vLocalOrigin = pLocal->m_vecOrigin();
+
+	// What the server actually has: the predicted origin of the last RELEASED
+	// command. Everything still in the window is local-only, which is exactly why
+	// the peek is invisible while the roll is healthy.
+	if (tDebug.m_iLastReleased > 0)
+	{
+		MoveStorage tMove = {};
+		if (FakePeekGetCapture(tDebug.m_iLastReleased, tMove))
+		{
+			tDebug.m_vServerOrigin = tMove.m_MoveData.m_vecAbsOrigin;
+			tDebug.m_bServerValid = true;
+		}
+	}
+	return tDebug;
+}
+
 // Build a candidate for one side, beginning at the caller's saved pre-command
 // state. This is geometry only: it does not schedule scope, shoot, modify
 // buffered commands or prove that the server will accept or reproduce it.
@@ -773,6 +799,30 @@ void CPacketBuffer::RunPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket
 	if (!pLocal || !pCmd || !pSendPacket)
 		return;
 
+	// Server-visible vs local pose, sampled (every 4th tick) and only while
+	// capturing. This is what the fake-peek unit test asserts on: while the roll is
+	// healthy the server origin must stay at the anchor while the local origin is
+	// out at the peek.
+	if (g_CombatTelemetry.IsCapturing())
+	{
+		static int s_iLastPoseTick = -8;
+		const int iPoseTick = I::GlobalVars ? I::GlobalVars->tickcount : 0;
+		if (iPoseTick - s_iLastPoseTick >= 4)
+		{
+			s_iLastPoseTick = iPoseTick;
+			const auto tPose = GetRollingDebug(pLocal);
+			if (tPose.m_bActive || tPose.m_bServerValid)
+			{
+				g_CombatTelemetry.LogEvent("FAKEPEEK_POSE", std::format(
+					"{{\"act\":{},\"pend\":{},\"rel\":{},\"srv\":[{:.2f},{:.2f},{:.2f}],\"loc\":[{:.2f},{:.2f},{:.2f}],\"anc\":[{:.2f},{:.2f},{:.2f}]}}",
+					tPose.m_bActive ? 1 : 0, tPose.m_iPending, tPose.m_iLastReleased,
+					tPose.m_vServerOrigin.x, tPose.m_vServerOrigin.y, tPose.m_vServerOrigin.z,
+					tPose.m_vLocalOrigin.x, tPose.m_vLocalOrigin.y, tPose.m_vLocalOrigin.z,
+					tPose.m_vAnchorOrigin.x, tPose.m_vAnchorOrigin.y, tPose.m_vAnchorOrigin.z));
+			}
+		}
+	}
+
 	if (!Vars::AutoPeek::Enabled.Value || !Vars::AutoPeek::FakePeek.Value || !m_bPeekPlaced)
 	{
 		if (m_tRollingWindow.Active())
@@ -822,7 +872,9 @@ void CPacketBuffer::RunPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket
 		{
 			m_bPeekOwnsMovement = true;
 		}
-		else if (++m_iPeekMovementTicks >= m_iRollingDepth)
+		// Budget is spent by MOVEMENT, not by elapsed ticks: standing still behind
+		// the anchor must not burn the window and then freeze the player.
+		else if (bMovingInput && ++m_iPeekMovementTicks >= m_iRollingDepth)
 			m_bPeekBudgetExhausted = true;
 		*pSendPacket = RollingShouldSend();
 		m_bPeekRun = m_iPeekMovementTicks > 0 || m_tRollingWindow.Size() > 0;
@@ -831,10 +883,11 @@ void CPacketBuffer::RunPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket
 
 	if (!m_bPeekCommitted && !m_bPeekReturning)
 	{
-		// PrePrediction will start rolling on movement when the channel is
-		// ready. Do not allow another movement feature to bypass that guard.
-		if (bMovingInput && !(pCmd->buttons & IN_ATTACK))
-			m_bPeekOwnsMovement = true;
+		// PrePrediction owns the decision to start a roll, and it is the only place
+		// that freezes the command - and only on the tick a roll really started.
+		// Freezing here on movement input alone was the bug: whenever StartRolling
+		// refused (channel busy, velocity above its start gate) the player was
+		// pinned in place with nothing recorded.
 		return;
 	}
 
