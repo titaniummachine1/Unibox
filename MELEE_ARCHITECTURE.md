@@ -84,3 +84,45 @@ full-range miss); `netErr` = resolved record vs live origin at that tick.
 `TRICKSTAB_MIN_BEHIND` (0.5), `TRICKSTAB_EXTENSION` (450), `TRICKSTAB_MINK_PAD` (1),
 `kChargeReachDistance` (128), `kEarlyChargePressStep` (3), `CHARGE_REACH` band pad
 (36), swing margin (range − 2 in MeleeSwingTrace.h).
+
+## Target module boundary (next refactor)
+
+The planner is currently inline in `RunAutoWarp`. The agreed target separates it
+from the engine with injected callbacks so it can be reused across projects:
+
+```cpp
+struct WarpPlanInput
+{
+    MeleePose_t self;            // eye, feet, mins, maxs, velocity, bank
+    MeleePose_t target;          // origin/mins/maxs/eye angles + record
+    float flRange, flHull;       // base swing range + hull
+    int iMaxPacket, iSmackTicks; // choke budget + windup
+    bool bChargeReady, bEarly;   // ChargeReach availability/timing
+    bool bPlainPass;             // dual-sim first tick vs charge-only
+};
+
+struct WarpSimOps                  // injected by the client
+{
+    bool (*StepTick)(void* pCtx, MoveStorage& tState);     // F::MoveSim / MeleeEngineStep
+    bool (*SwingTrace)(void* pCtx, CTFPlayer* pTarget,
+        const Vec3& vEye, const Vec3& vAim, float flRange); // DoSwingTrace (vtable 460)
+    void* pCtx;
+};
+
+struct WarpPlan
+{
+    bool bValid;                 // verified hit only
+    int iTargetEnt, iTotalTicks, iPressStep, iChargePressStep;
+    bool bUsesCharge, bEarlyCharge, bBacktrack;
+    float flLaunchYaw, flEffectiveRange, flTargetSimTime;
+    Vec3 vDest, vImpactAim;
+    std::vector<Vec3> vPath, vWorldMoves;
+    std::vector<StepCmd> vCmds;  // replayed verbatim by the executor
+};
+
+WarpPlan PlanMeleeWarp(const WarpPlanInput& in, const WarpSimOps& ops);
+```
+
+Executor contract (unchanged): replay `vCmds[step]` verbatim; plant the charge
+press at `iChargePressStep`; rewind tick_count to the record on the swing tick;
+never re-aim or re-steer inside a commit.

@@ -1139,6 +1139,52 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 	}
 }
 
+// Step one simulated tick toward the target. Reusable across projects: pure
+// function of (target, turn cap, state) - no class state, no globals.
+// RCS pass one resolves a neutral tick without collision, aims at the closest
+// AABB point; pass two runs the real tick with the recorded world direction.
+static bool MeleeStepToward(CTFPlayer* pTarget, float flSimTurnCap, MoveStorage& tS, bool bCharge,
+	std::vector<Vec3>& vPath, std::vector<Vec3>& vMoves, std::vector<float>& vYaws)
+{
+	const Vec3 vCoast = MeleeRcsCoastNoCollision(tS);
+	const Vec3 vFeet = pTarget->m_vecOrigin();
+	const Vec3 vClosest = vCoast.Clamp(vFeet + pTarget->m_vecMins(), vFeet + pTarget->m_vecMaxs());
+	Vec3 vTo = vClosest - vCoast;
+	vTo.z = 0.f;
+	const bool bMove = vTo.Length2D() >= 1.f;
+	float flYaw = bMove ? Math::Rad2Deg(atan2f(vTo.y, vTo.x)) : tS.m_flViewYaw;
+	if (bCharge)
+		flYaw = Math::NormalizeAngle(tS.m_flViewYaw + std::clamp(Math::DeltaAngle(flYaw, tS.m_flViewYaw), -flSimTurnCap, flSimTurnCap));
+	tS.m_flViewYaw = flYaw;
+	tS.m_MoveData.m_vecViewAngles = { 0.f, flYaw, 0.f };
+	tS.m_MoveData.m_flForwardMove = bMove ? 450.f : 0.f;
+	tS.m_MoveData.m_flSideMove = 0.f;
+	tS.m_MoveData.m_flUpMove = 0.f;
+	const float flRadians = Math::Deg2Rad(flYaw);
+	vMoves.push_back({ cosf(flRadians) * tS.m_MoveData.m_flForwardMove,
+		sinf(flRadians) * tS.m_MoveData.m_flForwardMove, 0.f });
+	vYaws.push_back(flYaw);
+	F::MoveSim.RunTick(tS);
+	vPath.push_back(tS.m_MoveData.m_vecAbsOrigin);
+	return !tS.m_bFailed;
+}
+
+// Start the shield-charge movement model on a sim state (Demo only).
+static void MeleeStartChargeSim(CTFPlayer* pLocal, MoveStorage& tCharge)
+{
+	static auto tf_demoman_charge_drain_time = H::ConVars.FindVar("tf_demoman_charge_drain_time");
+	const float flDuration = SDK::AttribHookValue(tf_demoman_charge_drain_time ? tf_demoman_charge_drain_time->GetFloat() : 1.5f, "mod_charge_time", pLocal);
+	tCharge.m_iCacheSlot = -1;
+	tCharge.m_bCharging = true;
+	tCharge.m_tGround = tCharge.m_tAir = { MoveModelEnum::Charge };
+	tCharge.m_flChargeMeter = std::max(pLocal->m_flChargeMeter(), 0.f);
+	tCharge.m_flChargeDrain = flDuration > 0.f ? 100.f / flDuration * TICK_INTERVAL : 100.f;
+	tCharge.m_flChargeExitSpeed = pLocal->CalculateMaxSpeed(true);
+	tCharge.m_flChargeExitCap = tCharge.m_tPhysics.m_flAirCap;
+	tCharge.m_tPhysics.m_flAirCap = tCharge.m_tPhysics.m_flChargeSpeed;
+	tCharge.m_MoveData.m_flMaxSpeed = tCharge.m_MoveData.m_flClientMaxSpeed = tCharge.m_tPhysics.m_flChargeSpeed;
+}
+
 static bool WarpHitAt(const Vec3& vEye, CTFPlayer* pTarget, const Vec3& vFeet,
 	const Vec3& vMin, const Vec3& vMax, float flRange, const Vec3& vSwingMins,
 	const Vec3& vSwingMaxs, CTFPlayer* pLocal, const Vec3* pAimOverride = nullptr, Vec3* pAimOut = nullptr)
@@ -1533,48 +1579,12 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	auto fStepToward = [&](MoveStorage& tS, CTFPlayer* pTarget, bool bCharge,
 		std::vector<Vec3>& vPath, std::vector<Vec3>& vMoves, std::vector<float>& vYaws) -> bool
 	{
-		// RCS pass one: resolve one neutral tick without collision. Aim at the closest
-		// point on the target AABB (not its center) from the resolved position - the
-		// whole simulation uses the closest-AABB point, same as the swing trace.
-		const Vec3 vCoast = MeleeRcsCoastNoCollision(tS);
-		const Vec3 vFeet = pTarget->m_vecOrigin();
-		const Vec3 vClosest = vCoast.Clamp(vFeet + pTarget->m_vecMins(), vFeet + pTarget->m_vecMaxs());
-		Vec3 vTo = vClosest - vCoast;
-		vTo.z = 0.f;
-		const bool bMove = vTo.Length2D() >= 1.f;
-		float flYaw = bMove ? Math::Rad2Deg(atan2f(vTo.y, vTo.x)) : tS.m_flViewYaw;
-		if (bCharge)
-			flYaw = Math::NormalizeAngle(tS.m_flViewYaw + std::clamp(Math::DeltaAngle(flYaw, tS.m_flViewYaw), -flSimTurnCap, flSimTurnCap));
-		tS.m_flViewYaw = flYaw;
-		tS.m_MoveData.m_vecViewAngles = { 0.f, flYaw, 0.f };
-		tS.m_MoveData.m_flForwardMove = bMove ? 450.f : 0.f;
-		tS.m_MoveData.m_flSideMove = 0.f;
-		tS.m_MoveData.m_flUpMove = 0.f;
-		const float flRadians = Math::Deg2Rad(flYaw);
-		vMoves.push_back({ cosf(flRadians) * tS.m_MoveData.m_flForwardMove,
-			sinf(flRadians) * tS.m_MoveData.m_flForwardMove, 0.f });
-		vYaws.push_back(flYaw);
-		// RCS pass two: run the actual tick from the unchanged state with this recorded world
-		// direction; normal collision handling applies. (Engine sim per-frame destabilizes the live
-		// prediction, so the search uses MoveSim; the chosen path is verified with the game swing trace.)
-		F::MoveSim.RunTick(tS);
-		vPath.push_back(tS.m_MoveData.m_vecAbsOrigin);
-		return !tS.m_bFailed;
+		return MeleeStepToward(pTarget, flSimTurnCap, tS, bCharge, vPath, vMoves, vYaws);
 	};
 
 	auto fStartChargeSim = [&](MoveStorage& tCharge)
 	{
-		static auto tf_demoman_charge_drain_time = H::ConVars.FindVar("tf_demoman_charge_drain_time");
-		const float flDuration = SDK::AttribHookValue(tf_demoman_charge_drain_time ? tf_demoman_charge_drain_time->GetFloat() : 1.5f, "mod_charge_time", pLocal);
-		tCharge.m_iCacheSlot = -1;
-		tCharge.m_bCharging = true;
-		tCharge.m_tGround = tCharge.m_tAir = { MoveModelEnum::Charge };
-		tCharge.m_flChargeMeter = std::max(pLocal->m_flChargeMeter(), 0.f);
-		tCharge.m_flChargeDrain = flDuration > 0.f ? 100.f / flDuration * TICK_INTERVAL : 100.f;
-		tCharge.m_flChargeExitSpeed = pLocal->CalculateMaxSpeed(true);
-		tCharge.m_flChargeExitCap = tCharge.m_tPhysics.m_flAirCap;
-		tCharge.m_tPhysics.m_flAirCap = tCharge.m_tPhysics.m_flChargeSpeed;
-		tCharge.m_MoveData.m_flMaxSpeed = tCharge.m_MoveData.m_flClientMaxSpeed = tCharge.m_tPhysics.m_flChargeSpeed;
+		MeleeStartChargeSim(pLocal, tCharge);
 	};
 
 	CTFPlayer* pBestEnt = nullptr;
