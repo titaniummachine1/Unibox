@@ -93,19 +93,55 @@ bool CSpreadOptimizer::BuildKernel(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 		return false;
 
 	const bool bFixed = F::NoSpreadHitscan.IsFixedSpread(pWeapon);
+	const bool bKnownSeed = F::NoSpreadHitscan.UsesClientSeed();
+	// Client-seeded: the shot uses exactly this value, and it is readable now
+	// (Createmove runs NoSpread at :218, AFTER Aimbot.Run at :205, so
+	// NoSpreadHitscan::m_iSeed is still the previous command's at aim time).
+	// The synced server-seed prediction is not used here yet: it needs the
+	// private time-mantissa solve, and enumerating all 256 is a correct - if
+	// average - fallback until that is exposed without a header rebuild.
+	const int iSeed = bKnownSeed && G::CurrentUserCmd ? int(G::CurrentUserCmd->random_seed) & 255 : -1;
 	const bool bBonus = !bFixed && TICKS_TO_TIME(pLocal->m_nTickBase()) - pWeapon->m_flLastFireTime() > (iBullets > 1 ? 0.25f : 1.25f);
 	const int iFirst = bBonus && !SDK::AttribHookValue(0.f, "mult_spread_scale_first_shot", pWeapon) ? 1 : 0;
-	if (m_iKernelBullets == iBullets && m_iKernelFirst == iFirst && m_bKernelFixed == bFixed && !m_vKernel.empty())
+	if (m_iKernelBullets == iBullets && m_iKernelFirst == iFirst && m_bKernelFixed == bFixed
+		&& m_bDeterministic == bKnownSeed && m_iDeterministicSeed == iSeed
+		&& !m_vKernel.empty())
 		return true;
 
 	m_iKernelBullets = iBullets;
 	m_iKernelFirst = iFirst;
 	m_bKernelFixed = bFixed;
+	m_bDeterministic = bKnownSeed;
+	m_iDeterministicSeed = iSeed;
 	m_vKernel.clear();
 	m_vKernel.reserve(SpreadSeeds + MaxBullets);
 	m_vSeedPellets.clear();
 	m_flKernelWeight = 0.f;
 	m_bPrior = !bFixed;
+
+	// Seed known (client-seeded, fixed spread, or a synced server-seed
+	// prediction): the pattern is not a distribution, it is one concrete set of
+	// pellets. Score exactly those, so the objective is "how many of the pellets
+	// I am about to fire land", not an average over 256 patterns. Everything
+	// downstream (Score/Refine) is unchanged - only what the kernel holds.
+	if (bKnownSeed)
+	{
+		SpreadMath::Shot_t tShot = {};
+		tShot.m_iSeed = iSeed;
+		tShot.m_flSpread = m_flSpread;
+		tShot.m_iBullets = iBullets;
+		tShot.m_bFixed = bFixed;
+		tShot.m_bFirstPerfect = iFirst != 0;
+
+		// GetPellets already scales by spread; the kernel stores unit offsets
+		// because Score() multiplies each entry by m_flSpread itself.
+		for (auto& tPellet : SpreadMath::GetPellets(tShot))
+			m_vKernel.push_back({ tPellet.m_flRight / m_flSpread, tPellet.m_flUp / m_flSpread, 1.f });
+
+		m_flKernelWeight = float(m_vKernel.size());
+		return !m_vKernel.empty();
+	}
+
 	if (bFixed)
 	{
 		for (int i = 0; i < iBullets; i++)
@@ -477,13 +513,26 @@ bool CSpreadOptimizer::Optimize(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBase
 	if (flA != flSeedA || flB != flSeedB)
 		vAimPos = Point(flA, flB);
 
-	const float flCoverage = m_flOpenHits > 0.f ? tBest.m_flHits / m_flOpenHits : 0.f;
-	// For a multi-pellet weapon the pellet fraction can never reach 100%, so the
-	// gate uses the reachable per-shot statement instead: "at least one pellet
-	// lands, for every seed". Single bullet: this is exactly the same number.
-	m_flGuarantee = m_vSeedPellets.empty() ? flCoverage : tBest.m_flGuarantee;
-	m_flPerfect = m_vSeedPellets.empty() ? flCoverage : tBest.m_flPerfect;
-	m_flCoverage = m_flGuarantee;
+	float flCoverage;
+	if (m_bDeterministic)
+	{
+		// One seed, exact pattern: coverage is the fraction of the pellets that
+		// will actually be fired and land. 100% here is a deterministic
+		// full-damage statement - the whole pattern connects - not an average.
+		flCoverage = m_iKernelBullets > 0 ? tBest.m_flHits / float(m_iKernelBullets) : 0.f;
+		m_flGuarantee = flCoverage;
+		m_flPerfect = tBest.m_flHits >= float(m_iKernelBullets) ? 1.f : 0.f;
+	}
+	else
+	{
+		flCoverage = m_flOpenHits > 0.f ? tBest.m_flHits / m_flOpenHits : 0.f;
+		// For a multi-pellet weapon the pellet fraction can never reach 100%, so
+		// the gate uses the reachable per-shot statement instead: "at least one
+		// pellet lands, for every seed". Single bullet: the same number.
+		m_flGuarantee = m_vSeedPellets.empty() ? flCoverage : tBest.m_flGuarantee;
+		m_flPerfect = m_vSeedPellets.empty() ? flCoverage : tBest.m_flPerfect;
+	}
+	m_flCoverage = flCoverage;
 	PERF_WORK(m_iTraces, 0, 0, 0);
 
 	// Nothing scored (no open hits) / not a single seed in the entire space

@@ -94,6 +94,12 @@ private:
 	// spread (i.e. exactly the case m_bPrior covers, so scoring stays on the
 	// cached grid and never consumes the trace budget).
 	std::vector<SeedPellet_t> m_vSeedPellets = {};
+	// When the seed for this shot is known (client-seeded, fixed spread, or a
+	// synced server-seed prediction), the pattern is not a distribution: it is
+	// one concrete set of pellets. Then the kernel holds that single pattern and
+	// the score is a deterministic pellet count, not an average over 256.
+	bool m_bDeterministic = false;
+	int m_iDeterministicSeed = -1;
 	float m_flKernelWeight = 0.f;
 	int m_iKernelBullets = 0, m_iKernelFirst = -1;
 	bool m_bKernelFixed = false;
@@ -137,6 +143,9 @@ public:
 	// Full-damage guarantee: fraction of seeds for which every pellet lands.
 	// Reaches 1 at close range; that is the shot worth firing a shotgun for.
 	float GetPerfect() const { return m_flPerfect; }
+	// True when the last score was computed for one known seed's exact pattern
+	// rather than averaged over the whole seed space.
+	bool IsDeterministic() const { return m_bDeterministic; }
 	bool Applies(CTFPlayer* pLocal, CTFWeaponBase* pWeapon);
 	bool Optimize(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBaseEntity* pTarget, const matrix3x4* aBones, float flModelScale, const Vec3& vHullMins, const Vec3& vHullMaxs, const Vec3& vEye, Vec3& vAimPos, ITraceFilter& tTraceFilter, int& iRemainingTraces);
 };
