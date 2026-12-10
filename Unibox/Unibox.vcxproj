@@ -1159,10 +1159,10 @@
   </ItemGroup>
   <ItemGroup>
   </ItemGroup>
-  <!-- In-game trickstab self test: fast-build.ps1 -UnitTest. Only these two
-       files change, so switching it on or off costs a two-file build. -->
+  <!-- In-game trickstab self test: fast-build.ps1 -UnitTest. Only these three
+       files change, so switching it on or off costs a three-file build. -->
   <ItemGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64' and '$(UniboxUnitTest)'=='true'">
-    <ClCompile Update="src\Features\Aimbot\AimbotMelee\AutoTrickstab.cpp;src\Features\Createmove\Createmove.cpp">
+    <ClCompile Update="src\Features\Aimbot\AimbotMelee\AutoTrickstab.cpp;src\Features\Createmove\Createmove.cpp;src\Hooks\CHLClient_FrameStageNotify.cpp">
       <PreprocessorDefinitions>TRICKSTAB_UNIT_TEST;%(PreprocessorDefinitions)</PreprocessorDefinitions>
     </ClCompile>
   </ItemGroup>

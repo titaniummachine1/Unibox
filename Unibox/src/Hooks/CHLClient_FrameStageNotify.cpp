@@ -5,6 +5,7 @@
 #include "../Features/Aimbot/AimbotProjectile/AimbotProjectile.h"
 #include "../Features/Aimbot/AimbotProjectile/ProjProfiler.h"
 #include "../Features/Aimbot/AutoDetonate/AutoDetonate.h"
+#include "../Features/Aimbot/AimbotMelee/AutoTrickstab.h"
 #include "../Features/Backtrack/Backtrack.h"
 #include "../Features/Binds/Binds.h"
 #include "../Features/CheatDetection/CheatDetection.h"
@@ -125,6 +126,9 @@ MAKE_HOOK(CHLClient_FrameStageNotify, U::Memory.GetVirtual(I::Client, 35), void,
 		break;
 	}
 	case FRAME_RENDER_START:
+#ifdef TRICKSTAB_UNIT_TEST
+		{ PERF_SCOPE("AutoTrickstab.UnitTestMenu"); F::AutoTrickstab.RunUnitTestMenu(); }
+#endif
 #ifndef TEXTMODE
 		if (I::EngineClient && I::EngineClient->IsTakingScreenshot())
 			SDK::NotifyCleanScreenshot();

@@ -250,7 +250,7 @@ static int s_nEngineStepTickCount = 0;
 static float s_flEngineStepCurTime = 0.f, s_flEngineStepFrameTime = 0.f;
 static bool s_bEngineStepFirstTime = false, s_bEngineStepInPrediction = false;
 
-static bool TrickstabEngineBegin(CTFPlayer* pLocal, int iSequence)
+bool MeleeEngineBegin(CTFPlayer* pLocal, int iSequence)
 {
 	if (!pLocal || !I::Prediction || !I::GameMovement || !I::MoveHelper || !I::GlobalVars || !I::MemAlloc)
 		return false;
@@ -265,7 +265,7 @@ static bool TrickstabEngineBegin(CTFPlayer* pLocal, int iSequence)
 	if (!s_pEngineStepSave)
 		return false;
 	CPredictionCopy tSave = { PC_EVERYTHING, s_pEngineStepSave, PC_DATA_PACKED, pLocal, PC_DATA_NORMAL };
-	tSave.TransferData("TrickstabEngineBegin", pLocal->entindex(), pMap);
+	tSave.TransferData("MeleeEngineBegin", pLocal->entindex(), pMap);
 
 	s_nEngineStepTickCount = I::GlobalVars->tickcount;
 	s_flEngineStepCurTime = I::GlobalVars->curtime;
@@ -281,7 +281,7 @@ static bool TrickstabEngineBegin(CTFPlayer* pLocal, int iSequence)
 	return true;
 }
 
-static void TrickstabEngineEnd(CTFPlayer* pLocal)
+void MeleeEngineEnd(CTFPlayer* pLocal)
 {
 	if (!pLocal)
 		return;
@@ -296,13 +296,13 @@ static void TrickstabEngineEnd(CTFPlayer* pLocal)
 	if (auto pMap = pLocal->GetPredDescMap(); pMap && s_pEngineStepSave)
 	{
 		CPredictionCopy tRestore = { PC_EVERYTHING, pLocal, PC_DATA_NORMAL, s_pEngineStepSave, PC_DATA_PACKED };
-		tRestore.TransferData("TrickstabEngineEnd", pLocal->entindex(), pMap);
+		tRestore.TransferData("MeleeEngineEnd", pLocal->entindex(), pMap);
 	}
 }
 
 // One tick of the walk: load the planned state, run the game's movement, read the
 // result back. bPath records the position after the tick, as the plan path does.
-static bool TrickstabEngineStep(CTFPlayer* pLocal, MoveStorage& tStorage, int iSequence, int iStep, bool bPath)
+bool MeleeEngineStep(CTFPlayer* pLocal, MoveStorage& tStorage, int iSequence, int iStep, bool bPath)
 {
 	if (!pLocal || !I::Prediction || !I::GameMovement || !I::GlobalVars)
 		return false;
@@ -432,7 +432,7 @@ static bool SimWalkTick(CTFPlayer* pLocal, CTFPlayer* pFoe, int iSide, const Vec
 	bool bOrbited = false;
 	int iTanSide = 0;
 
-	if (!TrickstabEngineBegin(pLocal, iSequence))
+	if (!MeleeEngineBegin(pLocal, iSequence))
 		return false;
 	for (int i = 0; i < iTicks; i++)
 	{
@@ -539,7 +539,7 @@ static bool SimWalkTick(CTFPlayer* pLocal, CTFPlayer* pFoe, int iSide, const Vec
 			mv.m_flForwardMove = vCmd[0];
 			mv.m_flSideMove = vCmd[1];
 		}
-		if (!TrickstabEngineStep(pLocal, tStorage, iSequence, i, true))
+		if (!MeleeEngineStep(pLocal, tStorage, iSequence, i, true))
 			break;
 		if (bBreakHull)
 		{
@@ -553,7 +553,7 @@ static bool SimWalkTick(CTFPlayer* pLocal, CTFPlayer* pFoe, int iSide, const Vec
 		}
 	}
 
-	TrickstabEngineEnd(pLocal);
+	MeleeEngineEnd(pLocal);
 	pLocal->SetAbsOrigin(vLocalAbsSave);
 	pLocal->m_vecOrigin() = vLocalOrgSave;
 	if (bPoseFoe)
@@ -594,7 +594,7 @@ static bool SimWalkGhost(CTFPlayer* pLocal, const Vec3& vGoal, int iTicks, std::
 			vHoldDir = vInit * (1.f / flInitL);
 	}
 
-	if (!TrickstabEngineBegin(pLocal, iSequence))
+	if (!MeleeEngineBegin(pLocal, iSequence))
 		return false;
 	for (int i = 0; i < iTicks; i++)
 	{
@@ -620,11 +620,11 @@ static bool SimWalkGhost(CTFPlayer* pLocal, const Vec3& vGoal, int iTicks, std::
 		Vec3 vWorldH = TrickstabWorldMove(flYaw, mv.m_flForwardMove, mv.m_flSideMove);
 		vWorldH.z = TrickstabHopJump(tStorage) ? 1.f : 0.f;
 		vMovesOut.push_back(vWorldH);
-		if (!TrickstabEngineStep(pLocal, tStorage, iSequence, i, true))
+		if (!MeleeEngineStep(pLocal, tStorage, iSequence, i, true))
 			break;
 	}
 
-	TrickstabEngineEnd(pLocal);
+	MeleeEngineEnd(pLocal);
 	vEndOut = mv.m_vecAbsOrigin;
 	vPathOut = tStorage.m_vPath;
 	return !tStorage.m_bFailed && vPathOut.size() >= 2 && vMovesOut.size() + 1 == vPathOut.size();
@@ -1500,7 +1500,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 					Vec3 vSim = tLS.m_MoveData.m_vecAbsOrigin;
 					vStraightPath.push_back(vSim);
 					auto& tM = tLS.m_MoveData;
-					if (TrickstabEngineBegin(pLocal, iSeqS))
+					if (MeleeEngineBegin(pLocal, iSeqS))
 					{
 					for (int t = 1; t <= iHorS; t++)
 					{
@@ -1527,7 +1527,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 						tM.m_flUpMove = 0.f;
 						vWorldS.z = TrickstabHopJump(tLS) ? 1.f : 0.f;
 						const Vec3 vPrev = vSim;
-						if (!TrickstabEngineStep(pLocal, tLS, iSeqS, t - 1, false))
+						if (!MeleeEngineStep(pLocal, tLS, iSeqS, t - 1, false))
 							break;
 						vSim = tM.m_vecAbsOrigin;
 						vStraightPath.push_back(vSim);
@@ -1553,7 +1553,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 						else
 							iStraightHits = 0;
 					}
-					TrickstabEngineEnd(pLocal);
+					MeleeEngineEnd(pLocal);
 					}
 				}
 				iStraightLen = bStraightHit ? int(vStraightMoves.size()) : 0;
@@ -2203,13 +2203,14 @@ namespace
 	float g_flTestReturnAt = 0.f;	// when to teleport back to the spot
 	bool g_bTestWasCommitting = false;
 	float g_flTestStart = 0.f;
-	float g_flTestDiagAt = 0.f;
 	int g_iTestActionCount = 0;
 	int g_iTestMode = 0;			// phase 0: 0 spot, 1 walk. phase 1: 0 plain, 1 charge-early, 2 charge-late
 	int g_iTestPhase = 0;			// 0 trickstab (spy), 1 autowarp (demoman, keeps its charge shield)
 	bool g_bTestPhaseReady = false;	// class + melee weapon confirmed, spot teleport queued
 	float g_flTestClassAt = 0.f;	// rate limit for joinclass re-issue
 	float g_flTestPhaseStart = 0.f;	// phase start curtime (timeout safety)
+	int g_iTestReturnTries = 0;		// bounded retries for ONE return teleport (setpos can be refused)
+	float g_flTestIdleSince = 0.f;	// last commit end / phase start, for the slow reposition net
 
 	bool TrickstabTestCommand(const char* sCommand, CTFPlayer* pLocal)
 	{
@@ -2334,6 +2335,29 @@ namespace
 			TrickstabTestCommand("slot3", pLocal);
 			return false;
 		}
+		// Fresh server: the player is unassigned, and HandleCommand_JoinClass
+		// silently ignores joinclass until a valid team is joined (tf_player.cpp:
+		// "can only join a class after you join a valid team"). Join the team
+		// OPPOSITE the walking bots so they are enemies - same team means the
+		// aimbot's PlayerEnemy group is empty and no warp ever plans. No bots
+		// visible yet: wait and retry (they spawn with the map populator).
+		if (pLocal->m_iTeamNum() < 2)
+		{
+			int iBotTeam = 0;
+			for (int i = 1; i <= I::EngineClient->GetMaxClients(); i++)
+			{
+				auto pE = I::ClientEntityList->GetClientEntity(i);
+				if (!pE || pE->IsDormant())
+					continue;
+				auto pBot = pE->As<CTFPlayer>();
+				if (!pBot || pBot == pLocal)
+					continue;
+				if (pBot->m_iTeamNum() >= 2) { iBotTeam = pBot->m_iTeamNum(); break; }
+			}
+			if (iBotTeam)
+				TrickstabTestCommand(iBotTeam == 3 ? "jointeam red" : "jointeam blue", pLocal);
+			return false;
+		}
 		// Class not active yet: request it (desired class latches, respawn follows). Also re-issue
 		// when dead even if the desired class already matches - the finish `kill` leaves the player
 		// dead with the same desired class, and without a fresh joinclass there is no respawn.
@@ -2360,6 +2384,33 @@ namespace
 		I::EngineClient->ClientCmd_Unrestricted("kill");
 		U::Core.m_bUnload = true;
 	}
+}
+
+// Createmove (and thus RunUnitTest) never runs at the main menu, so a fresh
+// TF2 start could never reach the rig's changelevel. FrameStageNotify fires
+// every frame including the menu; this forces the level change from there as
+// soon as a unit test is requested. curtime is frozen at the menu, so the
+// retry throttle uses the wall clock instead of TrickstabTestCommand's.
+void CAutoTrickstab::RunUnitTestMenu()
+{
+	if (!I::EngineClient || !I::GlobalVars)
+		return;
+	if (g_iTestStage >= 2)
+		return; // already running (or finished) in-game
+	if (I::EngineClient->IsInGame() && SDK::GetLevelName().find("tr_walkway_rc2") != std::string::npos)
+		return; // Createmove owns it from here
+	std::ifstream tModeFile("C:/gitProjects/amalgam-unibox/output/unittest_mode.txt");
+	if (!tModeFile)
+		return; // no test requested
+	static auto s_tpNext = std::chrono::steady_clock::now();
+	const auto tpNow = std::chrono::steady_clock::now();
+	if (tpNow < s_tpNext)
+		return;
+	s_tpNext = tpNow + std::chrono::seconds(3);
+	if (g_iTestStage == 0)
+		SDK::Output("trickstab_test", "Unit test: loading tr_walkway_rc2 (main menu)", INFO_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST | OUTPUT_MENU | OUTPUT_DEBUG);
+	g_iTestStage = 1;
+	I::EngineClient->ClientCmd_Unrestricted("changelevel tr_walkway_rc2");
 }
 
 void CAutoTrickstab::RunUnitTest(CTFPlayer* pLocal, CUserCmd* pCmd)
@@ -2453,6 +2504,8 @@ void CAutoTrickstab::RunUnitTest(CTFPlayer* pLocal, CUserCmd* pCmd)
 	{
 		g_bTestPhaseReady = true;
 		g_flTestReturnAt = I::GlobalVars->curtime + 0.5f; // one teleport when the phase starts
+		g_iTestReturnTries = 0;
+		g_flTestIdleSince = I::GlobalVars->curtime;
 	}
 
 	const float flNow = I::GlobalVars->curtime;
@@ -2497,16 +2550,18 @@ void CAutoTrickstab::RunUnitTest(CTFPlayer* pLocal, CUserCmd* pCmd)
 		// phase 1 cycles plain/charge-early/charge-late. Only the one fixed spot
 		// is ever teleported to.
 		g_bTestWasCommitting = false;
+		g_iTestReturnTries = 0;
+		g_flTestIdleSince = flNow;
 		if (g_iTestPhase == 0)
 		{
 			g_iTestMode = 1 - g_iTestMode;
 			if (g_iTestMode == 0)
-				g_flTestReturnAt = flNow + 1.f;
+				g_flTestReturnAt = flNow + 0.5f;
 		}
 		else if (g_iTestPhase == 1)
 		{
 			g_iTestMode = (g_iTestMode + 1) % 3;
-			g_flTestReturnAt = flNow + 1.f;
+			g_flTestReturnAt = flNow + 0.5f;
 		}
 		// Phase 2 (dt) keeps walking at bots; no teleport, no mode cycle.
 		if (g_iTestAttempts >= iLimit)
@@ -2522,37 +2577,40 @@ void CAutoTrickstab::RunUnitTest(CTFPlayer* pLocal, CUserCmd* pCmd)
 		// the middle spot first so the walk-at-bot input has live targets, then walk.
 		if (g_iTestPhase == 2 && g_flTestReturnAt > 0.f && flNow >= g_flTestReturnAt)
 		{
-			if (TrickstabTestAtSpot(pLocal))
+			if (TrickstabTestAtSpot(pLocal) || g_iTestReturnTries >= 3)
 				g_flTestReturnAt = 0.f;
-			else
-				TrickstabTestTeleport(pLocal);
+			else if (TrickstabTestTeleport(pLocal))
+				++g_iTestReturnTries;
 		}
 		TrickstabTestWalk(pLocal, pCmd);
 		return;
 	}
-	// Recover if we drifted/fell off the spot between commits (a charge can carry us below the
-	// platform): re-arm the teleport so we always return to the middle spot, not just after a commit.
-	if (g_flTestReturnAt <= 0.f && !TrickstabTestAtSpot(pLocal))
-		g_flTestReturnAt = flNow;
-	const bool bReturnDue = g_flTestReturnAt > 0.f && flNow >= g_flTestReturnAt;
-	// Always end up back on the middle spot: right after load, and after every
-	// commit (hit or miss). Retry until ACTUALLY at the spot - setpos silently does
-	// nothing while dead/respawning (e.g. right after joinclass), so a single send
-	// can leave us at spawn. Same reliable positioning as the trickstab test.
-	if (bReturnDue)
+	// NO per-tick teleport. The spot is the exact ON-GROUND location given; it is
+	// never moved. The player is left standing there between attempts, and a return
+	// is armed only when the phase starts or a commit ends (kill / whiff confirmed).
+	// Fire it once, with a few retries only because setpos is silently refused while
+	// dead/respawning, then leave the player be. The old "re-arm every tick until at
+	// the spot" loop snap-teleported constantly: any moment the player was off the
+	// spot (mid-air from a warp/charge) it re-fired instead of letting them land.
+	if (g_flTestReturnAt > 0.f && flNow >= g_flTestReturnAt)
 	{
-		if (TrickstabTestAtSpot(pLocal))
+		if (TrickstabTestAtSpot(pLocal) || g_iTestReturnTries >= 3)
 			g_flTestReturnAt = 0.f;
-		else
-			TrickstabTestTeleport(pLocal);
-		// Diagnostic: if the spot is never reached, the commands are being refused.
-		if (flNow >= g_flTestDiagAt)
+		else if (TrickstabTestTeleport(pLocal))
+			++g_iTestReturnTries;
+	}
+	// Slow safety net (once, not per tick): if no commit has run for a long time and
+	// a charge carried us far from the spot, reposition a single time so the next
+	// attempt has live targets. At the spot this never fires.
+	else if (g_flTestReturnAt <= 0.f && flNow - g_flTestIdleSince > 6.f)
+	{
+		const Vec3 vSpot = { TRICKSTAB_TEST_POS[0], TRICKSTAB_TEST_POS[1], TRICKSTAB_TEST_POS[2] };
+		if ((pLocal->m_vecOrigin() - vSpot).Length2D() > 64.f)
 		{
-			g_flTestDiagAt = flNow + 3.f;
-			const Vec3 vSpot = { TRICKSTAB_TEST_POS[0], TRICKSTAB_TEST_POS[1], TRICKSTAB_TEST_POS[2] };
-			SDK::Output("trickstab_test", std::format("Unit test: waiting for teleport, {:.0f} units from the spot, cheats {}", (pLocal->m_vecOrigin() - vSpot).Length2D(), H::ConVars.FindVar("sv_cheats") ? H::ConVars.FindVar("sv_cheats")->GetString() : "?").c_str(),
-				INFO_COLOR, OUTPUT_CONSOLE | OUTPUT_DEBUG);
+			g_flTestReturnAt = flNow;
+			g_iTestReturnTries = 0;
 		}
+		g_flTestIdleSince = flNow;
 	}
 }
 #endif

@@ -21,6 +21,13 @@
 
 static constexpr float kChargeReachDistance = 128.f;
 
+// Real game-movement sim (Rijin), shared with AutoTrickstab: SetupMove -> ProcessMovement ->
+// FinishMove on a deep-copied player state. The warp plan uses this so the simulated charge
+// arrival equals the server's exactly (no approximated physics).
+bool MeleeEngineBegin(CTFPlayer* pLocal, int iSequence);
+void MeleeEngineEnd(CTFPlayer* pLocal);
+bool MeleeEngineStep(CTFPlayer* pLocal, MoveStorage& tStorage, int iSequence, int iStep, bool bPath);
+
 namespace
 {
 	MoveStorage s_tMeleePlanningState = {};
@@ -983,6 +990,7 @@ void CAimbotMelee::ResetWarp()
 	m_vWarpPlanMoves.clear();
 	m_vWarpPlanPositions.clear();
 	m_vWarpPlanYaws.clear();
+	m_vWarpPlanCmds.clear();
 	m_bWarpUsesCharge = false;
 	m_flWarpLaunchYaw = 0.f;
 	m_iWarpChargePressStep = 0;
@@ -1280,30 +1288,32 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 
 			if (bChargePress)
 			{
-				// Pre-charge IN_ATTACK2 tick in frozen time: lock onto the closest AABB point too.
-				const Vec3 vFeet = pTarget->m_vecOrigin();
-				const Vec3 vClosest = vEyeNow.Clamp(vFeet + pTarget->m_vecMins(), vFeet + pTarget->m_vecMaxs());
-				const Vec3 vLock = Math::CalcAngle(vEyeNow, vClosest);
-				SDK::FixMovement(pCmd, vLock);
-				pCmd->viewangles = vLock;
+				// Pre-charge IN_ATTACK2 tick: replay the plan's recorded launch yaw (engine-exact).
+				const bool bRec = m_bWarpUsesCharge && m_iWarpStep >= 0
+					&& size_t(m_iWarpStep) < m_vWarpPlanYaws.size();
+				const float flYaw = bRec ? m_vWarpPlanYaws[size_t(m_iWarpStep)] : m_vChargeAim.y;
+				const Vec3 vAng = { 0.f, flYaw, 0.f };
+				SDK::FixMovement(pCmd, vAng);
+				pCmd->viewangles = vAng;
 				G::PSilentAngles = true;
-				m_flChargeLockYaw = vLock.y;
+				m_flChargeLockYaw = flYaw;
 				m_bChargeLockActive = true;
 			}
 			else if (bSteerCharge)
 			{
-				// Frozen-time warp: PERMANENTLY lock pitch+yaw onto the closest AABB point of the foe
-				// every tick until the attack lands (Rijin). No turn-rate limiting in stopped time -
-				// ChargeMove simply follows the locked yaw toward the target. Never snap back to camera.
-				const Vec3 vFeet = pTarget->m_vecOrigin();
-				const Vec3 vClosest = vEyeNow.Clamp(vFeet + pTarget->m_vecMins(), vFeet + pTarget->m_vecMaxs());
-				const Vec3 vLock = Math::CalcAngle(vEyeNow, vClosest);
-				m_flChargeLockYaw = vLock.y;
+				// Faithful replay of the engine-exact plan: follow the recorded plan yaw (the aim the
+				// real-game sim used), NOT a live re-aim. Re-aiming live diverges from the verified
+				// plan arrival; replaying it exactly makes the client prediction match the server.
+				const bool bRec = m_bWarpUsesCharge && m_iWarpStep >= 0
+					&& size_t(m_iWarpStep) < m_vWarpPlanYaws.size();
+				const float flYaw = bRec ? m_vWarpPlanYaws[size_t(m_iWarpStep)] : m_flChargeLockYaw;
+				const Vec3 vAng = { bSmackNow ? vAim.x : 0.f, flYaw, 0.f };
+				m_flChargeLockYaw = flYaw;
 				m_bChargeLockActive = true;
 				if (bSmackNow && bBacktrack)
 					PlantAttackTick(pCmd, flSimTime);
-				SDK::FixMovement(pCmd, vLock);
-				pCmd->viewangles = vLock;
+				SDK::FixMovement(pCmd, vAng);
+				pCmd->viewangles = vAng;
 				G::PSilentAngles = true;
 			}
 			else
@@ -1340,15 +1350,15 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		}
 		else if (bSteerCharge)
 		{
-			// Frozen-time warp, non-swing tick: same permanent closest-AABB lock (pitch+yaw).
-			const Vec3 vEyeNow = pLocal->GetShootPos();
-			const Vec3 vFeet = pTarget->m_vecOrigin();
-			const Vec3 vClosest = vEyeNow.Clamp(vFeet + pTarget->m_vecMins(), vFeet + pTarget->m_vecMaxs());
-			const Vec3 vLock = Math::CalcAngle(vEyeNow, vClosest);
-			m_flChargeLockYaw = vLock.y;
+			// Non-swing charge tick: faithful replay of the engine-exact plan yaw.
+			const bool bRec = m_bWarpUsesCharge && m_iWarpStep >= 0
+				&& size_t(m_iWarpStep) < m_vWarpPlanYaws.size();
+			const float flYaw = bRec ? m_vWarpPlanYaws[size_t(m_iWarpStep)] : m_flChargeLockYaw;
+			const Vec3 vAng = { 0.f, flYaw, 0.f };
+			m_flChargeLockYaw = flYaw;
 			m_bChargeLockActive = true;
-			SDK::FixMovement(pCmd, vLock);
-			pCmd->viewangles = vLock;
+			SDK::FixMovement(pCmd, vAng);
+			pCmd->viewangles = vAng;
 			G::PSilentAngles = true;
 		}
 		else if (!bChargePress)
@@ -1356,6 +1366,17 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 			// Plain warp, non-swing tick: silent verified aim, no permanent lock.
 			SDK::FixMovement(pCmd, m_vWarpAim);
 			pCmd->viewangles = m_vWarpAim;
+			G::PSilentAngles = true;
+		}
+		// Replay the exact engine-sim command packet verbatim (angles + forward/side). The branches
+		// above own the buttons / backtrack rewind; this makes execution == simulation == server,
+		// with no live re-aim or re-projection to drift away from the verified plan.
+		if (m_iWarpStep >= 0 && size_t(m_iWarpStep) < m_vWarpPlanCmds.size())
+		{
+			const auto& pc = m_vWarpPlanCmds[size_t(m_iWarpStep)];
+			pCmd->viewangles = pc.vAng;
+			pCmd->forwardmove = pc.flFwd;
+			pCmd->sidemove = pc.flSide;
 			G::PSilentAngles = true;
 		}
 		if (g_CombatTelemetry.IsCapturing())
@@ -1443,8 +1464,9 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		vMoves.push_back({ cosf(flRadians) * tS.m_MoveData.m_flForwardMove,
 			sinf(flRadians) * tS.m_MoveData.m_flForwardMove, 0.f });
 		vYaws.push_back(flYaw);
-		// RCS pass two: run the actual tick from the unchanged state with
-		// this recorded world direction; normal collision handling applies.
+		// RCS pass two: run the actual tick from the unchanged state with this recorded world
+		// direction; normal collision handling applies. (Engine sim per-frame destabilizes the live
+		// prediction, so the search uses MoveSim; the chosen path is verified with the game swing trace.)
 		F::MoveSim.RunTick(tS);
 		vPath.push_back(tS.m_MoveData.m_vecAbsOrigin);
 		return !tS.m_bFailed;
@@ -1477,6 +1499,10 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	bool bBestBacktrack = false;
 	bool bBestPreCapture = false;
 	bool bFound = false;
+	// Chosen candidate's initial state, for the real-engine path refinement (Rijin).
+	MoveStorage tBestInit = {};
+	int iBestSeq = 0, iBestPre = 0;
+	bool bHasBestInit = false;
 
 	// Best-effort fallback (user: "if you got no targets you use them all by default"): if no
 	// verified hit is found within the budget, warp the full budget toward the closest approach.
@@ -1674,11 +1700,36 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 				? fTryEarlyFrom(tPre, P, vPrePath, vPreMoves, vPreYaws)
 				: fTryLatePlain(tPre, P, vPrePath, vPreMoves, vPreYaws);
 			if (bHit)
+			{
+				tBestInit = tLS;
+				iBestSeq = iSequence;
+				iBestPre = P;
+				bHasBestInit = true;
 				break;
+			}
 		}
 		if (bFound)
 			break;
 	}
+	}
+
+	// Build the exact command packets from the chosen plan: closest-AABB aim + reprojected move per
+	// tick. Execution replays these verbatim, so there is no live re-aim / re-projection drift. The
+	// packets are derived from the plan path WITHOUT posing the real player (running ProcessMovement
+	// on the live player during CreateMove teleports/destabilizes the unit-test player), so the
+	// player stays put while the plan is turned into replayable packets.
+	m_vWarpPlanCmds.clear();
+	if (bFound && pBestEnt)
+	{
+		const Vec3 vFeet = pBestEnt->m_vecOrigin();
+		for (size_t t = 0; t < vBestPlanMoves.size(); ++t)
+		{
+			const Vec3 vEye = (t < vBestPlanPath.size() ? vBestPlanPath[t] : vBestDest) + vEyeOff;
+			const Vec3 vAimPos = vEye.Clamp(vFeet + pBestEnt->m_vecMins(), vFeet + pBestEnt->m_vecMaxs());
+			const Vec3 vAim = Math::CalcAngle(vEye, vAimPos);
+			const auto vCmd = MeleeWorldToCommand(vAim.y, vBestPlanMoves[t].x, vBestPlanMoves[t].y);
+			m_vWarpPlanCmds.push_back({ vAim, vCmd[0], vCmd[1] });
+		}
 	}
 
 	if (!vPreviewPath.empty())

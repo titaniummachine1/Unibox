@@ -36,6 +36,11 @@ public:
 	// trickstab run on the walking bots, returns to the spot after every
 	// commit and unloads the DLL once enough attempts were made.
 	void RunUnitTest(CTFPlayer* pLocal, CUserCmd* pCmd);
+	// Main-menu entry point: Createmove never runs at the main menu, so the
+	// rig could not load its map from a fresh start. Called from
+	// FrameStageNotify (fires every frame, menu included); forces the level
+	// change once a unit test is requested via output\unittest_mode.txt.
+	void RunUnitTestMenu();
 #endif
 	void FinalizePlannedMovement(CUserCmd* pCmd);
 	bool IsCommitting() const { return m_bCommitting; }

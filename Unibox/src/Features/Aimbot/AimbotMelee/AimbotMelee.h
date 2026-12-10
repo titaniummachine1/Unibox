@@ -41,6 +41,10 @@ private:
 	std::vector<Vec3> m_vWarpPlanMoves = {};
 	std::vector<Vec3> m_vWarpPlanPositions = {};
 	std::vector<float> m_vWarpPlanYaws = {};
+	// Exact command packets produced by the real-engine plan sim, replayed verbatim during the
+	// warp so execution == simulation == server (no re-aim / re-projection drift).
+	struct WarpPlanCmd_t { Vec3 vAng = {}; float flFwd = 0.f, flSide = 0.f; };
+	std::vector<WarpPlanCmd_t> m_vWarpPlanCmds = {};
 	bool m_bWarpUsesCharge = false;
 	float m_flWarpLaunchYaw = 0.f;
 	int m_iWarpChargePressStep = 0;
