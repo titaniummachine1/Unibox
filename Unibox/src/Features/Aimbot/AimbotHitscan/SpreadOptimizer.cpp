@@ -486,26 +486,35 @@ CSpreadOptimizer::Score_t CSpreadOptimizer::Refine(float& flA, float& flB, Score
 
 float CSpreadOptimizer::CoverageFrom(const Score_t& tBest)
 {
+	// Returns the GATE metric: the probability that at least one projectile of
+	// this shot hits. That is what Vars::Aimbot::Hitscan::SpreadHitChance means -
+	// 100 requires a guaranteed hit, anything lower lets the shot go at a lower
+	// confidence. m_flCoverage keeps the richer number for display/telemetry.
 	if (m_bDeterministic)
 	{
-		// One seed, exact pattern: coverage is the fraction of the pellets that
-		// will actually be fired and land. 100% here is a deterministic
-		// full-damage statement - the whole pattern connects - not an average.
-		const float flCoverage = m_iKernelBullets > 0 ? tBest.m_flHits / float(m_iKernelBullets) : 0.f;
-		m_flGuarantee = flCoverage;
+		// One known pattern: did any pellet of it land? Binary.
+		m_flGuarantee = tBest.m_flHits >= 1.f ? 1.f : 0.f;
 		m_flPerfect = tBest.m_flHits >= float(m_iKernelBullets) ? 1.f : 0.f;
-		m_flCoverage = flCoverage;
-		return flCoverage;
+		m_flCoverage = m_iKernelBullets > 0 ? tBest.m_flHits / float(m_iKernelBullets) : 0.f;
+		return m_flGuarantee;
 	}
 
-	const float flCoverage = m_flOpenHits > 0.f ? tBest.m_flHits / m_flOpenHits : 0.f;
-	// For a multi-pellet weapon the pellet fraction can never reach 100%, so the
-	// gate uses the reachable per-shot statement instead: "at least one pellet
-	// lands, for every seed". Single bullet: the same number.
-	m_flGuarantee = m_vSeedPellets.empty() ? flCoverage : tBest.m_flGuarantee;
-	m_flPerfect = m_vSeedPellets.empty() ? flCoverage : tBest.m_flPerfect;
-	m_flCoverage = flCoverage;
-	return flCoverage;
+	m_flCoverage = m_flOpenHits > 0.f ? tBest.m_flHits / m_flOpenHits : 0.f;
+	if (m_vSeedPellets.empty())
+	{
+		// Single bullet: the pellet fraction IS the hit probability.
+		m_flGuarantee = m_flCoverage;
+		m_flPerfect = m_flCoverage;
+		return m_flGuarantee;
+	}
+
+	// Multi-pellet: gate on the joint "each seed lands at least one pellet"
+	// statement. Gating on the pellet fraction here would make 100% unreachable
+	// for a shotgun at any range, so the slider would either never fire or
+	// (at its default of 0) accept anything.
+	m_flGuarantee = tBest.m_flGuarantee;
+	m_flPerfect = tBest.m_flPerfect;
+	return m_flGuarantee;
 }
 
 bool CSpreadOptimizer::RevalidateSeed(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
@@ -563,14 +572,14 @@ bool CSpreadOptimizer::Optimize(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBase
 	if (flA != flSeedA || flB != flSeedB)
 		vAimPos = Point(flA, flB);
 
-	const float flCoverage = CoverageFrom(tBest);
+	const float flGate = CoverageFrom(tBest);
 	PERF_WORK(m_iTraces, 0, 0, 0);
 
 	if (m_flOpenHits <= 0.f || tBest.m_flHits <= 0.f)
 		return false;
 
 	// Threshold semantics are the guarantee: 100 requires every seed to land.
-	if (flCoverage * 100.f < Vars::Aimbot::Hitscan::SpreadHitChance.Value)
+	if (flGate * 100.f < Vars::Aimbot::Hitscan::SpreadHitChance.Value)
 		return false;
 
 	// Remember what was accepted, so RevalidateSeed() can re-check it against the

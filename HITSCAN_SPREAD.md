@@ -89,11 +89,21 @@ already verified, never accept an unverified one.
 
 ## 5. The target shape
 
+`Vars::Aimbot::Hitscan::SpreadHitChance` is the fire gate, and it always means
+**the probability that at least one projectile of the shot hits**:
+
+| Slider | Meaning |
+|---|---|
+| `100` | fire only when a hit is guaranteed — every seed in the space lands (single bullet), or every one of the 256 seeds lands at least one pellet (multi-pellet) |
+| `0` (default) | fire whenever any seed lands — still refuses aims with zero coverage |
+| between | confidence threshold: high = fewer, safer shots |
+
+`GetPerfect()` is the stricter statement (the *whole* pattern lands), reachable
+only while the target's silhouette exceeds the spread cone. Making it selectable
+needs its own var, so it is not wired to the slider.
+
 Verify the exact thing that will be sent, then send only that — the model melee
 already uses (`bHitClosest` before `IN_ATTACK`, `PlanMeleeWarp` replay,
-`tick_count` pinned last). For hitscan that means:
-
-1. choose the seed (or force a good one) **before** aiming;
-2. aim at the max-margin point of the hittable region;
-3. score the actual pellet for that seed against the same ray;
-4. refuse `IN_ATTACK` when coverage is below the gate.
+`tick_count` pinned last). For hitscan the equivalent is now in place: seed
+resolved (or enumerated), pattern scored, and `RevalidateSeed()` re-checks the
+aim against the command's final seed before the packet leaves.
