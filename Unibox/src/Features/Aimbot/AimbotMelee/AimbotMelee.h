@@ -45,6 +45,7 @@ private:
 	float m_flWarpLaunchYaw = 0.f;
 	int m_iWarpChargePressStep = 0;
 	int m_iWarpChargeFiredStep = -1;
+	bool m_bWarpChargePlanted = false;
 	int m_iWarpPlanSequence = 0;
 	Vec3 m_vWarpCurrentMove = {};
 	float m_flWarpSimTime = 0.f;

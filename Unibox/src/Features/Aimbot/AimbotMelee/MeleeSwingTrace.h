@@ -67,3 +67,31 @@ inline bool MeleeGameSwingTrace(CTFWeaponBase* pWeapon, CTFPlayer* pLocal, CBase
 	pTarget->SetAbsOrigin(vOldTgtAbs);
 	return bHit;
 }
+
+// Diagnostic-only: run the game's DoSwingTrace from a given eye + aim and expose the
+// raw trace (hit entity, fraction, endpos) WITHOUT posing the target. Used at the warp
+// smack tick to record what the swing actually hits (target / world / nothing), so a
+// whiff can be blamed on angle, vertical separation or geometry rather than guessed
+// from the predicted impact. Restores the local player exactly like the helper above.
+inline bool MeleeGameSwingTraceRaw(CTFWeaponBase* pWeapon, CTFPlayer* pLocal,
+	const Vec3& vEye, const Vec3& vAimAng, CGameTrace& traceOut)
+{
+	traceOut = {};
+	if (!pWeapon || !pLocal)
+		return false;
+	static const int nViewOff = U::NetVars.GetNetVar("CBasePlayer", "deadflag")
+		- U::NetVars.GetNetVar("CBasePlayer", "pl") + 4;
+	Vec3& vViewAngle = *reinterpret_cast<Vec3*>(reinterpret_cast<uintptr_t>(pLocal->pl()) + nViewOff);
+	const Vec3 vOldOrg = pLocal->m_vecOrigin();
+	const Vec3 vOldAbs = pLocal->GetAbsOrigin();
+	const Vec3 vOldView = vViewAngle;
+	const Vec3 vPose = vEye - pLocal->m_vecViewOffset();
+	pLocal->m_vecOrigin() = vPose;
+	pLocal->SetAbsOrigin(vPose);
+	vViewAngle = vAimAng;
+	const bool bHit = U::Memory.CallVirtual<460, bool, CGameTrace&>(pWeapon, traceOut);
+	pLocal->m_vecOrigin() = vOldOrg;
+	pLocal->SetAbsOrigin(vOldAbs);
+	vViewAngle = vOldView;
+	return bHit;
+}

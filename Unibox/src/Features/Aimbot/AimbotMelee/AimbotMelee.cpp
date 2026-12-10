@@ -987,6 +987,7 @@ void CAimbotMelee::ResetWarp()
 	m_flWarpLaunchYaw = 0.f;
 	m_iWarpChargePressStep = 0;
 	m_iWarpChargeFiredStep = -1;
+	m_bWarpChargePlanted = false;
 	m_iWarpPlanSequence = 0;
 	m_flWarpSimTime = 0.f;
 	m_bWarpBacktrack = false;
@@ -1004,6 +1005,7 @@ void CAimbotMelee::TryArmChargeReach(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, 
 		&& pLocal->m_iClass() == TF_CLASS_DEMOMAN
 		&& pLocal->m_flChargeMeter() >= 100.f
 		&& !pLocal->InCond(TF_COND_SHIELD_CHARGE)
+		&& (!m_bWarpCommitting || m_bWarpUsesCharge)
 		&& m_eChargeState == ChargeState::Idle)
 	{
 		m_eChargeState = ChargeState::Tracking;
@@ -1108,7 +1110,7 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 
 static bool WarpHitAt(const Vec3& vEye, CTFPlayer* pTarget, const Vec3& vFeet,
 	const Vec3& vMin, const Vec3& vMax, float flRange, const Vec3& vSwingMins,
-	const Vec3& vSwingMaxs, CTFPlayer* pLocal, const Vec3* pAimOverride = nullptr)
+	const Vec3& vSwingMaxs, CTFPlayer* pLocal, const Vec3* pAimOverride = nullptr, Vec3* pAimOut = nullptr)
 {
 	Vec3 vRestoreOrigin = pTarget->GetAbsOrigin();
 	Vec3 vRestoreMins = pTarget->m_vecMins();
@@ -1122,7 +1124,9 @@ static bool WarpHitAt(const Vec3& vEye, CTFPlayer* pTarget, const Vec3& vFeet,
 	const Vec3 vClamp = vEye.Clamp(vFeet + vMin, vFeet + vMax);
 	const Vec3 vExpClamp = vEye.Clamp(vFeet + vMin - vSwingMaxs + vEpsilon, vFeet + vMax - vSwingMins - vEpsilon);
 	const Vec3 vTestPoints[2] = { vClamp, vExpClamp };
-	const int nTestPoints = pAimOverride ? 1 : (vExpClamp != vClamp) ? 2 : 1;
+	// pAimOut requests the EXCLUSIVE closest-AABB aim (Rijin, same as trickstab): test only the
+	// closest point, no center/expanded fallback, and hand back the exact verified aim.
+	const int nTestPoints = pAimOverride ? 1 : pAimOut ? 1 : (vExpClamp != vClamp) ? 2 : 1;
 
 	// Game's own DoSwingTrace (vtable 460) at the closest AABB aim point: 100%
 	// fidelity melee hit check for AutoWarp / charge reach, same as the trickstab.
@@ -1132,6 +1136,8 @@ static bool WarpHitAt(const Vec3& vEye, CTFPlayer* pTarget, const Vec3& vFeet,
 	{
 		const Vec3 vAim = pAimOverride ? *pAimOverride : Math::CalcAngle(vEye, vTestPoints[i]);
 		bHit = MeleeGameSwingTrace(pWeapon, pLocal, pTarget, vEye, vAim, flRange, false);
+		if (bHit && pAimOut)
+			*pAimOut = vAim;
 	}
 
 	pTarget->SetAbsOrigin(vRestoreOrigin);
@@ -1181,13 +1187,31 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		if (m_iWarpStep < m_iWarpPressAt && pWeapon->m_flSmackTime() < 0.f && !bSmackTickGrace)
 			pCmd->buttons &= ~IN_ATTACK;
 
-		// Predict the shield charge client-side for the rest of the warp. The charge condition is
-		// server-only (DoCharge AddCond is GAME_DLL), so the game never predicts it: without this the
-		// client walks (450) while the server charges (750) and the arrival desyncs. Force the cond
-		// from the tick after the press so ChargeMove runs in client prediction too and the planned
-		// charge path matches reality. ResetWarp clears it so it never leaks into repositioning.
-		if (m_bWarpUsesCharge && m_bChargeFired && m_iWarpChargeFiredStep >= 0
-			&& m_iWarpStep > m_iWarpChargeFiredStep)
+		// Deterministic charge press at the plan's charge step. The runtime charge machine fires on
+		// real command ticks while the warp runs choked ticks, so its fire step desyncs from the warp
+		// swing: on ~half the attempts the cond was absent at the smack tick and the swing fired at
+		// 48 range from ~150 hu (GetSwingRange returns 128 ONLY under TF_COND_SHIELD_CHARGE). Plant the
+		// IN_ATTACK2 edge here at the exact step the plan simulated so the server ChargeMove starts
+		// where the plan counted on it. Tick-count locked, never wall time.
+		if (m_bWarpUsesCharge && !m_bWarpChargePlanted && m_iWarpStep >= m_iWarpChargePressStep)
+		{
+			pCmd->buttons |= IN_ATTACK2;
+			m_bWarpChargePlanted = true;
+			m_bChargeFired = true;
+			if (g_CombatTelemetry.IsCapturing())
+				g_CombatTelemetry.LogEvent("CHARGEREACH_FIRE", std::format(
+					"{{\"seq\":{},\"cmd\":{},\"step\":{},\"yaw\":{:.2f},\"warp\":1,\"charging\":{},\"meter\":{:.1f},\"plant\":1}}",
+					I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1, pCmd->command_number,
+					m_iWarpStep, pCmd->viewangles.y, pLocal->InCond(TF_COND_SHIELD_CHARGE) ? 1 : 0, pLocal->m_flChargeMeter()));
+		}
+
+		// Predict the shield charge client-side for the rest of the warp, from the tick after the
+		// plan's press step (matches the plan sim: walk 0..pressStep, charge pressStep+1..). The cond
+		// is server-only (DoCharge AddCond is GAME_DLL), so the game never predicts it: without this
+		// the client walks (450) while the server charges (750) and the arrival desyncs. Driving the
+		// gate from the plan step (not the runtime fire step) keeps prediction aligned with the plan
+		// on every attempt. ResetWarp clears it so it never leaks into repositioning.
+		if (m_bWarpUsesCharge && m_iWarpStep > m_iWarpChargePressStep)
 		{
 			pLocal->m_nPlayerCond() |= (1 << TF_COND_SHIELD_CHARGE);
 			pLocal->_condition_bits() |= (1 << TF_COND_SHIELD_CHARGE);
@@ -1252,60 +1276,41 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 
 			if (bChargePress)
 			{
-				// Pre-charge IN_ATTACK2 tick in frozen time: silently lock client & server eye yaw toward target (0 turn restriction).
-				SDK::FixMovement(pCmd, m_vChargeAim);
-				pCmd->viewangles = m_vChargeAim;
+				// Pre-charge IN_ATTACK2 tick in frozen time: lock onto the closest AABB point too.
+				const Vec3 vFeet = pTarget->m_vecOrigin();
+				const Vec3 vClosest = vEyeNow.Clamp(vFeet + pTarget->m_vecMins(), vFeet + pTarget->m_vecMaxs());
+				const Vec3 vLock = Math::CalcAngle(vEyeNow, vClosest);
+				SDK::FixMovement(pCmd, vLock);
+				pCmd->viewangles = vLock;
 				G::PSilentAngles = true;
-				m_flChargeLockYaw = m_vChargeAim.y;
+				m_flChargeLockYaw = vLock.y;
 				m_bChargeLockActive = true;
 			}
 			else if (bSteerCharge)
 			{
-				// Active shield charge in frozen time: NEVER let viewangles jump back to mouse camera (triggers tf_playermove.cpp SnapEyeAngles).
-				const float flTurnCap = CalcChargeTurnCap(pLocal) * 0.95f;
-				if (!m_bChargeLockActive)
-				{
-					m_flChargeLockYaw = m_vChargeAim.y;
-					m_bChargeLockActive = true;
-				}
-				const Vec3 vC = pTarget->GetAbsOrigin() + (pTarget->m_vecMins() + pTarget->m_vecMaxs()) * 0.5f;
-				const float flLeadT = std::clamp(vEyeNow.DistTo(vC) / 750.f, 0.f, 0.25f);
-				const Vec3 vWant = Math::CalcAngle(vEyeNow, vC + pTarget->m_vecVelocity() * flLeadT);
-				const bool bUseSwingAim = bSmackNow && (bSolvedLive || bChargePending);
-				const bool bRecordedYaw = m_bWarpUsesCharge && m_iWarpStep >= 0
-					&& size_t(m_iWarpStep) < m_vWarpPlanYaws.size();
-				const float flDesiredYaw = bRecordedYaw ? m_vWarpPlanYaws[size_t(m_iWarpStep)]
-					: (bUseSwingAim ? vAim.y : vWant.y);
-				if (bRecordedYaw)
-				{
-					// Committed charge warp: the plan pre-aimed the target yaw before launch
-					// and simulated the charge along these absolute yaws (already turn-rate
-					// limited). ChargeMove forces forward along the view yaw, so follow the
-					// plan exactly - re-steering with live lead/clamp desyncs the arrival.
-					m_flChargeLockYaw = Math::NormalizeAngle(flDesiredYaw);
-				}
-				else
-					m_flChargeLockYaw = Math::NormalizeAngle(m_flChargeLockYaw + std::clamp(Math::DeltaAngle(flDesiredYaw, m_flChargeLockYaw), -flTurnCap, flTurnCap));
-
-				Vec3 vCmdAng = pCmd->viewangles;
-				vCmdAng.y = m_flChargeLockYaw;
-				if (bUseSwingAim)
-				{
-					vCmdAng.x = vAim.x;
-					if (bBacktrack)
-						PlantAttackTick(pCmd, flSimTime);
-				}
-				SDK::FixMovement(pCmd, vCmdAng);
-				pCmd->viewangles = vCmdAng;
+				// Frozen-time warp: PERMANENTLY lock pitch+yaw onto the closest AABB point of the foe
+				// every tick until the attack lands (Rijin). No turn-rate limiting in stopped time -
+				// ChargeMove simply follows the locked yaw toward the target. Never snap back to camera.
+				const Vec3 vFeet = pTarget->m_vecOrigin();
+				const Vec3 vClosest = vEyeNow.Clamp(vFeet + pTarget->m_vecMins(), vFeet + pTarget->m_vecMaxs());
+				const Vec3 vLock = Math::CalcAngle(vEyeNow, vClosest);
+				m_flChargeLockYaw = vLock.y;
+				m_bChargeLockActive = true;
+				if (bSmackNow && bBacktrack)
+					PlantAttackTick(pCmd, flSimTime);
+				SDK::FixMovement(pCmd, vLock);
+				pCmd->viewangles = vLock;
 				G::PSilentAngles = true;
 			}
 			else
 			{
+				const Vec3 vFeet = pTarget->m_vecOrigin();
+				const Vec3 vClosest = vEyeNow.Clamp(vFeet + pTarget->m_vecMins(), vFeet + pTarget->m_vecMaxs());
+				const Vec3 vLock = Math::CalcAngle(vEyeNow, vClosest);
 				if ((bShouldPress || G::Attacking == 1 || bSmackNow) && bBacktrack)
 					PlantAttackTick(pCmd, flSimTime);
-
-				SDK::FixMovement(pCmd, vAim);
-				pCmd->viewangles = vAim;
+				SDK::FixMovement(pCmd, vLock);
+				pCmd->viewangles = vLock;
 				G::PSilentAngles = true;
 			}
 			if (bSmackNow && g_CombatTelemetry.IsCapturing())
@@ -1317,34 +1322,40 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 					bChargingNow ? 1 : 0, bChargePending ? 1 : 0, bSolvedLive ? 1 : 0,
 					vEyeNow.x, vEyeNow.y, vEyeNow.z, vTargetFeet.x, vTargetFeet.y, vTargetFeet.z,
 					pCmd->viewangles.x, pCmd->viewangles.y, pWeapon->GetSwingRange()));
+				// Truth AFTER the aim lock is applied: what the game's swing trace actually hits from
+				// the real eye + locked aim. hitEnt==target -> hit; world -> geometry; -1 -> angle/range.
+				CGameTrace tr{};
+				MeleeGameSwingTraceRaw(pWeapon, pLocal, pLocal->GetShootPos(), pCmd->viewangles, tr);
+				const int iHitEnt = tr.m_pEnt ? tr.m_pEnt->entindex() : -1;
+				g_CombatTelemetry.LogEvent("AUTOWARP_SWING_TRUTH", std::format(
+					"{{\"ent\":{},\"step\":{},\"hitEnt\":{},\"isTgt\":{},\"frac\":{:.3f},\"dist\":{:.1f},\"range\":{},\"eye\":[{:.2f},{:.2f},{:.2f}],\"aim\":[{:.2f},{:.2f}],\"end\":[{:.2f},{:.2f},{:.2f}],\"tgt\":[{:.2f},{:.2f},{:.2f}]}}",
+					m_iWarpEnt, m_iWarpStep, iHitEnt, (tr.m_pEnt == pTarget) ? 1 : 0,
+					tr.fraction, tr.startpos.DistTo(tr.endpos), pWeapon->GetSwingRange(),
+					vEyeNow.x, vEyeNow.y, vEyeNow.z, pCmd->viewangles.x, pCmd->viewangles.y,
+					tr.endpos.x, tr.endpos.y, tr.endpos.z, vTargetFeet.x, vTargetFeet.y, vTargetFeet.z));
 			}
 		}
 		else if (bSteerCharge)
 		{
-			const float flTurnCap = CalcChargeTurnCap(pLocal) * 0.95f;
-			if (!m_bChargeLockActive)
-			{
-				m_flChargeLockYaw = m_vChargeAim.y;
-				m_bChargeLockActive = true;
-			}
+			// Frozen-time warp, non-swing tick: same permanent closest-AABB lock (pitch+yaw).
 			const Vec3 vEyeNow = pLocal->GetShootPos();
-			const Vec3 vC = pTarget->GetAbsOrigin() + (pTarget->m_vecMins() + pTarget->m_vecMaxs()) * 0.5f;
-			const float flLeadT = std::clamp(vEyeNow.DistTo(vC) / 750.f, 0.f, 0.25f);
-			const bool bRecordedYaw = m_bWarpUsesCharge && m_iWarpStep >= 0
-				&& size_t(m_iWarpStep) < m_vWarpPlanYaws.size();
-			const float flWantYaw = bRecordedYaw ? m_vWarpPlanYaws[size_t(m_iWarpStep)]
-				: Math::CalcAngle(vEyeNow, vC + pTarget->m_vecVelocity() * flLeadT).y;
-			m_flChargeLockYaw = Math::NormalizeAngle(m_flChargeLockYaw + std::clamp(Math::DeltaAngle(flWantYaw, m_flChargeLockYaw), -flTurnCap, flTurnCap));
-			Vec3 vCmdAng = pCmd->viewangles;
-			vCmdAng.y = m_flChargeLockYaw;
-			SDK::FixMovement(pCmd, vCmdAng);
-			pCmd->viewangles = vCmdAng;
+			const Vec3 vFeet = pTarget->m_vecOrigin();
+			const Vec3 vClosest = vEyeNow.Clamp(vFeet + pTarget->m_vecMins(), vFeet + pTarget->m_vecMaxs());
+			const Vec3 vLock = Math::CalcAngle(vEyeNow, vClosest);
+			m_flChargeLockYaw = vLock.y;
+			m_bChargeLockActive = true;
+			SDK::FixMovement(pCmd, vLock);
+			pCmd->viewangles = vLock;
 			G::PSilentAngles = true;
 		}
 		else if (!bChargePress)
 		{
-			SDK::FixMovement(pCmd, m_vWarpAim);
-			pCmd->viewangles = m_vWarpAim;
+			const Vec3 vEyeNow = pLocal->GetShootPos();
+			const Vec3 vFeet = pTarget->m_vecOrigin();
+			const Vec3 vClosest = vEyeNow.Clamp(vFeet + pTarget->m_vecMins(), vFeet + pTarget->m_vecMaxs());
+			const Vec3 vLock = Math::CalcAngle(vEyeNow, vClosest);
+			SDK::FixMovement(pCmd, vLock);
+			pCmd->viewangles = vLock;
 			G::PSilentAngles = true;
 		}
 		if (g_CombatTelemetry.IsCapturing())
@@ -1392,7 +1403,13 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		&& !pLocal->InCond(TF_COND_SHIELD_CHARGE);
 	const bool bEarlyCharge = bChargeReachReady
 		&& Vars::Aimbot::Melee::ChargeTiming.Value == Vars::Aimbot::Melee::ChargeTimingEnum::Early;
-	const float flUseRange = bChargeReachReady ? std::max(flRange, kChargeReachDistance) : flRange;
+	// Plain-first (user: don't waste charge on a target plain warp/DT can already reach). Phase 0
+	// searches plain AutoWarp at the base swing range; only if nothing hits does phase 1 spend the
+	// charge meter to extend reach. These are set per phase; the winning phase is recorded for commit.
+	float flUseRange = flRange;
+	bool bPlanCharge = false;
+	bool bBestCharge = false, bBestEarly = false;
+	float flBestRange = flRange;
 	const Vec3 vSwingMins = { -flHull, -flHull, -flHull };
 	const Vec3 vSwingMaxs = { flHull, flHull, flHull };
 	const Vec3 vEyeOff = pLocal->m_vecViewOffset();
@@ -1401,7 +1418,7 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	MeleePreview::Warp.clear();
 	std::vector<Vec3> vPreviewPath;
 
-	const float flSimTurnCap = bChargeReachReady ? CalcChargeTurnCap(pLocal) * 0.95f : 360.f;
+	float flSimTurnCap = 360.f;
 	auto fStepToward = [&](MoveStorage& tS, CTFPlayer* pTarget, bool bCharge,
 		std::vector<Vec3>& vPath, std::vector<Vec3>& vMoves, std::vector<float>& vYaws) -> bool
 	{
@@ -1461,6 +1478,27 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	bool bBestPreCapture = false;
 	bool bFound = false;
 
+	// Best-effort fallback (user: "if you got no targets you use them all by default"): if no
+	// verified hit is found within the budget, warp the full budget toward the closest approach.
+	CTFPlayer* pFbEnt = nullptr;
+	Vec3 vFbDest = {}, vFbAim = {}, vFbTgtOrg = {};
+	float flFbLaunchYaw = 0.f, flFbImpactYaw = 0.f, flFbSimTime = 0.f, flFbDist = 1e9f;
+	std::vector<Vec3> vFbPath, vFbMoves;
+	std::vector<float> vFbYaws;
+	int iFbLen = -1;
+	bool bFbBacktrack = false, bFbPreCapture = false;
+	bool bFbCharge = false, bFbEarly = false;
+	float flFbRange = flRange;
+
+	// Phase 0: plain AutoWarp (no charge) at base range. Phase 1: spend charge to extend reach,
+	// only if plain found no hit. Saves the charge meter on targets already reachable (user).
+	for (int iPhase = 0; iPhase < 2 && !bFound; ++iPhase)
+	{
+		bPlanCharge = (iPhase == 1) && bChargeReachReady;
+		if (iPhase == 1 && !bChargeReachReady)
+			break;
+		flUseRange = bPlanCharge ? std::max(flRange, kChargeReachDistance) : flRange;
+		flSimTurnCap = 360.f; // frozen time: permanent closest-AABB lock, no turn-rate limiting
 	for (const auto& tTarget : vTargets)
 	{
 		if (tTarget.m_iTargetType != TargetEnum::Player || !tTarget.m_pEntity)
@@ -1488,18 +1526,45 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 			// the smack will rewind to. A committed warp freezes the foe at this record,
 			// so verifying a different record than the one used for aim/rewind whiffs.
 			const TickRecord* pHitRec = tCand.m_bBacktrack ? tCand.m_pRecord : nullptr;
-			Vec3 vVerifyAim = tCand.m_vAngleTo;
-			if (bChargeReachReady && !vYaws.empty())
-				vVerifyAim.y = vYaws.back(); // charged impact yaw stays the simulated yaw
-			if (!WarpHitAt(vEye, pTarget,
-				pHitRec ? pHitRec->m_vOrigin : pTarget->m_vecOrigin(),
-				pHitRec ? pHitRec->m_vMins : vTMin,
-				pHitRec ? pHitRec->m_vMaxs : vTMax,
-				flUseRange, vSwingMins, vSwingMaxs, pLocal, &vVerifyAim))
+			const Vec3 vFeetH = pHitRec ? pHitRec->m_vOrigin : pTarget->m_vecOrigin();
+			const Vec3 vMinH = pHitRec ? pHitRec->m_vMins : vTMin;
+			const Vec3 vMaxH = pHitRec ? pHitRec->m_vMaxs : vTMax;
+			// Rijin: aim at the closest point on the foe's AABB (no center). The warp permanently
+			// locks pitch+yaw to this point every tick, so verify the pure closest-AABB aim.
+			Vec3 vVerifyAim = Math::CalcAngle(vEye, vEye.Clamp(vFeetH + vMinH, vFeetH + vMaxH));
+			const bool bHitClosest = WarpHitAt(vEye, pTarget, vFeetH, vMinH, vMaxH,
+				flUseRange, vSwingMins, vSwingMaxs, pLocal, &vVerifyAim);
+			// Closest-approach fallback: remember the nearest simulated impact even when the hit
+			// verify fails, so a no-hit warp can still spend the full budget toward the target.
+			const float flApproach = vEye.DistTo(vCenter);
+			if (flApproach < flFbDist)
+			{
+				flFbDist = flApproach;
+				pFbEnt = pTarget;
+				vFbDest = vSimPos;
+				vFbAim = vVerifyAim;
+				vFbTgtOrg = vFeetH;
+				flFbLaunchYaw = flPlannedLaunchYaw;
+				flFbImpactYaw = flPlannedImpactYaw;
+				flFbSimTime = (tCand.m_bBacktrack && tCand.m_pRecord) ? tCand.m_pRecord->m_flSimTime : pTarget->m_flSimulationTime();
+				bFbBacktrack = tCand.m_bBacktrack && tCand.m_pRecord != nullptr;
+				bFbPreCapture = bPreCapture;
+				vFbPath = vPath;
+				vFbMoves = vMoves;
+				vFbYaws = vYaws;
+				iFbLen = iCandidateLen;
+				bFbCharge = bPlanCharge;
+				bFbEarly = bPlanCharge && bEarlyCharge;
+				flFbRange = flUseRange;
+			}
+			if (!bHitClosest)
 				return false;
 			tCand.m_vAngleTo = vVerifyAim;
 
 			bFound = true;
+			bBestCharge = bPlanCharge;
+			bBestEarly = bPlanCharge && bEarlyCharge;
+			flBestRange = flUseRange;
 			bBestPreCapture = bPreCapture;
 			pBestEnt = pTarget;
 			iBestLen = iCandidateLen;
@@ -1525,78 +1590,95 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		std::vector<Vec3> vWalkMoves;
 		std::vector<float> vWalkYaws;
 
-		if (bEarlyCharge)
+		// Early ChargeReach (tick-count locked): swing C_P -> walk C_P..C_P+3 -> IN_ATTACK2 on C_P+3
+		// (>=2 ticks clear of the post-swing cancel window) -> Charge movement C_P+4..C_P+S -> Smack.
+		// P is the pre-swing warp budget; the charge press step is P+kEarlyChargePressStep.
+		auto fTryEarlyFrom = [&](const MoveStorage& tPreSwing, int iPreTicks,
+			const std::vector<Vec3>& vPrePath, const std::vector<Vec3>& vPreMoves,
+			const std::vector<float>& vPreYaws) -> bool
 		{
-			// Early ChargeReach (tick-count locked): swing C_0 -> walk C_0..C_3 -> IN_ATTACK2 on C_3
-			// (>=2 ticks clear of the post-swing cancel window, fired one tick after the tick-count
-			// trigger via Tracking->Aim) -> Charge movement C_4..C_S -> Smack on C_S. The walk count
-			// MUST match the press step the charge machine produces or the arrival desyncs.
-			auto fTryEarlyFrom = [&](const MoveStorage& tPreSwing, int iPreTicks) -> bool
+			MoveStorage tCharge = tPreSwing;
+			auto vChargePath = vPrePath;
+			auto vChargeMoves = vPreMoves;
+			auto vChargeYaws = vPreYaws;
+			tCharge.m_iCacheSlot = -1;
+			for (int k = 0; k < kEarlyChargePressStep + 1; k++)
+				if (!fStepToward(tCharge, pTarget, false, vChargePath, vChargeMoves, vChargeYaws))
+					return false;
+			const Vec3 vCoastC = MeleeRcsCoastNoCollision(tCharge);
+			const Vec3 vFeetC = pTarget->m_vecOrigin();
+			Vec3 vToC = vCoastC.Clamp(vFeetC + pTarget->m_vecMins(), vFeetC + pTarget->m_vecMaxs()) - vCoastC;
+			vToC.z = 0.f;
+			if (vToC.Length2D() >= 1.f)
 			{
-				MoveStorage tCharge = tPreSwing;
-				auto vChargePath = vWalkPath;
-				auto vChargeMoves = vWalkMoves;
-				auto vChargeYaws = vWalkYaws;
-				tCharge.m_iCacheSlot = -1;
-				for (int k = 0; k < kEarlyChargePressStep + 1; k++)
-					if (!fStepToward(tCharge, pTarget, false, vChargePath, vChargeMoves, vChargeYaws))
-						return false;
-				const Vec3 vCoastC = MeleeRcsCoastNoCollision(tCharge);
-				const Vec3 vFeetC = pTarget->m_vecOrigin();
-				Vec3 vToC = vCoastC.Clamp(vFeetC + pTarget->m_vecMins(), vFeetC + pTarget->m_vecMaxs()) - vCoastC;
-				vToC.z = 0.f;
-				if (vToC.Length2D() >= 1.f)
-				{
-					const float flLaunchYaw = Math::Rad2Deg(atan2f(vToC.y, vToC.x));
-					tCharge.m_flViewYaw = flLaunchYaw;
-					tCharge.m_MoveData.m_vecViewAngles = { 0.f, flLaunchYaw, 0.f };
-				}
-				flPlannedLaunchYaw = tCharge.m_flViewYaw;
-				fStartChargeSim(tCharge);
-				for (int k = kEarlyChargePressStep + 1; k <= iSmackTicks; k++)
-					if (!fStepToward(tCharge, pTarget, true, vChargePath, vChargeMoves, vChargeYaws))
-						return false;
-				flPlannedImpactYaw = tCharge.m_flViewYaw;
-				return fTryHit(tCharge.m_MoveData.m_vecAbsOrigin, iPreTicks, vChargePath, vChargeMoves, vChargeYaws);
-			};
+				const float flLaunchYaw = Math::Rad2Deg(atan2f(vToC.y, vToC.x));
+				tCharge.m_flViewYaw = flLaunchYaw;
+				tCharge.m_MoveData.m_vecViewAngles = { 0.f, flLaunchYaw, 0.f };
+			}
+			flPlannedLaunchYaw = tCharge.m_flViewYaw;
+			fStartChargeSim(tCharge);
+			for (int k = kEarlyChargePressStep + 1; k <= iSmackTicks; k++)
+				if (!fStepToward(tCharge, pTarget, true, vChargePath, vChargeMoves, vChargeYaws))
+					return false;
+			flPlannedImpactYaw = tCharge.m_flViewYaw;
+			return fTryHit(tCharge.m_MoveData.m_vecAbsOrigin, iPreTicks + iSmackTicks + 1, vChargePath, vChargeMoves, vChargeYaws);
+		};
 
-			if (fTryEarlyFrom(tLS, 0))
-				break;
-
-		}
-		else
+		// Late/plain: swing C_P, walk to the impact; late charge presses on the tick before the smack
+		// (P+WarpChargePressStep) so the cond is active at impact for the full 128 range. Charge start
+		// equals pressStep+1 so the plan matches the deterministic cond gate exactly.
+		auto fTryLatePlain = [&](const MoveStorage& tPre, int iPreTicks,
+			const std::vector<Vec3>& vPrePath, const std::vector<Vec3>& vPreMoves,
+			const std::vector<float>& vPreYaws) -> bool
 		{
-			// Simulate every command through impact. Late ChargeReach presses just before the smack
-			// (tick-count trigger fires when ~2 ticks remain), so charge movement covers the last few
-			// ticks - minimal movement, but the cond is active at impact for the full 128 swing range.
-			bool bPlanOk = true;
-			const int iLateChargeStart = bChargeReachReady ? std::max(iSmackTicks - 2, 1) : iSmackTicks + 1;
+			MoveStorage tL = tPre;
+			auto vPath = vPrePath;
+			auto vMoves = vPreMoves;
+			auto vYaws = vPreYaws;
+			const int iLateChargeStart = bPlanCharge ? WarpChargePressStep(false, iSmackTicks) + 1 : iSmackTicks + 1;
 			for (int t = 0; t <= iSmackTicks; ++t)
 			{
-				const bool bChargeTick = bChargeReachReady && t >= iLateChargeStart;
+				const bool bChargeTick = bPlanCharge && t >= iLateChargeStart;
 				if (bChargeTick && t == iLateChargeStart)
 				{
-					const Vec3 vCoastL = MeleeRcsCoastNoCollision(tLS);
+					const Vec3 vCoastL = MeleeRcsCoastNoCollision(tL);
 					const Vec3 vFeetL = pTarget->m_vecOrigin();
 					Vec3 vTo = vCoastL.Clamp(vFeetL + pTarget->m_vecMins(), vFeetL + pTarget->m_vecMaxs()) - vCoastL;
 					vTo.z = 0.f;
 					if (vTo.Length2D() >= 1.f)
-						tLS.m_flViewYaw = Math::Rad2Deg(atan2f(vTo.y, vTo.x));
-					flPlannedLaunchYaw = tLS.m_flViewYaw;
-					fStartChargeSim(tLS);
+						tL.m_flViewYaw = Math::Rad2Deg(atan2f(vTo.y, vTo.x));
+					flPlannedLaunchYaw = tL.m_flViewYaw;
+					fStartChargeSim(tL);
 				}
-				if (!fStepToward(tLS, pTarget, bChargeTick, vWalkPath, vWalkMoves, vWalkYaws))
-				{
-					bPlanOk = false;
-					break;
-				}
+				if (!fStepToward(tL, pTarget, bChargeTick, vPath, vMoves, vYaws))
+					return false;
 			}
-			flPlannedImpactYaw = tLS.m_flViewYaw;
-			if (bPlanOk)
-				fTryHit(tLS.m_MoveData.m_vecAbsOrigin, iSmackTicks + 1, vWalkPath, vWalkMoves, vWalkYaws);
+			flPlannedImpactYaw = tL.m_flViewYaw;
+			return fTryHit(tL.m_MoveData.m_vecAbsOrigin, iPreTicks + iSmackTicks + 1, vPath, vMoves, vYaws);
+		};
+
+		// Extend the warp-tick budget until a hit is found (user: not necessarily all ticks). P=0 is
+		// the instant DT-style swing; larger P warps further before the smack lands, maximizing reach.
+		// Cap so total length P+iSmackTicks+1 stays within iMaxPacket. If nothing hits, the closest-
+		// approach fallback (recorded in fTryHit) spends the full budget by default.
+		const int iMaxPre = std::max(iMaxPacket - iSmackTicks - 1, 0);
+		MoveStorage tPre = tLS;
+		auto vPrePath = vWalkPath;
+		auto vPreMoves = vWalkMoves;
+		auto vPreYaws = vWalkYaws;
+		for (int P = 0; P <= iMaxPre; ++P)
+		{
+			if (P > 0 && !fStepToward(tPre, pTarget, false, vPrePath, vPreMoves, vPreYaws))
+				break; // collision blocks further reach
+			const bool bHit = (bPlanCharge && bEarlyCharge)
+				? fTryEarlyFrom(tPre, P, vPrePath, vPreMoves, vPreYaws)
+				: fTryLatePlain(tPre, P, vPrePath, vPreMoves, vPreYaws);
+			if (bHit)
+				break;
 		}
 		if (bFound)
 			break;
+	}
 	}
 
 	if (!vPreviewPath.empty())
@@ -1609,25 +1691,49 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		MeleePreview::AddPath(MeleePreview::Warp, vPreviewPath, flUntil, tColor);
 	}
 
+	// No verified hit: spend the full budget toward the closest approach (user default).
+	if (!bFound && pFbEnt && iFbLen > 0)
+	{
+		bFound = true;
+		pBestEnt = pFbEnt;
+		iBestLen = iFbLen;
+		vBestDest = vFbDest;
+		vSolvedAngle = vFbAim;
+		vBestTargetOrigin = vFbTgtOrg;
+		flPlannedLaunchYaw = flFbLaunchYaw;
+		flPlannedImpactYaw = flFbImpactYaw;
+		flBestSimTime = flFbSimTime;
+		bBestBacktrack = bFbBacktrack;
+		bBestPreCapture = bFbPreCapture;
+		vBestPlanPath = vFbPath;
+		vBestPlanMoves = vFbMoves;
+		vBestPlanYaws = vFbYaws;
+		bBestCharge = bFbCharge;
+		bBestEarly = bFbEarly;
+		flBestRange = flFbRange;
+	}
+
 	if (!bFound || iBestLen < 0 || !pBestEnt)
 		return false;
 
-	const int iLen = iSmackTicks + 1;
+	const int iLen = iBestLen;
 	if (iLen <= 0 || iLen > iMaxPacket)
 		return false;
 
 	m_bWarpCommitting = true;
 	m_iWarpEnt = pBestEnt->entindex();
 	m_iWarpStep = 0;
-	m_iWarpPressAt = 0;
+	m_iWarpPressAt = std::max(iLen - iSmackTicks - 1, 0);
 	m_vWarpDest = vBestDest;
 	m_vWarpAim = vSolvedAngle;
 	m_vWarpPlanMoves = std::move(vBestPlanMoves);
 	m_vWarpPlanPositions = std::move(vBestPlanPath);
 	m_vWarpPlanYaws = std::move(vBestPlanYaws);
-	m_bWarpUsesCharge = bChargeReachReady;
+	m_bWarpUsesCharge = bBestCharge;
 	m_flWarpLaunchYaw = flPlannedLaunchYaw;
-	m_iWarpChargePressStep = bChargeReachReady ? WarpChargePressStep(bEarlyCharge, iSmackTicks) : 0;
+	m_iWarpChargePressStep = bBestCharge ? (m_iWarpPressAt + WarpChargePressStep(bBestEarly, iSmackTicks)) : 0;
+	m_iWarpChargeFiredStep = -1;
+	m_bWarpChargePlanted = false;
 	m_flWarpSimTime = flBestSimTime;
 	m_bWarpBacktrack = bBestBacktrack;
 	m_bWarpSwung = pWeapon->m_flSmackTime() > 0.f;
@@ -1642,8 +1748,8 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	g_CombatTelemetry.Trigger("AUTOWARP_COMMIT", std::format(
 		"{{\"seq\":{},\"cmd\":{},\"ent\":{},\"bestLen\":{},\"len\":{},\"smackT\":{},\"full\":{},\"early\":{},\"chgReady\":{},\"chargeStep\":{},\"preCapture\":{},\"planSteps\":{},\"range\":{:.1f},\"dest\":[{:.1f},{:.1f},{:.1f}],\"pos\":[{:.1f},{:.1f},{:.1f}],\"target\":[{:.1f},{:.1f},{:.1f}],\"backtrack\":{},\"targetSimTime\":{:.6f},\"plannedLaunchYaw\":{:.2f},\"plannedImpactYaw\":{:.2f},\"solvedAim\":[{:.2f},{:.2f}]}}",
 		I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1, pCmd->command_number,
-		m_iWarpEnt, iBestLen, iLen, iSmackTicks, 0, bEarlyCharge ? 1 : 0, bChargeReachReady ? 1 : 0,
-		m_iWarpChargePressStep, bBestPreCapture ? 1 : 0, m_vWarpPlanMoves.size(), flUseRange,
+		m_iWarpEnt, iBestLen, iLen, iSmackTicks, 0, bBestEarly ? 1 : 0, bBestCharge ? 1 : 0,
+		m_iWarpChargePressStep, bBestPreCapture ? 1 : 0, m_vWarpPlanMoves.size(), flBestRange,
 		m_vWarpDest.x, m_vWarpDest.y, m_vWarpDest.z, vMyPos.x, vMyPos.y, vMyPos.z,
 		vBestTargetOrigin.x, vBestTargetOrigin.y, vBestTargetOrigin.z, m_bWarpBacktrack ? 1 : 0, m_flWarpSimTime,
 		flPlannedLaunchYaw, flPlannedImpactYaw, m_vWarpAim.x, m_vWarpAim.y
@@ -1660,7 +1766,7 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	{
 		pCmd->buttons |= IN_ATTACK;
 		m_bAimbotSwing = true;
-		m_flPressRange = flUseRange;
+		m_flPressRange = flBestRange;
 		G::AimTarget = { m_iWarpEnt, I::GlobalVars->tickcount, 0 };
 		G::AimPoint = { m_vWarpDest + vEyeOff, I::GlobalVars->tickcount };
 		TryArmChargeReach(pLocal, pWeapon, pCmd, m_iWarpEnt);
@@ -1886,6 +1992,12 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			{
 				m_eChargeState = ChargeState::Idle;
 				m_iChargeTarget = -1;
+			}
+			else if (m_bWarpCommitting && m_bWarpUsesCharge)
+			{
+				// The committed warp plants the charge press deterministically at its plan step;
+				// don't fire a second, desynced IN_ATTACK2 edge here.
+				m_eChargeState = ChargeState::Idle;
 			}
 			else
 			{
