@@ -47,6 +47,10 @@ private:
 	// charge needs 0.3s (~20), which no window can buy. Earlier slots stay unscoped,
 	// so movement runs at the un-scoped speed cap instead of the scoped one.
 	bool m_bRollingZoomPending = false;
+	// How many trailing commands must be scoped for the shot on the newest one to be
+	// accepted. Sniper Rifle/Decap: Zoom() pushes m_flNextPrimaryAttack by 0.1s
+	// (~7 ticks). Classic: Zoom() does not touch the primary attack, so 1 tick.
+	int m_iRollingScopeLead = 7;
 	bool m_bRollingCommitPending = false;
 	bool m_bRollingDrainPending = false;
 	bool m_bSuppressBackupAfterCommit = false;

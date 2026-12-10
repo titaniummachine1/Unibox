@@ -425,6 +425,7 @@ void CPacketBuffer::StartRolling(CTFPlayer* pLocal)
 	m_bPeekBudgetExhausted = false;
 	m_iPeekMovementTicks = 0;
 	m_bRollingZoomPending = false;
+	m_iRollingScopeLead = 7;
 	// Capture the pre-command state once: the rewritten window is simulated from
 	// here, and CanStartRolling already guarantees the player is at the anchor and
 	// near-stationary, so this is the anchor state.
@@ -677,10 +678,9 @@ bool CPacketBuffer::PrepareRollingSend()
 			// window's movement runs at the un-scoped speed cap.
 			if (m_bRollingZoomPending)
 			{
-				constexpr int iScopeLead = 7; // ceil(0.1s / TICK_INTERVAL)
 				const int iAge = m_tRollingInput.command_number - tTo.command_number;
 				tTo.buttons &= ~IN_ATTACK2;
-				if (iAge == iScopeLead)
+				if (iAge == m_iRollingScopeLead)
 					tTo.buttons |= IN_ATTACK2;
 			}
 			return true;
@@ -801,7 +801,14 @@ void CPacketBuffer::Snapshot(CUserCmd* pCmd, bool bSendPacket)
 		// time" instead of a rolling record of the last N ticks.
 		m_tRollingInput = *pCmd;
 		if (pCmd->buttons & IN_ATTACK2)
-			m_bRollingZoomPending = true; // a zoom press landed inside the window
+		{
+			// A zoom press landed inside the window. Remember how late it may be placed:
+			// the standard rifle refuses to fire for 0.1s after Zoom() (7 ticks), the
+			// Classic does not touch the primary attack (1 tick).
+			m_bRollingZoomPending = true;
+			const auto pRollingWeapon = H::Entities.GetWeapon();
+			m_iRollingScopeLead = pRollingWeapon && pRollingWeapon->GetWeaponID() == TF_WEAPON_SNIPERRIFLE_CLASSIC ? 1 : 7;
+		}
 		if (!m_tRollingWindow.Append(iSequence, *pCmd))
 		{
 			m_bRollingDrainPending = true;
