@@ -93,18 +93,54 @@ bool CSpreadOptimizer::BuildKernel(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, in
 		return false;
 
 	const bool bFixed = F::NoSpreadHitscan.IsFixedSpread(pWeapon);
-	// Corrects() = the seed is knowable exactly: fixed pattern, client seed, or a
-	// synced server-seed prediction (m_bSynced). PeekSeed() gives that value
-	// without Run()'s side effects, and without caring that Createmove runs
-	// NoSpread (:218) after Aimbot (:205). iSeedOverride is used by
-	// RevalidateSeed() to score the seed the command will actually carry.
-	const bool bKnownSeed = iSeedOverride != INT_MIN || F::NoSpreadHitscan.Corrects(pWeapon);
-	const int iSeed = iSeedOverride != INT_MIN ? iSeedOverride
-		: bKnownSeed ? F::NoSpreadHitscan.PeekSeed(G::CurrentUserCmd) : -1;
+
+	// Seed resolution, in order of how much is actually known. The point is that
+	// we never blindly trust one predicted seed: a clock prediction is only exact
+	// when the float ULP of the millisecond clock exceeds our clock uncertainty.
+	// Otherwise the seed advances by exactly one per ULP (seed = low 8 bits of the
+	// float mantissa of uptime_ms), so a U ms uncertainty spans about U/ULP seeds
+	// either side - and we score that whole candidate set.
+	//  - override        : the seed the command will really carry (RevalidateSeed)
+	//  - fixed pattern   : seed-independent (bFixed branch below)
+	//  - client seed     : exact, one pattern
+	//  - clock prediction: candidate set of 1..256 consecutive seeds
+	//  - nothing known   : all 256
+	// Clock uncertainty used to size the candidate set. 1 ms mirrors the premise the
+// existing sync check is built on (NoSpreadHitscan.cpp:163-171): m_dTimeDelta is a
+// MEAN over NoSpreadAverage round-trip samples plus a one-tick latency allowance,
+// and m_bSynced only claims a prediction is usable once one float ULP is >= 1 ms.
+// So the honest uncertainty is about a millisecond, not the arbitrary 8 ms a first
+// pass guessed. The principled version is to measure the spread of m_vTimeDeltas
+// and use that (it is already collected); until it is exposed, matching the
+// measured premise is better than inventing a stricter number.
+	static constexpr float SeedUncertaintyMs = 1.f;
+	int iSeed = -1, iSeeds = int(SpreadSeeds);
+	if (iSeedOverride != INT_MIN)
+		iSeed = iSeedOverride, iSeeds = 1;
+	else if (bFixed)
+		iSeeds = 1;
+	else if (F::NoSpreadHitscan.UsesClientSeed())
+	{
+		iSeed = G::CurrentUserCmd ? int(G::CurrentUserCmd->random_seed) & 255 : 0;
+		iSeeds = 1;
+	}
+	else if (F::NoSpreadHitscan.Corrects(pWeapon))
+	{
+		iSeed = F::NoSpreadHitscan.PeekSeed(G::CurrentUserCmd);
+		const float flMs = float(SDK::PlatFloatTime() * 1000.0);
+		const float flUlp = std::nextafter(flMs, std::numeric_limits<float>::infinity()) - flMs;
+		const int iSide = flUlp > 0.f ? std::min(int(std::ceil(SeedUncertaintyMs / flUlp)), 127) : 127;
+		iSeeds = std::clamp(2 * iSide + 1, 1, int(SpreadSeeds));
+	}
+	const bool bKnownSeed = iSeeds == 1 && !bFixed;
+	// Symmetric window: the real seed is at most iSide ULP steps away either way.
+	const int iSeedBase = iSeeds > 1 ? (iSeed - (iSeeds - 1) / 2) & 255 : iSeed;
+
 	const bool bBonus = !bFixed && TICKS_TO_TIME(pLocal->m_nTickBase()) - pWeapon->m_flLastFireTime() > (iBullets > 1 ? 0.25f : 1.25f);
 	const int iFirst = bBonus && !SDK::AttribHookValue(0.f, "mult_spread_scale_first_shot", pWeapon) ? 1 : 0;
 	if (m_iKernelBullets == iBullets && m_iKernelFirst == iFirst && m_bKernelFixed == bFixed
 		&& m_bDeterministic == bKnownSeed && m_iDeterministicSeed == iSeed
+		&& m_iSeeds == iSeeds && m_iSeedBase == iSeedBase
 		&& !m_vKernel.empty())
 		return true;
 
@@ -113,34 +149,13 @@ bool CSpreadOptimizer::BuildKernel(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, in
 	m_bKernelFixed = bFixed;
 	m_bDeterministic = bKnownSeed;
 	m_iDeterministicSeed = iSeed;
+	m_iSeeds = iSeeds;
+	m_iSeedBase = iSeedBase;
 	m_vKernel.clear();
 	m_vKernel.reserve(SpreadSeeds + MaxBullets);
 	m_vSeedPellets.clear();
 	m_flKernelWeight = 0.f;
 	m_bPrior = !bFixed;
-
-	// Seed known (client-seeded, fixed spread, or a synced server-seed
-	// prediction): the pattern is not a distribution, it is one concrete set of
-	// pellets. Score exactly those, so the objective is "how many of the pellets
-	// I am about to fire land", not an average over 256 patterns. Everything
-	// downstream (Score/Refine) is unchanged - only what the kernel holds.
-	if (bKnownSeed)
-	{
-		SpreadMath::Shot_t tShot = {};
-		tShot.m_iSeed = iSeed;
-		tShot.m_flSpread = m_flSpread;
-		tShot.m_iBullets = iBullets;
-		tShot.m_bFixed = bFixed;
-		tShot.m_bFirstPerfect = iFirst != 0;
-
-		// GetPellets already scales by spread; the kernel stores unit offsets
-		// because Score() multiplies each entry by m_flSpread itself.
-		for (auto& tPellet : SpreadMath::GetPellets(tShot))
-			m_vKernel.push_back({ tPellet.m_flRight / m_flSpread, tPellet.m_flUp / m_flSpread, 1.f });
-
-		m_flKernelWeight = float(m_vKernel.size());
-		return !m_vKernel.empty();
-	}
 
 	if (bFixed)
 	{
@@ -151,6 +166,36 @@ bool CSpreadOptimizer::BuildKernel(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, in
 			else
 				m_vKernel.push_back({ SpreadMath::aFixedPellets15[i % 15][0], SpreadMath::aFixedPellets15[i % 15][1], 1.f });
 		}
+	}
+	else if (iSeeds < int(SpreadSeeds))
+	{
+		// One candidate (exact) or a bounded candidate set. Score the patterns those
+		// seeds will actually fire. Weights divide by the candidate count so
+		// m_flHits keeps its meaning (expected pellets per shot) and every
+		// Refine()/shift/polish decision stays untouched.
+		const float flWeight = 1.f / float(iSeeds);
+		m_vKernel.reserve(size_t(iSeeds) * iBullets);
+		m_vSeedPellets.reserve(size_t(iSeeds) * iBullets);
+		for (int iCandidate = 0; iCandidate < iSeeds; iCandidate++)
+		{
+			SpreadMath::Shot_t tShot = {};
+			tShot.m_iSeed = (iSeedBase + iCandidate) & 255;
+			tShot.m_flSpread = m_flSpread;
+			tShot.m_iBullets = iBullets;
+			tShot.m_bFixed = false;
+			tShot.m_bFirstPerfect = iFirst != 0;
+
+			// GetPellets already scales by spread; the kernel stores unit offsets
+			// because Score() multiplies each entry by m_flSpread itself.
+			for (auto& tPellet : SpreadMath::GetPellets(tShot))
+			{
+				const float flX = tPellet.m_flRight / m_flSpread, flY = tPellet.m_flUp / m_flSpread;
+				m_vKernel.push_back({ flX, flY, flWeight });
+				m_vSeedPellets.push_back({ iCandidate, flX, flY });
+			}
+		}
+		m_flKernelWeight = float(m_vKernel.size()) * flWeight;
+		return !m_vKernel.empty();
 	}
 	else
 	{
@@ -377,9 +422,13 @@ CSpreadOptimizer::Score_t CSpreadOptimizer::Score(float flA, float flB)
 	{
 		int aSeedHits[SpreadSeeds] = {};
 		int aSeedPellets[SpreadSeeds] = {};
+		int iSeedCount = 0;
 		for (auto& tPair : m_vSeedPellets)
 		{
 			const int iSeed = std::clamp(tPair.m_iSeed, 0, SpreadSeeds - 1);
+			// Track how many seeds this kernel actually represents: 256 for full
+			// enumeration, m_iSeeds for a bounded candidate set.
+			iSeedCount = std::max(iSeedCount, iSeed + 1);
 			aSeedPellets[iSeed]++;
 
 			const Vec3 vDirection = vForward + vRight * (tPair.m_flX * m_flSpread) + vUp * (tPair.m_flY * m_flSpread);
@@ -402,8 +451,9 @@ CSpreadOptimizer::Score_t CSpreadOptimizer::Score(float flA, float flB)
 			if (aSeedPellets[i] > 0 && aSeedHits[i] == aSeedPellets[i])
 				iPerfect++;
 		}
-		tScore.m_flGuarantee = float(iLanded) / float(SpreadSeeds);
-		tScore.m_flPerfect = float(iPerfect) / float(SpreadSeeds);
+		const float flSeeds = float(std::max(iSeedCount, 1));
+		tScore.m_flGuarantee = float(iLanded) / flSeeds;
+		tScore.m_flPerfect = float(iPerfect) / flSeeds;
 	}
 
 	m_flOpenHits = std::max(m_flOpenHits, tScore.m_flOpenHits);
@@ -527,6 +577,16 @@ bool CSpreadOptimizer::RevalidateSeed(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
 	const int iFinal = F::NoSpreadHitscan.PeekSeed(pCmd);
 	if (iFinal == m_iScoredSeed)
 		return true;
+	// Already covered: the scored candidate set contains this seed, so the number
+	// we reported was a worst case over a set that includes it.
+	if (m_iScoredSeeds > 0)
+	{
+		for (int i = 0; i < m_iScoredSeeds; i++)
+		{
+			if (((m_iScoredSeed + i) & 255) == iFinal)
+				return true;
+		}
+	}
 
 	// The seed changed after we aimed: CritHack sets command_number AND
 	// random_seed at Createmove :219 / :873, both after Aimbot.Run. Re-score the
@@ -586,7 +646,8 @@ bool CSpreadOptimizer::Optimize(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBase
 	// command's final seed (CritHack rewrites it after this point).
 	m_vScoredAim = vAimPos;
 	m_vScoredEye = vEye;
-	m_iScoredSeed = m_bDeterministic ? m_iDeterministicSeed : -1;
+	m_iScoredSeed = m_iSeedBase;
+	m_iScoredSeeds = m_iSeeds;
 	m_pScoredWeapon = pWeapon;
 	return true;
 }

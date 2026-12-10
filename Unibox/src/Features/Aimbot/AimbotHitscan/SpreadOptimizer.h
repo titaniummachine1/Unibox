@@ -106,12 +106,19 @@ private:
 	// the score is a deterministic pellet count, not an average over 256.
 	bool m_bDeterministic = false;
 	int m_iDeterministicSeed = -1;
+	// Number of consecutive seeds the kernel represents (1 = exact, 256 = nothing
+	// known) and the first one. A clock prediction is not trusted as a single seed:
+	// the seed advances by one per float ULP, so a clock uncertainty spans a
+	// bounded candidate set and we score all of them.
+	int m_iSeeds = int(256);
+	int m_iSeedBase = -1;
 	// The accepted aim, kept so the FINAL command state can be re-checked. The seed
 	// is not safe to assume: CritHack rewrites command_number and random_seed at
 	// Createmove :219 and :873, both after Aimbot.Run. A shot verified for one
 	// spread pattern must never be fired under another.
 	Vec3 m_vScoredAim = {}, m_vScoredEye = {};
 	int m_iScoredSeed = -1;
+	int m_iScoredSeeds = 0;
 	CTFWeaponBase* m_pScoredWeapon = nullptr;
 	// Coverage from a finished Score_t (handles the deterministic and the
 	// distribution cases identically, so Optimize and RevalidateSeed can't drift).
@@ -162,6 +169,10 @@ public:
 	// True when the last score was computed for one known seed's exact pattern
 	// rather than averaged over the whole seed space.
 	bool IsDeterministic() const { return m_bDeterministic; }
+	// How many seeds this shot's score is really over: 1 when the seed is exact
+	// (client seed / fixed pattern), up to 256 when nothing is known. Useful as a
+	// live "how well do we know the seed" readout.
+	int GetCandidateCount() const { return m_iSeeds; }
 	// Last line of defence, called after every other CreateMove module: is the
 	// aim we accepted still valid for the seed this command will actually send?
 	// Returns false when the shot must not be fired. Fails open when nothing was
