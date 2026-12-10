@@ -31,6 +31,18 @@
 #define TRICKSTAB_MOVE_SPEED 450.f
 #define TRICKSTAB_PLAN_FLOOR 14
 #define TRICKSTAB_HIST_DEPTH 4
+// sqrt(3): corner reach of the +/-18 swing hull against the foe's AABB.
+#define TRICKSTAB_SQRT3 1.7320508f
+// Extra reach pad beyond the hull corner when pre-filtering stab reach.
+#define TRICKSTAB_STAB_PAD 10.f
+// Minkowski steering pad: radius cushion grows with speed, clamped (HU).
+#define TRICKSTAB_STEER_PAD_K 0.015f
+#define TRICKSTAB_STEER_PAD_MIN 1.5f
+#define TRICKSTAB_STEER_PAD_MAX 4.f
+// Arrival tolerance (HU) for the final stopped-time stab tick.
+// Straight-warp candidate score: beats any orbit path in the tie-break.
+#define TRICKSTAB_STRAIGHT_SCORE 2.0f
+#define TRICKSTAB_ARRIVAL_EPS 16.f
 // Execution honesty: the replayed position must track the plan ~1:1 (median
 // drift is ~0.3 HU). Two consecutive ticks past this means the sim and the
 // game disagree about the world (stairs the sim climbed but the game didn't,
@@ -187,7 +199,7 @@ static Vec3 TrickstabSteerDir(const Vec3& vCoastPos, const Vec3& vDest, const Ve
 	// had a dead zone (49 < d <= 49+speed*0.06) that steered straight into the
 	// foe's wall. Route around the 4 padded silhouette corners instead: no dead
 	// zone, no corner clipping, full access to the back face.
-	const float flPad = std::clamp(flSpeed * 0.015f, 1.5f, 4.f);
+	const float flPad = std::clamp(flSpeed * TRICKSTAB_STEER_PAD_K, TRICKSTAB_STEER_PAD_MIN, TRICKSTAB_STEER_PAD_MAX);
 	const float flH = flHalfExt + flPad;
 	const Vec3 vMin = { vFoe.x - flH, vFoe.y - flH, 0.f };
 	const Vec3 vMax = { vFoe.x + flH, vFoe.y + flH, 0.f };
@@ -1400,7 +1412,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 	const Vec3 vSwingMaxs = { flHull, flHull, flHull };
 
 	const float flWarpReach = float(iBank) * SDK::MaxSpeed(pLocal) * TICK_INTERVAL;
-	const float flStabReach = flRange + flHull * 1.7320508f + 10.f;
+	const float flStabReach = flRange + flHull * TRICKSTAB_SQRT3 + TRICKSTAB_STAB_PAD;
 	const float flMaxReach = flWarpReach + flStabReach;
 	const Vec3 vMyPos = pLocal->m_vecOrigin();
 
@@ -1927,7 +1939,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 					const int iStraightTick = iStraightLen - 1;
 					// Straight is margin-true by construction; score above any
 					// orbit path so the tie-break prefers the simpler walk.
-					if (!bMargG || (iStraightTick < iBestTickG || (iStraightTick == iBestTickG && 2.0f > flBestScoreG + 1e-6f)))
+					if (!bMargG || (iStraightTick < iBestTickG || (iStraightTick == iBestTickG && TRICKSTAB_STRAIGHT_SCORE > flBestScoreG + 1e-6f)))
 					{
 						bMargG = true;
 						bOldG = false;
@@ -2068,7 +2080,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 			fnCancelCommit("target_facing");
 		else if (m_iCommitLeft <= 1 && !fnArrivalLive(iStepNow))
 			fnCancelCommit("foe_moved");
-		else if (m_iCommitLeft == 0 && (m_vCommitDir - vMyPos).Length2D() < 16.f)
+		else if (m_iCommitLeft == 0 && (m_vCommitDir - vMyPos).Length2D() < TRICKSTAB_ARRIVAL_EPS)
 		{
 			// Final stopped-time stab tick at arrival. Same single writer as
 			// every other commit tick, so stance and jump stay latched here too.

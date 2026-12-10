@@ -7,6 +7,11 @@
 #include "MeleePreview.h"
 #include "../../../Utils/Profiler/Profiler.h"
 
+// Backstab dot epsilon (TF2 behind-plane test; Rijin uses the same value).
+constexpr float MELEE_BEHIND_EPS = 0.0031f;
+// Range at which the non-warp charge press may arm (HU).
+constexpr float MELEE_CHARGE_ARM_DIST = 450.f;
+
 #include "../Aimbot.h"
 #include "../AutoRocketJump/AutoRocketJump.h"
 #include "../../Misc/Misc.h"
@@ -601,7 +606,7 @@ bool CAimbotMelee::CanBackstab(CBaseEntity* pTarget, CTFPlayer* pLocal, CTFWeapo
 		const float flPosVsOwnerViewDot = vToTarget.Dot(vOwnerForward);
 		const float flViewAnglesDot = vTargetForward.Dot(vOwnerForward);
 
-		return flPosVsTargetViewDot > 0.0031f && flPosVsOwnerViewDot > 0.5f && flViewAnglesDot > -0.3f + 0.0031f;
+		return flPosVsTargetViewDot > MELEE_BEHIND_EPS && flPosVsOwnerViewDot > 0.5f && flViewAnglesDot > -0.3f + MELEE_BEHIND_EPS;
 	};
 
 	const Vec3 vLiveEyeAngles = { 0.f, H::Entities.GetEyeAngles(pTarget->entindex()).y, 0.f };
@@ -2572,7 +2577,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		for (const auto& tTarget : vTargets)
 		{
 			if (tTarget.m_iTargetType == TargetEnum::Player && tTarget.m_pEntity
-				&& pLocal->m_vecOrigin().DistToSqr(tTarget.m_pEntity->m_vecOrigin()) <= 450.f * 450.f)
+				&& pLocal->m_vecOrigin().DistToSqr(tTarget.m_pEntity->m_vecOrigin()) <= MELEE_CHARGE_ARM_DIST * MELEE_CHARGE_ARM_DIST)
 			{
 				TryArmChargeReach(pLocal, pWeapon, pCmd, tTarget.m_pEntity->entindex());
 				break;
