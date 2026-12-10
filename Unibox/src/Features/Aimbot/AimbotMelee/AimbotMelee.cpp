@@ -1442,9 +1442,13 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		&& !pLocal->InCond(TF_COND_SHIELD_CHARGE);
 	const bool bEarlyCharge = bChargeReachReady
 		&& Vars::Aimbot::Melee::ChargeTiming.Value == Vars::Aimbot::Melee::ChargeTimingEnum::Early;
-	// Plain-first (user: don't waste charge on a target plain warp/DT can already reach). Phase 0
-	// searches plain AutoWarp at the base swing range; only if nothing hits does phase 1 spend the
-	// charge meter to extend reach. These are set per phase; the winning phase is recorded for commit.
+	// ChargeReach-preferred (user): when enabled and charge is ready, the charge
+	// sequence is THE plan - one sim, planned and executed as a unit. Plain is
+	// used only when the target is hittable without warp budget (P=0 instant
+	// swing), or as a last fallback when no charge plan validates. The old
+	// plain-first full-budget walk reached almost everything on foot, so charge
+	// almost never fired despite being toggled on and ready.
+	const bool bChargeFirst = bChargeReachReady;
 	float flUseRange = flRange;
 	bool bPlanCharge = false;
 	bool bBestCharge = false, bBestEarly = false;
@@ -1534,12 +1538,15 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	bool bFbCharge = false, bFbEarly = false;
 	float flFbRange = flRange;
 
-	// Phase 0: plain AutoWarp (no charge) at base range. Phase 1: spend charge to extend reach,
-	// only if plain found no hit. Saves the charge meter on targets already reachable (user).
-	for (int iPhase = 0; iPhase < 2 && !bFound; ++iPhase)
+	// Phase 0: plain instant swing when charge-first (P=0 only), else full plain.
+	// Phase 1: the charge-reach plan (full budget). Phase 2: plain full-budget
+	// fallback, only in charge-first mode when no charge plan validated.
+	for (int iPhase = 0; iPhase < 3 && !bFound; ++iPhase)
 	{
 		bPlanCharge = (iPhase == 1) && bChargeReachReady;
 		if (iPhase == 1 && !bChargeReachReady)
+			continue;
+		if (iPhase == 2 && !bChargeFirst)
 			break;
 		flUseRange = bPlanCharge ? std::max(flRange, kChargeReachDistance) : flRange;
 		flSimTurnCap = 360.f; // frozen time: permanent closest-AABB lock, no turn-rate limiting
@@ -1705,7 +1712,10 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		// the instant DT-style swing; larger P warps further before the smack lands, maximizing reach.
 		// Cap so total length P+iSmackTicks+1 stays within iMaxPacket. If nothing hits, the closest-
 		// approach fallback (recorded in fTryHit) spends the full budget by default.
-		const int iMaxPre = std::max(iMaxPacket - iSmackTicks - 1, 0);
+		// Charge-first: phase 0 is the instant plain swing only (P=0); the full
+		// walk budget belongs to the charge plan (phase 1) and the plain fallback.
+		const int iPhaseMaxPacket = (iPhase == 0 && bChargeFirst) ? std::min(iMaxPacket, iSmackTicks + 1) : iMaxPacket;
+		const int iMaxPre = std::max(iPhaseMaxPacket - iSmackTicks - 1, 0);
 		MoveStorage tPre = tLS;
 		auto vPrePath = vWalkPath;
 		auto vPreMoves = vWalkMoves;
