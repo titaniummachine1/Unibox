@@ -222,7 +222,12 @@ static Vec3 TrickstabSteerDir(const Vec3& vCoastPos, const Vec3& vDest, const Ve
 				iWant = iTanSide;
 		}
 		iTanSide = iWant;
-		const bool bTake1 = (((vP1.y - vFoe.y) < 0.f) ? -1 : 1) == iWant;
+		// Stable approach-relative side: vT1 is vU rotated CCW (left of the coast->foe
+		// approach), vT2 CW (right). The old test labelled the tangent by absolute world-Y
+		// ((vP1.y - vFoe.y) < 0), which flips as the player circles the foe and made the
+		// assist oscillate left/right at the corner. Pick by iWant sign instead so the
+		// chosen side stays consistent all the way around.
+		const bool bTake1 = (iWant < 0);
 		const Vec3 vTDir = bTake1 ? vT1 : vT2;
 		const Vec3 vTP = bTake1 ? vP1 : vP2;
 		vLastDir = vTDir;
@@ -2037,6 +2042,20 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 				bHaveDest = true;
 			}
 
+			// Overshoot rule (user): walk in the DIRECTION of the optimal corner, not
+			// exactly to it. Project the destination 400 hu along the direction from the
+			// simulated coast position (the planning capture, before movement correction)
+			// to the optimal point. Movement correction then steers against this far point
+			// and naturally carries around the foe instead of hugging the corner - no
+			// special anti-hug logic is needed.
+			if (bHaveDest)
+			{
+				const Vec3 vTo = (vDest - vMyPos).To2D();
+				const float flLen = vTo.Length2D();
+				if (flLen >= 1.f)
+					vDest = vMyPos + vTo * (400.f / flLen);
+			}
+
 			if (bHaveDest)
 			{
 				const float flClear = (pLocal->m_vecMaxs().x - pLocal->m_vecMins().x) + TRICKSTAB_MINK_PAD;
@@ -2044,19 +2063,6 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 				const float flSpeedA = pLocal->m_vecVelocity().Length2D();
 				Vec3 vDir = TrickstabSteerDir(vCoast, vDest, pFoeA->m_vecOrigin(), flClear, iSide,
 					flSpeedA, s_vLastDir, iTanSideA);
-				// Anti-backpedal: at bhop speed the coast anchor runs ahead of us, so
-				// coast->dest steering can point backwards relative to where we actually
-				// are and pin us on a corner of the foe's AABB. If steering from the
-				// current origin disagrees by >90 degrees, follow that instead so we
-				// never walk back / backpedal away from the optimal point.
-				{
-					Vec3 vLastNow = s_vLastDir;
-					int iTanNow = iTanSideA;
-					const Vec3 vDirNow = TrickstabSteerDir(vMyPos, vDest, pFoeA->m_vecOrigin(), flClear, iSide,
-						flSpeedA, vLastNow, iTanNow);
-					if (vDir.Length2D() >= 0.5f && vDirNow.Length2D() >= 0.5f && vDir.Dot(vDirNow) < 0.f)
-						vDir = vDirNow;
-				}
 				if (vDir.Length2D() >= 0.5f)
 				{
 					// If the user is actively pushing 90+ degrees away from the
