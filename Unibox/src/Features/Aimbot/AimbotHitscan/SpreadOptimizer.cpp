@@ -331,16 +331,21 @@ CSpreadOptimizer::Score_t CSpreadOptimizer::Score(float flA, float flB)
 		tScore.m_flMeanJ = flSumJ / tScore.m_flHits;
 	}
 
-	// Joint pass: for each of the 256 seeds, did at least one of ITS pellets
-	// land? This is the only per-shot guarantee reachable for a multi-pellet
-	// weapon - "every pellet of every seed lands" is impossible, and gating on
-	// the pellet fraction would therefore never fire a shotgun. Grid lookups
-	// only (m_bPrior is always true here), so the trace budget is untouched.
+	// Joint pass: per seed, how many of ITS pellets land? Two statements come out
+	// of this, and they are different weapons' answers:
+	//   >= 1 pellet  -> the safety floor, reachable at any range, gates the shot
+	//   ALL pellets  -> the full-damage guarantee, reachable at close range where
+	//                   the silhouette is wider than the spread cone
+	// Grid lookups only (m_bPrior is always true here), trace budget untouched.
 	if (!m_vSeedPellets.empty())
 	{
-		bool aSeedLanded[SpreadSeeds] = {};
+		int aSeedHits[SpreadSeeds] = {};
+		int aSeedPellets[SpreadSeeds] = {};
 		for (auto& tPair : m_vSeedPellets)
 		{
+			const int iSeed = std::clamp(tPair.m_iSeed, 0, SpreadSeeds - 1);
+			aSeedPellets[iSeed]++;
+
 			const Vec3 vDirection = vForward + vRight * (tPair.m_flX * m_flSpread) + vUp * (tPair.m_flY * m_flSpread);
 			const float flDepth = vDirection.Dot(m_vForward);
 			if (flDepth <= SpreadEpsilon)
@@ -349,19 +354,20 @@ CSpreadOptimizer::Score_t CSpreadOptimizer::Score(float flA, float flB)
 			const float flScale = m_flDistance / (flDepth * m_flCell);
 			const float flPairI = vDirection.Dot(m_vRight) * flScale;
 			const float flPairJ = vDirection.Dot(m_vUp) * flScale;
-			if (Cell(ToCell(flPairI), ToCell(flPairJ)) != Cell_t::Hit)
-				continue;
-
-			aSeedLanded[std::clamp(tPair.m_iSeed, 0, SpreadSeeds - 1)] = true;
+			if (Cell(ToCell(flPairI), ToCell(flPairJ)) == Cell_t::Hit)
+				aSeedHits[iSeed]++;
 		}
 
-		int iLanded = 0;
+		int iLanded = 0, iPerfect = 0;
 		for (int i = 0; i < SpreadSeeds; i++)
 		{
-			if (aSeedLanded[i])
+			if (aSeedHits[i] > 0)
 				iLanded++;
+			if (aSeedPellets[i] > 0 && aSeedHits[i] == aSeedPellets[i])
+				iPerfect++;
 		}
 		tScore.m_flGuarantee = float(iLanded) / float(SpreadSeeds);
+		tScore.m_flPerfect = float(iPerfect) / float(SpreadSeeds);
 	}
 
 	m_flOpenHits = std::max(m_flOpenHits, tScore.m_flOpenHits);
@@ -476,6 +482,7 @@ bool CSpreadOptimizer::Optimize(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBase
 	// gate uses the reachable per-shot statement instead: "at least one pellet
 	// lands, for every seed". Single bullet: this is exactly the same number.
 	m_flGuarantee = m_vSeedPellets.empty() ? flCoverage : tBest.m_flGuarantee;
+	m_flPerfect = m_vSeedPellets.empty() ? flCoverage : tBest.m_flPerfect;
 	m_flCoverage = m_flGuarantee;
 	PERF_WORK(m_iTraces, 0, 0, 0);
 

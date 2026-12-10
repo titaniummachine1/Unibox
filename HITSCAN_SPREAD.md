@@ -68,10 +68,14 @@ already verified, never accept an unverified one.
    computed from our latency/interp estimate (`AimbotHitscan.cpp:1134`,
    `Backtrack.cpp:198`); if the server clamps it, the verified record is fiction
    and nothing re-verifies against the clamped tick.
-8. **Multi-pellet has no guarantee rule.** The kernel aggregates every bullet, so
-   `100%` is unreachable for a shotgun. Needs an explicit rule
-   (">= 1 pellet hits for all seeds" or "best pellet for all seeds"), not the
-   aggregate.
+8. **Multi-pellet needs two metrics, not one.** The kernel aggregates every
+   bullet, so the raw pellet fraction is never 100% at range and is unusable as a
+   gate. The reachable statements are per-seed: ">= 1 pellet lands" (any range,
+   the safety floor) and "ALL pellets land" (the full-damage guarantee — reachable
+   whenever the target's angular silhouette is wider than the spread cone, i.e.
+   up close). Both are now computed; `GetGuarantee()` / `GetPerfect()`. Still
+   missing: a configurable "require full pattern" fire mode, which needs a var
+   (`Vars.h` is a wide-build file, so it waits for its own change).
 
 ## 4. Verification protocol (no vibes)
 

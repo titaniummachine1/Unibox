@@ -13,11 +13,17 @@
 //
 // That makes the acceptance threshold in Vars::Aimbot::Hitscan::SpreadHitChance
 // meaningful as a guarantee: >= 100 means every seed in the space lands, i.e.
-// spread cannot make the shot miss. The per-pellet caveat is real though: the
-// kernel aggregates every bullet of a multi-pellet weapon, so "all pellets hit
-// for all seeds" is not a usable bar for a shotgun - the guarantee is a
-// single-bullet statement, and multi-pellet hits stay the job of
-// NoSpread/SpreadMath's pellet choice.
+// spread cannot make the shot miss.
+//
+// Multi-pellet weapons carry two different statements, because "the shot lands"
+// and "the shot connects" are not the same thing:
+//   >= 1 pellet lands  -> reachable at any range; this gates the shot.
+//   ALL pellets land   -> the full-damage guarantee. Reachable, but only while
+//                         the target's angular silhouette is wider than the
+//                         spread cone, i.e. up close. Reported by GetPerfect().
+// The kernel aggregates every bullet, so the raw pellet fraction
+// (Hits/OpenHits) is never 100% at range and must not be used as the gate;
+// per-seed joint statements (SeedPellet_t) are what make the gate honest.
 class CSpreadOptimizer
 {
 private:
@@ -53,12 +59,15 @@ private:
 		float m_flOpenHits = 0.f;
 		float m_flMeanI = 0.f;
 		float m_flMeanJ = 0.f;
-		// Fraction of the 256 seeds with at least one pellet landing. For a
-		// single-bullet weapon this equals Hits/OpenHits; for a multi-pellet
-		// weapon it is the only meaningful guarantee, because requiring every
-		// pellet of every seed to land is unreachable and would refuse every
-		// shotgun shot.
+		// Fraction of the 256 seeds with at least one pellet landing. The safety
+	// floor: for a multi-pellet weapon this is the statement that is reachable at
+	// ANY range, so it is what the fire gate uses.
 		float m_flGuarantee = 0.f;
+		// Fraction of the 256 seeds where EVERY pellet of that seed lands. This
+		// is the full-damage guarantee and it is reachable: at close range the
+		// target's angular silhouette is wider than the spread cone, so all
+		// pellets land for every seed. 0 at range, 1 at point blank.
+		float m_flPerfect = 0.f;
 	};
 
 	// One (seed, pellet) pair. The marginal kernel above merges pairs with an
@@ -115,6 +124,8 @@ private:
 	float m_flCoverage = 0.f;
 	// Fraction of seeds with >= 1 pellet landing (see Score_t::m_flGuarantee).
 	float m_flGuarantee = 0.f;
+	// Fraction of seeds where every pellet lands (see Score_t::m_flPerfect).
+	float m_flPerfect = 0.f;
 
 public:
 	// Coverage of the last accepted aim, in [0, 1]. Exposed so a caller can gate
@@ -123,6 +134,9 @@ public:
 	// Per-shot guarantee: fraction of the 256 seeds for which at least one
 	// pellet lands (single bullet: the same as GetCoverage()).
 	float GetGuarantee() const { return m_flGuarantee; }
+	// Full-damage guarantee: fraction of seeds for which every pellet lands.
+	// Reaches 1 at close range; that is the shot worth firing a shotgun for.
+	float GetPerfect() const { return m_flPerfect; }
 	bool Applies(CTFPlayer* pLocal, CTFWeaponBase* pWeapon);
 	bool Optimize(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBaseEntity* pTarget, const matrix3x4* aBones, float flModelScale, const Vec3& vHullMins, const Vec3& vHullMaxs, const Vec3& vEye, Vec3& vAimPos, ITraceFilter& tTraceFilter, int& iRemainingTraces);
 };
