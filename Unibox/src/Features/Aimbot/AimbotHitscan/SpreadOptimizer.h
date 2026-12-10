@@ -1,6 +1,23 @@
 #pragma once
 #include "../../../SDK/SDK.h"
 
+// CSpreadOptimizer: exact spread coverage search for hitscan.
+//
+// The engine takes the shot's spread offset from a seed, and the effective seed
+// is (seed & 255) - see CBaseEntity::GetPredictionRandomSeed in
+// game/shared/baseentity_shared.cpp and the &255 at baseentity_shared.cpp:1689,
+// tf_weaponbase_gun.cpp:511. So there are exactly 256 possible offsets for a
+// single-bullet weapon, and the 256-entry kernel built by SpreadTable() is the
+// WHOLE outcome space, not a sample: m_flHits / m_flOpenHits is the exact
+// probability that this shot lands, not an estimate.
+//
+// That makes the acceptance threshold in Vars::Aimbot::Hitscan::SpreadHitChance
+// meaningful as a guarantee: >= 100 means every seed in the space lands, i.e.
+// spread cannot make the shot miss. The per-pellet caveat is real though: the
+// kernel aggregates every bullet of a multi-pellet weapon, so "all pellets hit
+// for all seeds" is not a usable bar for a shotgun - the guarantee is a
+// single-bullet statement, and multi-pellet hits stay the job of
+// NoSpread/SpreadMath's pellet choice.
 class CSpreadOptimizer
 {
 private:
@@ -73,8 +90,14 @@ private:
 	int m_iTraceLimit = 0;
 	int* m_pRemainingTraces = nullptr;
 	float m_flOpenHits = 0.f;
+	// Exact probability that the last optimized aim lands, over the whole seed
+	// space (m_flHits / m_flOpenHits). 0 when there was nothing to score.
+	float m_flCoverage = 0.f;
 
 public:
+	// Coverage of the last accepted aim, in [0, 1]. Exposed so a caller can gate
+	// or log the guarantee instead of only asking yes/no.
+	float GetCoverage() const { return m_flCoverage; }
 	bool Applies(CTFPlayer* pLocal, CTFWeaponBase* pWeapon);
 	bool Optimize(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBaseEntity* pTarget, const matrix3x4* aBones, float flModelScale, const Vec3& vHullMins, const Vec3& vHullMaxs, const Vec3& vEye, Vec3& vAimPos, ITraceFilter& tTraceFilter, int& iRemainingTraces);
 };

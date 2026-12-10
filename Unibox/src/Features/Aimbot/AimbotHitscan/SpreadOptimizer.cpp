@@ -393,6 +393,7 @@ bool CSpreadOptimizer::Optimize(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBase
 	PERF_SCOPE("Hitscan.SpreadOptimizer");
 	if (iRemainingTraces <= 0)
 		return false;
+	m_flCoverage = 0.f; // never leave a previous shot's coverage readable
 	m_pRemainingTraces = &iRemainingTraces;
 	if (!BuildKernel(pLocal, pWeapon) || !SetupMask(pTarget, aBones, flModelScale, vHullMins, vHullMaxs, vEye))
 	{
@@ -417,6 +418,17 @@ bool CSpreadOptimizer::Optimize(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBase
 		vAimPos = Point(flA, flB);
 
 	const float flCoverage = m_flOpenHits > 0.f ? tBest.m_flHits / m_flOpenHits : 0.f;
+	m_flCoverage = flCoverage;
 	PERF_WORK(m_iTraces, 0, 0, 0);
+
+	// Nothing scored (no open hits) / not a single seed in the entire space
+	// lands: this aim is unverifiable for every possible spread offset, so it
+	// must never be accepted, whatever the threshold is set to. With the old
+	// `coverage >= SpreadHitChance` alone, a 0% threshold let an aim with zero
+	// hits through, which is the exact "verified but impossible" case.
+	if (m_flOpenHits <= 0.f || tBest.m_flHits <= 0.f)
+		return false;
+
+	// Threshold semantics are the guarantee: 100 requires every seed to land.
 	return flCoverage * 100.f >= Vars::Aimbot::Hitscan::SpreadHitChance.Value;
 }
