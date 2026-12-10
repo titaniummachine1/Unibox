@@ -697,10 +697,15 @@ bool CPacketBuffer::PrepareRollingSend()
 		for (std::size_t i = 0; i < iNeutralCount; ++i)
 		{
 			const int iSequence = m_tRollingBatch.firstSequence + static_cast<int>(i);
-			if (!PatchVerifiedCmd(iSequence, [](CUserCmd* pCmd)
+			// The neutralised release must still carry a retroactive swing: the whole
+			// point is that this command reaches the server with its attack bit, so
+			// the smack lands when the window is released.
+			const bool bRetroSwing = iSequence == m_iPendingSwingCmd;
+			if (!PatchVerifiedCmd(iSequence, [bRetroSwing](CUserCmd* pCmd)
 			{
 				SetCommandMovement(pCmd, {});
-				pCmd->buttons &= ~IN_ATTACK;
+				if (!bRetroSwing)
+					pCmd->buttons &= ~IN_ATTACK;
 			}))
 			{
 				m_bRollingSendPrepared = true;
@@ -782,8 +787,13 @@ void CPacketBuffer::Snapshot(CUserCmd* pCmd, bool bSendPacket)
 				"{{\"seq\":{},\"window\":{},\"lastReleased\":{}}}",
 				iSequence, m_tRollingWindow.Size(), m_tRollingWindow.LastReleased()));
 		}
+		// A retroactive swing targets a command already inside the window: keep the
+		// request until that command is released, and drop it only if it has fallen
+		// out of the window (the swing could never land where we verified it).
+		if (m_iPendingSwingCmd > 0 && m_tRollingWindow.Size()
+			&& m_iPendingSwingCmd < m_tRollingWindow.At(0)->sequence)
+			m_iPendingSwingCmd = 0;
 		m_iChokedRun = static_cast<int>(m_tRollingWindow.Size());
-		m_iPendingSwingCmd = 0;
 		return;
 	}
 
@@ -823,6 +833,7 @@ bool CPacketBuffer::MeleeWantsChoke(CTFPlayer* pLocal, CTFWeaponBase* pWeapon) c
 		return false;
 	if (!pLocal || !pLocal->IsAlive() || !pWeapon || pWeapon->GetSlot() != SLOT_MELEE || pWeapon->GetWeaponID() == TF_WEAPON_KNIFE)
 		return false;
+
 	if (HasPendingMeleeSwing() || pWeapon->m_flSmackTime() > 0.f || G::Attacking == 1)
 		return false;
 
@@ -873,6 +884,37 @@ bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 
 	const int iSmackTicks = std::max(int(ceilf(flSmackDelay / TICK_INTERVAL)), 1);
 	iSwingOffset = iSmackTicks + 1;
+
+	// Rolling peek present: it IS the buffer, so the fit test and the floor come from
+	// the window instead of the ordinary choked run. Same offset, because a swing
+	// pressed smack-delay commands back smacks exactly now - the server advances
+	// curtime one tick per processed command. If the window cannot buy the delay, the
+	// feature is refused rather than guessed at, and the caller falls back to regular
+	// swing prediction.
+	if (m_tRollingWindow.Active())
+	{
+		if (iSwingOffset > m_iRollingDepth || m_tRollingWindow.Size() <= size_t(iSwingOffset))
+			return false;
+
+		const int iNowCmd = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
+		const int iInjectCmd = iNowCmd - iSwingOffset;
+		if (iInjectCmd < m_tRollingWindow.At(0)->sequence)
+			return false;
+
+		const float flPastCurTime = TICKS_TO_TIME(pLocal->m_nTickBase() - iSwingOffset);
+		if (pWeapon->m_flNextPrimaryAttack() > flPastCurTime)
+			return false;
+
+		for (std::size_t i = 0; i < m_tRollingWindow.Size(); i++)
+		{
+			const auto* pEntry = m_tRollingWindow.At(i);
+			if (pEntry && (pEntry->original.buttons & IN_ATTACK))
+				return false;
+		}
+
+		return Get(iInjectCmd) != nullptr;
+	}
+
 	if (!BufferedSwingFitsFor(F::Ticks.m_iMaxUsrCmdProcessTicks, I::ClientState->chokedcommands, m_iChokedRun, iSwingOffset))
 		return false;
 
@@ -910,7 +952,11 @@ void CPacketBuffer::ApplyPendingMeleeSwing(int iReleaseCommandNumber)
 	const int iInjectCmd = m_iPendingSwingCmd;
 	m_iPendingSwingCmd = 0;
 
-	if (iInjectCmd < m_iRunStart || iInjectCmd >= iReleaseCommandNumber)
+	// Inside a rolling window the injected command is one of the retained slots, so
+	// the floor is the window's oldest sequence; outside it, the choked run's start.
+	const int iFloor = m_tRollingWindow.Active() && m_tRollingWindow.Size()
+		? m_tRollingWindow.At(0)->sequence : m_iRunStart;
+	if (iInjectCmd < iFloor || iInjectCmd >= iReleaseCommandNumber)
 		return;
 
 	PatchVerifiedCmd(iInjectCmd, [](CUserCmd* pCmd)
