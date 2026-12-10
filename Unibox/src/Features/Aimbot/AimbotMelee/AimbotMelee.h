@@ -85,6 +85,8 @@ public:
 	bool IsChargeBusy() const { return m_eChargeState != ChargeState::Idle; }
 	bool IsWarpActive() const { return m_bWarpCommitting; }
 	int GetWarpStep() const { return m_iWarpStep; }
+	int GetWarpEnt() const { return m_iWarpEnt; }
+	float GetWarpSimTime() const { return m_flWarpSimTime; }
 	int GetChargeStateInt() const { return int(m_eChargeState); }
 
 	// Rijin-style attack-tick push (interpolation_manager::post_create_move):

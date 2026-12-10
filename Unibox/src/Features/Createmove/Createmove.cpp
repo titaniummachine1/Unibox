@@ -6,6 +6,7 @@
 #include "../Aimbot/AimbotMelee/AutoTrickstab.h"
 #include "../Aimbot/AimbotMelee/CombatTelemetry.h"
 #include "../Aimbot/AimbotMelee/MeleePlanningCapture.h"
+#include "../Aimbot/AimbotMelee/MeleeSwingTrace.h"
 #include "../Aimbot/AutoDetonate/AutoDetonate.h"
 #include "../Backtrack/Backtrack.h"
 #include "../CritHack/CritHack.h"
@@ -326,4 +327,100 @@ void CCreateMove::Run(int nSequenceNum, float flInputSampleFrametime)
 		{ PERF_SCOPE("Resolver.CreateMove"); F::Resolver.CreateMove(); }
 		{ PERF_SCOPE("NoSpreadHitscan.AskForPlayerPerf"); F::NoSpreadHitscan.AskForPlayerPerf(); }
 	G::Choking = !G::SendPacket, G::LastUserCmd = pCmd;
+
+	// End-of-tick warp execution truth (user): AFTER every writer has run, for
+	// EVERY warp/commit/hold tick, so the exact execution sequence is logged as
+	// it leaves the client - and the smack-tick swing trace uses the FINAL
+	// angles against the resolved record, not a mid-tick snapshot.
+	{
+		const bool bTrick = F::AutoTrickstab.IsCommitting();
+		const bool bWarp = F::AimbotMelee.IsWarpActive();
+		const int iBonus = F::AutoTrickstab.GetBonusLeft();
+		const bool bAny = bTrick || bWarp || iBonus > 0;
+		// A warp commit RESETS on its smack tick, so the end-of-tick state is
+		// already inactive there. Keep the last active identity and run the
+		// truth on the "just ended" tick as well.
+		static bool s_bWasActive = false;
+		static bool s_bWasTrick = false;
+		static int s_iWasEnt = -1;
+		static float s_flWasSimT = 0.f;
+		const bool bJustEnded = s_bWasActive && !bAny;
+		if (bAny)
+		{
+			g_CombatTelemetry.LogEvent("WARP_TICK_FINAL", std::format(
+				"{{\"seq\":{},\"cmd\":{},\"ctc\":{},\"send\":{},\"owner\":{},\"step\":{},\"left\":{},\"bonus\":{},\"view\":[{:.2f},{:.2f}],\"move\":[{:.1f},{:.1f}],\"btn\":{},\"tickBase\":{},\"smack\":{:.4f},\"pos\":[{:.2f},{:.2f},{:.2f}],\"vel\":[{:.1f},{:.1f},{:.1f}],\"psilent\":{},\"charge\":{}}}",
+				I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1,
+				pCmd->command_number, pCmd->tick_count, G::SendPacket ? 1 : 0,
+				bTrick ? 1 : (bWarp ? 2 : 3), F::AimbotMelee.GetWarpStep(), F::AutoTrickstab.GetCommitLeft(), iBonus,
+				pCmd->viewangles.x, pCmd->viewangles.y, pCmd->forwardmove, pCmd->sidemove, pCmd->buttons,
+				pLocal->m_nTickBase(), pWeapon ? pWeapon->m_flSmackTime() : -1.f,
+				pLocal->m_vecOrigin().x, pLocal->m_vecOrigin().y, pLocal->m_vecOrigin().z,
+				pLocal->m_vecVelocity().x, pLocal->m_vecVelocity().y, pLocal->m_vecVelocity().z,
+				G::PSilentAngles ? 1 : 0, pLocal->InCond(TF_COND_SHIELD_CHARGE) ? 1 : 0));
+			s_bWasTrick = bTrick;
+			s_iWasEnt = bTrick ? F::AutoTrickstab.GetCommitTarget() : F::AimbotMelee.GetWarpEnt();
+			s_flWasSimT = F::AimbotMelee.GetWarpSimTime();
+		}
+		s_bWasActive = bAny;
+
+		// Swing truth on the SEND tick of an active warp while the swing is in flight
+		// (smack armed) - the burst boundary where the queued commands reach the
+		// server and the swing resolves. Post-commit send ticks are excluded.
+		if (pWeapon && bAny && G::SendPacket && pWeapon->m_flSmackTime() > 0.f)
+		{
+			const bool bTrickT = bAny ? bTrick : s_bWasTrick;
+			const int iEnt = bAny ? (bTrick ? F::AutoTrickstab.GetCommitTarget() : F::AimbotMelee.GetWarpEnt()) : s_iWasEnt;
+			const float flSimT = bAny ? F::AimbotMelee.GetWarpSimTime() : s_flWasSimT;
+			if (auto pE = I::ClientEntityList->GetClientEntity(iEnt))
+				if (auto pT = pE->As<CTFPlayer>(); pT && pT->IsAlive())
+				{
+					// Resolved record: trickstab rewinds to the claim tick, warp to its sim time.
+					const TickRecord* pRec = nullptr;
+					static thread_local std::vector<TickRecord*> vRecs;
+					vRecs.clear();
+					if (F::Backtrack.GetRecords(pT, vRecs))
+					{
+						if (bTrickT)
+						{
+							const int iClaimT = F::AutoTrickstab.GetClaimCmdTick();
+							for (auto pR : vRecs)
+								if (pR && !pR->m_bInvalid && (!pRec || std::abs(pR->m_nTick - iClaimT) < std::abs(pRec->m_nTick - iClaimT)))
+									pRec = pR;
+						}
+						else
+						{
+							for (auto pR : vRecs)
+								if (pR && !pR->m_bInvalid && (!pRec || std::abs(pR->m_flSimTime - flSimT) < std::abs(pRec->m_flSimTime - flSimT)))
+									pRec = pR;
+						}
+					}
+					Vec3 vROrg = pT->m_vecOrigin(), vRAbs = pT->GetAbsOrigin();
+					Vec3 vRMin = pT->m_vecMins(), vRMax = pT->m_vecMaxs();
+					if (pRec)
+					{
+						pT->m_vecOrigin() = pRec->m_vOrigin;
+						pT->SetAbsOrigin(pRec->m_vOrigin);
+						pT->m_vecMins() = pRec->m_vMins + PLAYER_ORIGIN_COMPRESSION;
+						pT->m_vecMaxs() = pRec->m_vMaxs - PLAYER_ORIGIN_COMPRESSION;
+					}
+					CGameTrace tr{};
+					MeleeGameSwingTraceRaw(pWeapon, pLocal, pLocal->GetShootPos(), pCmd->viewangles, tr);
+					const int iHitEnt = tr.m_pEnt ? tr.m_pEnt->entindex() : -1;
+					const Vec3 vRecPos = pRec ? pRec->m_vOrigin : vROrg;
+					const Vec3 vEyeT = pLocal->GetShootPos();
+					g_CombatTelemetry.LogEvent("WARP_SWING_TRUTH_FINAL", std::format(
+						"{{\"ent\":{},\"owner\":{},\"hitEnt\":{},\"isTgt\":{},\"frac\":{:.3f},\"dist\":{:.1f},\"range\":{:.1f},\"aim\":[{:.2f},{:.2f}],\"eye\":[{:.2f},{:.2f},{:.2f}],\"recPos\":[{:.2f},{:.2f},{:.2f}],\"livePos\":[{:.2f},{:.2f},{:.2f}],\"netErr\":{:.2f}}}",
+						iEnt, bTrickT ? 1 : 2, iHitEnt, (tr.m_pEnt == pT) ? 1 : 0,
+						tr.fraction, tr.startpos.DistTo(tr.endpos), float(pWeapon->GetSwingRange()),
+						pCmd->viewangles.x, pCmd->viewangles.y,
+						vEyeT.x, vEyeT.y, vEyeT.z,
+						vRecPos.x, vRecPos.y, vRecPos.z, vROrg.x, vROrg.y, vROrg.z,
+						(vRecPos - vROrg).Length()));
+					pT->m_vecOrigin() = vROrg;
+					pT->SetAbsOrigin(vRAbs);
+					pT->m_vecMins() = vRMin;
+					pT->m_vecMaxs() = vRMax;
+				}
+		}
+	}
 }

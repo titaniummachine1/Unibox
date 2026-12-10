@@ -1355,15 +1355,44 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 					pCmd->viewangles.x, pCmd->viewangles.y, pWeapon->GetSwingRange()));
 				// Truth AFTER the aim lock is applied: what the game's swing trace actually hits from
 				// the real eye + locked aim. hitEnt==target -> hit; world -> geometry; -1 -> angle/range.
+				// The trace MUST pose the foe to the record the press rewinds to (backtrack): the
+				// server resolves the swing there, while the live foe has moved on during the warp.
+				// Tracing the live foe measured the wrong state and reported fake frac-1.0 whiffs.
+				Vec3 vRestoreOrg = pTarget->m_vecOrigin();
+				Vec3 vRestoreAbs = pTarget->GetAbsOrigin();
+				Vec3 vRestoreMin = pTarget->m_vecMins(), vRestoreMax = pTarget->m_vecMaxs();
+				const TickRecord* pTruthRec = nullptr;
+				if (bBacktrack)
+				{
+					static thread_local std::vector<TickRecord*> vTruthRecs;
+					vTruthRecs.clear();
+					if (F::Backtrack.GetRecords(pTarget, vTruthRecs))
+						for (auto pR : vTruthRecs)
+							if (pR && !pR->m_bInvalid && (!pTruthRec || std::abs(pR->m_flSimTime - m_flWarpSimTime) < std::abs(pTruthRec->m_flSimTime - m_flWarpSimTime)))
+								pTruthRec = pR;
+				}
+				if (pTruthRec)
+				{
+					pTarget->m_vecOrigin() = pTruthRec->m_vOrigin;
+					pTarget->SetAbsOrigin(pTruthRec->m_vOrigin);
+					pTarget->m_vecMins() = pTruthRec->m_vMins + PLAYER_ORIGIN_COMPRESSION;
+					pTarget->m_vecMaxs() = pTruthRec->m_vMaxs - PLAYER_ORIGIN_COMPRESSION;
+				}
 				CGameTrace tr{};
 				MeleeGameSwingTraceRaw(pWeapon, pLocal, pLocal->GetShootPos(), pCmd->viewangles, tr);
 				const int iHitEnt = tr.m_pEnt ? tr.m_pEnt->entindex() : -1;
+				const Vec3 vRecPos = pTruthRec ? pTruthRec->m_vOrigin : vTargetFeet;
 				g_CombatTelemetry.LogEvent("AUTOWARP_SWING_TRUTH", std::format(
-					"{{\"ent\":{},\"step\":{},\"hitEnt\":{},\"isTgt\":{},\"frac\":{:.3f},\"dist\":{:.1f},\"range\":{},\"eye\":[{:.2f},{:.2f},{:.2f}],\"aim\":[{:.2f},{:.2f}],\"end\":[{:.2f},{:.2f},{:.2f}],\"tgt\":[{:.2f},{:.2f},{:.2f}]}}",
+					"{{\"ent\":{},\"step\":{},\"hitEnt\":{},\"isTgt\":{},\"frac\":{:.3f},\"dist\":{:.1f},\"range\":{},\"bt\":{},\"eye\":[{:.2f},{:.2f},{:.2f}],\"aim\":[{:.2f},{:.2f}],\"end\":[{:.2f},{:.2f},{:.2f}],\"tgt\":[{:.2f},{:.2f},{:.2f}],\"recPos\":[{:.2f},{:.2f},{:.2f}]}}",
 					m_iWarpEnt, m_iWarpStep, iHitEnt, (tr.m_pEnt == pTarget) ? 1 : 0,
-					tr.fraction, tr.startpos.DistTo(tr.endpos), pWeapon->GetSwingRange(),
+					tr.fraction, tr.startpos.DistTo(tr.endpos), pWeapon->GetSwingRange(), bBacktrack ? 1 : 0,
 					vEyeNow.x, vEyeNow.y, vEyeNow.z, pCmd->viewangles.x, pCmd->viewangles.y,
-					tr.endpos.x, tr.endpos.y, tr.endpos.z, vTargetFeet.x, vTargetFeet.y, vTargetFeet.z));
+					tr.endpos.x, tr.endpos.y, tr.endpos.z, vTargetFeet.x, vTargetFeet.y, vTargetFeet.z,
+					vRecPos.x, vRecPos.y, vRecPos.z));
+				pTarget->m_vecOrigin() = vRestoreOrg;
+				pTarget->SetAbsOrigin(vRestoreAbs);
+				pTarget->m_vecMins() = vRestoreMin;
+				pTarget->m_vecMaxs() = vRestoreMax;
 			}
 		}
 		else if (bSteerCharge)
@@ -1418,8 +1447,16 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	if (F::Ticks.m_bWarp || F::Ticks.m_bDoubletap || IsChargeBusy()
 		|| pLocal->InCond(TF_COND_SHIELD_CHARGE) || pLocal->InCond(TF_COND_HALLOWEEN_KART) || F::AutoRocketJump.IsRunning())
 		return false;
+	// No planning while physically unable to attack: the whole candidate sim is
+	// wasted during smack windup / cooldown. When we become able to attack again,
+	// the plain (no-charge) probe re-arms so we can preserve the shield if the
+	// foe closed the gap during the cooldown.
+	static bool s_bPlainProbeDone = false;
 	if (pWeapon->m_flSmackTime() >= 0.f || !G::CanPrimaryAttack)
+	{
+		s_bPlainProbeDone = false;
 		return false;
+	}
 
 	const int iMaxPacket = std::max(std::min({
 		F::Ticks.m_iShiftedTicks,
@@ -1449,6 +1486,13 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	// plain-first full-budget walk reached almost everything on foot, so charge
 	// almost never fired despite being toggled on and ready.
 	const bool bChargeFirst = bChargeReachReady;
+	// Plain probe: exactly ONE tick per readiness window (the first tick we are
+	// able to attack again). If the foe already sits in swing range, plain
+	// reaches them and the shield charge is preserved; afterwards the charge sim
+	// is the only plan. s_bPlainProbeDone resets whenever we cannot attack.
+	const bool bPlainProbe = bChargeFirst && !s_bPlainProbeDone;
+	if (bPlainProbe)
+		s_bPlainProbeDone = true;
 	float flUseRange = flRange;
 	bool bPlanCharge = false;
 	bool bBestCharge = false, bBestEarly = false;
@@ -1546,7 +1590,10 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		bPlanCharge = (iPhase == 1) && bChargeReachReady;
 		if (iPhase == 1 && !bChargeReachReady)
 			continue;
-		if (iPhase == 2 && !bChargeFirst)
+		// Charge ready: plain phases run ONLY on the one probe tick per window.
+		if (iPhase == 0 && bChargeFirst && !bPlainProbe)
+			continue;
+		if (iPhase == 2 && (!bChargeFirst || !bPlainProbe))
 			break;
 		flUseRange = bPlanCharge ? std::max(flRange, kChargeReachDistance) : flRange;
 		flSimTurnCap = 360.f; // frozen time: permanent closest-AABB lock, no turn-rate limiting
@@ -2360,6 +2407,40 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			pCmd->viewangles = tTarget.m_vAngleTo;
 			G::PSilentAngles = true;
 		}
+		// Swing truth for dt/pan melee, AFTER the solved aim is applied (logging at
+		// the press site traced the pre-aim rig facing - fake frac-1.0 whiffs).
+		// Traces the RESOLVED state: the backtrack record the press rewinds to.
+		// Not gated on IsCapturing: dt has no warp trigger window.
+		if (bPressedSwing && G::Attacking == 1 && pWeapon->GetWeaponID() != TF_WEAPON_KNIFE)
+		{
+			auto pT = tTarget.m_pEntity;
+			Vec3 vROrg = pT->m_vecOrigin(), vRAbs = pT->GetAbsOrigin();
+			Vec3 vRMin = pT->m_vecMins(), vRMax = pT->m_vecMaxs();
+			if (tTarget.m_bBacktrack && tTarget.m_pRecord)
+			{
+				pT->m_vecOrigin() = tTarget.m_pRecord->m_vOrigin;
+				pT->SetAbsOrigin(tTarget.m_pRecord->m_vOrigin);
+				pT->m_vecMins() = tTarget.m_pRecord->m_vMins + PLAYER_ORIGIN_COMPRESSION;
+				pT->m_vecMaxs() = tTarget.m_pRecord->m_vMaxs - PLAYER_ORIGIN_COMPRESSION;
+			}
+			CGameTrace tr{};
+			MeleeGameSwingTraceRaw(pWeapon, pLocal, pLocal->GetShootPos(), pCmd->viewangles, tr);
+			const int iHitEnt = tr.m_pEnt ? tr.m_pEnt->entindex() : -1;
+			const Vec3 vRec = (tTarget.m_bBacktrack && tTarget.m_pRecord) ? tTarget.m_pRecord->m_vOrigin : vROrg;
+			const Vec3 vEyeT = pLocal->GetShootPos();
+			g_CombatTelemetry.LogEvent("MELEE_SWING_TRUTH", std::format(
+				"{{\"ent\":{},\"hitEnt\":{},\"isTgt\":{},\"frac\":{:.3f},\"dist\":{:.1f},\"range\":{:.1f},\"dt\":{},\"bank\":{},\"bt\":{},\"smack\":{:.3f},\"eye\":[{:.2f},{:.2f},{:.2f}],\"aim\":[{:.2f},{:.2f}],\"recPos\":[{:.2f},{:.2f},{:.2f}],\"livePos\":[{:.2f},{:.2f},{:.2f}],\"netErr\":{:.2f}}}",
+				pT->entindex(), iHitEnt, (tr.m_pEnt == pT) ? 1 : 0,
+				tr.fraction, tr.startpos.DistTo(tr.endpos), m_flRange,
+				F::Ticks.m_bDoubletap ? 1 : 0, F::Ticks.m_iShiftedTicks, tTarget.m_bBacktrack ? 1 : 0,
+				pWeapon->m_flSmackTime(),
+				vEyeT.x, vEyeT.y, vEyeT.z, pCmd->viewangles.x, pCmd->viewangles.y,
+				vRec.x, vRec.y, vRec.z, vROrg.x, vROrg.y, vROrg.z, (vRec - vROrg).Length()));
+			pT->m_vecOrigin() = vROrg;
+			pT->SetAbsOrigin(vRAbs);
+			pT->m_vecMins() = vRMin;
+			pT->m_vecMaxs() = vRMax;
+		}
 		break;
 	}
 
@@ -2428,12 +2509,30 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			const bool bFinalHit = pT && MeleeGameSwingTrace(pWeapon, pLocal, pT, pLocal->GetShootPos(), pCmd->viewangles, pWeapon->GetSwingRange());
 			Vec3 vPosed = pT ? pT->m_vecOrigin() : Vec3{};
 			if (pT)
-				if (auto pRec = F::Backtrack.GetLatestRecord(pT); pRec && !pRec->m_bInvalid)
+			{
+				// The pose the swing RESOLVES at: a commit rewinds to the claim-time
+				// record (what StabAt verified), not the newest record - capturing the
+				// newest made normal network progression read as prediction error.
+				const TickRecord* pPoseRec = nullptr;
+				if (F::AutoTrickstab.IsCommitting())
 				{
-					const int iFoeT = F::AutoTrickstab.IsCommitting() ? pRec->m_nTick : pCmd->tick_count;
-					const float flL = std::clamp(TICKS_TO_TIME(iFoeT - pRec->m_nTick), 0.f, 0.25f);
-					vPosed = pRec->m_vOrigin + pRec->m_vVelocity * flL;
+					static thread_local std::vector<TickRecord*> vPoseRecs;
+					vPoseRecs.clear();
+					const int iClaimT = F::AutoTrickstab.GetClaimCmdTick();
+					if (F::Backtrack.GetRecords(pT, vPoseRecs))
+						for (auto pR : vPoseRecs)
+							if (pR && !pR->m_bInvalid && (!pPoseRec || std::abs(pR->m_nTick - iClaimT) < std::abs(pPoseRec->m_nTick - iClaimT)))
+								pPoseRec = pR;
 				}
+				if (!pPoseRec)
+					pPoseRec = F::Backtrack.GetLatestRecord(pT);
+				if (pPoseRec && !pPoseRec->m_bInvalid)
+				{
+					const int iFoeT = F::AutoTrickstab.IsCommitting() ? pPoseRec->m_nTick : pCmd->tick_count;
+					const float flL = std::clamp(TICKS_TO_TIME(iFoeT - pPoseRec->m_nTick), 0.f, 0.25f);
+					vPosed = pPoseRec->m_vOrigin + pPoseRec->m_vVelocity * flL;
+				}
+			}
 			const Vec3 vEyeF = pLocal->GetShootPos();
 			g_CombatTelemetry.LogEvent("KNIFE_FINAL", std::format(
 				"{{\"ent\":{},\"va\":[{:.2f},{:.2f}],\"finalHit\":{},\"hp\":{},\"ctc\":{},\"posed\":[{:.2f},{:.2f},{:.2f}],\"eye\":[{:.2f},{:.2f},{:.2f}]}}",
