@@ -426,11 +426,107 @@ void CPacketBuffer::StartRolling(CTFPlayer* pLocal)
 	m_iPeekMovementTicks = 0;
 	m_bRollingZoomPending = false;
 	m_iRollingScopeLead = 7;
+	m_bCloakRoll = m_bCloakToInvisible = false;
 	// Capture the pre-command state once: the rewritten window is simulated from
 	// here, and CanStartRolling already guarantees the player is at the anchor and
 	// near-stationary, so this is the anchor state.
 	F::MoveSim.Initialize(pLocal, s_tRollingAnchor, false, false, false);
 	m_bSnapValid = false;
+}
+
+bool CPacketBuffer::CanStartCloakRolling(CTFPlayer* pLocal, const CUserCmd* pCmd) const
+{
+	if (!pCmd || !(pCmd->buttons & IN_ATTACK2))
+		return false;
+	if (!pLocal || !pLocal->IsAlive() || pLocal->m_iClass() != TF_CLASS_SPY)
+		return false;
+	if (F::AntiCheatCompatibility.Active())
+		return false;
+
+	// Cloak and decloak are separate toggles because their fades are separate:
+	// 1.0s to go invisible (tf_spy_invis_time), 2.0s to come back
+	// (tf_spy_invis_unstealth_time) plus a 2.0s no-attack lockout
+	// (tf_spy_cloak_no_attack_time). The server toggles whichever state it last
+	// told us about, so the toggle that matters is the one for THIS transition.
+	const bool bToInvisible = !pLocal->InCond(TF_COND_STEALTHED);
+	if (bToInvisible ? !Vars::Fakelag::FastCloak.Value : !Vars::Fakelag::FastDecloak.Value)
+		return false;
+
+	// The server refuses a cloak below 10% meter (GetSpyCloakMeter() > 8.0f,
+	// tf_weapon_invis.cpp:211), so buffering it would buy lag for a no-op.
+	if (bToInvisible && pLocal->m_flCloakMeter() <= 8.f)
+		return false;
+
+	auto pNetChan = I::ClientState ? I::ClientState->m_NetChannel : nullptr;
+	const int iLimit = std::min(F::Ticks.m_iMaxUsrCmdProcessTicks, MAX_NEW_COMMANDS);
+	return iLimit >= 2 && I::ClientState && I::ClientState->chokedcommands == 0
+		&& m_iChokedRun == 0 && !m_iPendingSwingCmd && !F::Ticks.m_bWarp && !F::Ticks.m_bDoubletap
+		&& !F::Ticks.m_bRecharge && F::Ticks.m_iShiftedTicks == F::Ticks.m_iShiftedGoal
+		&& pNetChan && pNetChan->m_nChokedPackets == 0
+		&& pNetChan->m_nOutSequenceNr == I::ClientState->lastoutgoingcommand + 1;
+}
+
+void CPacketBuffer::StartCloakRolling(CTFPlayer* pLocal, CUserCmd* pCmd)
+{
+	if (m_tRollingWindow.Active() || !CanStartCloakRolling(pLocal, pCmd))
+		return;
+	const std::size_t iDepth = static_cast<std::size_t>(
+		NewCommandChokeLimitFor(F::Ticks.m_iMaxUsrCmdProcessTicks));
+	if (!iDepth || !m_tRollingWindow.Begin(I::ClientState->lastoutgoingcommand, iDepth))
+		return;
+	// A peek that ended without a commit leaves the local pose at its simulated end.
+	// Put it back before this roll starts streaming the real path from the anchor.
+	if (m_bSnapValid && !m_bPeekCommitted)
+		RestoreAnchorPose(pLocal);
+	m_bCloakRoll = true;
+	m_bCloakToInvisible = !pLocal->InCond(TF_COND_STEALTHED);
+	m_iRollingDepth = static_cast<int>(iDepth);
+	m_bRollingSendPrepared = m_bRollingCommitPending = m_bRollingDrainPending = false;
+	m_bRollingForceSend = false;
+	m_bRollingZoomPending = false;
+	m_iRollingScopeLead = 7;
+	m_iPeekMovementTicks = 0;
+	m_bSnapValid = false;
+	g_CombatTelemetry.LogEvent("FASTCLOAK_ROLL_START", std::format(
+		"{{\"seq\":{},\"toInvisible\":{},\"depth\":{}}}",
+		I::ClientState->lastoutgoingcommand + 1, m_bCloakToInvisible ? 1 : 0, m_iRollingDepth));
+}
+
+void CPacketBuffer::RunCloakRoll(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket)
+{
+	const bool bHeld = (pCmd->buttons & IN_ATTACK2) != 0;
+	// Nothing inside the window may carry the press: it is written back once, on the
+	// oldest command, at commit. Clearing it on the live command also keeps the
+	// engine's local weapon prediction from firing the press early.
+	pCmd->buttons &= ~IN_ATTACK2;
+
+	const bool bEnabled = m_bCloakToInvisible
+		? Vars::Fakelag::FastCloak.Value : Vars::Fakelag::FastDecloak.Value;
+	// Release, death, a competing attack, or the toggle being switched off all end
+	// the buffering the same way: commit, so the press the player already made is
+	// never silently swallowed.
+	if (!pLocal || !pLocal->IsAlive() || !bEnabled || !bHeld || G::Attacking == 1)
+	{
+		if (!m_tRollingWindow.Size())
+		{
+			// Nothing was captured, so there is no command to carry the press.
+			m_tRollingWindow.StopEmpty();
+			m_iRollingDepth = 0;
+			m_bCloakRoll = m_bCloakToInvisible = false;
+			m_bRollingCommitPending = false;
+			*pSendPacket = true;
+			return;
+		}
+		if (!m_bRollingCommitPending)
+		{
+			m_bRollingCommitPending = true;
+			g_CombatTelemetry.LogEvent("FASTCLOAK_COMMIT", std::format(
+				"{{\"seq\":{},\"commands\":{},\"toInvisible\":{}}}",
+				I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1,
+				m_tRollingWindow.Size(), m_bCloakToInvisible ? 1 : 0));
+		}
+	}
+	*pSendPacket = RollingShouldSend();
 }
 
 // One place writes the peek's frozen movement, so the peek can never win a
@@ -456,6 +552,7 @@ void CPacketBuffer::AbortRollingForWarp()
 	m_bPeekBudgetExhausted = false;
 	m_bPeekOwnsMovement = false;
 	m_iPeekMovementTicks = 0;
+	m_bCloakRoll = m_bCloakToInvisible = false;
 	// The warp replays the path and rewinds it, so a pending peek commit or
 	// return has nothing left to do.
 	m_bPeekCommitted = false;
@@ -484,12 +581,19 @@ void CPacketBuffer::PrePrediction(CTFPlayer* pLocal, CUserCmd* pCmd)
 	if (bEnabled && !m_tRollingWindow.Active() && !m_bPeekCommitted && !m_bPeekReturning
 		&& !(pCmd->buttons & IN_ATTACK))
 		StartRolling(pLocal);
+	// Fast cloak / fast decloak: the press starts a roll that exists only to delay
+	// that one button. It never freezes movement and never snaps the pose, so it is
+	// decided after the peek (which owns the same window when it is on).
+	if (!m_tRollingWindow.Active())
+		StartCloakRolling(pLocal, pCmd);
 	// Only freeze on the tick a roll really started. The old mirror of the
 	// pre-start predicate also fired when StartRolling had refused (wrong
 	// weapon, channel busy), freezing movement that no roll owned.
-	const bool bStartedNow = !bWasActive && m_tRollingWindow.Active();
-	m_bPeekOwnsMovement = bStartedNow
-		|| (m_tRollingWindow.Active() && (!bEnabled || m_bPeekBudgetExhausted));
+	// A cloak roll owns the same window but not the movement domain: it delays a
+	// button, so the player keeps walking at full speed while the server is behind.
+	const bool bStartedNow = !m_bCloakRoll && !bWasActive && m_tRollingWindow.Active();
+	m_bPeekOwnsMovement = !m_bCloakRoll
+		&& (bStartedNow || (m_tRollingWindow.Active() && (!bEnabled || m_bPeekBudgetExhausted)));
 }
 
 void CPacketBuffer::FinalizePeekCommand(CUserCmd* pCmd)
@@ -610,6 +714,20 @@ bool CPacketBuffer::PrepareRollingSend()
 			return false;
 		for (std::size_t i = 0; i < iCount; ++i)
 			aEdits[i] = { m_tRollingWindow.At(i)->sequence, m_tRollingWindow.At(i)->original };
+		// Fast cloak: the window is released oldest-first, one tick of curtime per
+		// command, so a single press on the OLDEST command starts the transition
+		// iCount-1 ticks before the release command. Every other slot stays clear or
+		// the server would latch a second edge and toggle straight back.
+		if (m_bCloakRoll)
+		{
+			for (std::size_t i = 0; i < iCount; ++i)
+			{
+				if (i == 0)
+					aEdits[i].command.buttons |= IN_ATTACK2;
+				else
+					aEdits[i].command.buttons &= ~IN_ATTACK2;
+			}
+		}
 		bPrepared = m_tRollingWindow.PrepareCommit(aEdits.data(), iCount, m_tRollingBatch);
 	}
 	else if (m_bRollingDrainPending)
@@ -713,7 +831,13 @@ bool CPacketBuffer::PrepareRollingSend()
 		}
 	}
 
-	if (!m_tRollingBatch.commit)
+	if (m_bCloakRoll)
+	{
+		// Fast cloak delays only the button. The aged release must carry the REAL
+		// movement: neutralising it (as the peek does) would hold the server at the
+		// old spot and turn the release into a teleport.
+	}
+	else if (!m_tRollingBatch.commit)
 	{
 		// Aged speculative input, and every command in a drain, are converted
 		// to neutral anchor commands at the last safe moment. Preserve aim,
@@ -770,13 +894,23 @@ void CPacketBuffer::ConfirmRollingSend()
 	m_iChokedRun = static_cast<int>(m_tRollingWindow.Size());
 	if (bCommit)
 	{
-		m_bPeekCommitted = true;
-		m_bSuppressBackupAfterCommit = true;
+		if (m_bCloakRoll)
+		{
+			// Nothing peek-shaped happened: no pose was faked, so nothing to warp back
+			// to and no backup to suppress.
+			m_bCloakRoll = m_bCloakToInvisible = false;
+		}
+		else
+		{
+			m_bPeekCommitted = true;
+			m_bSuppressBackupAfterCommit = true;
+		}
 	}
 	if (bEndSession || bCommit)
 	{
 		m_bRollingCommitPending = m_bRollingDrainPending = false;
 		m_iRollingDepth = 0;
+		m_bCloakRoll = m_bCloakToInvisible = false;
 	}
 }
 
@@ -808,12 +942,19 @@ void CPacketBuffer::Snapshot(CUserCmd* pCmd, bool bSendPacket)
 		m_tRollingInput = *pCmd;
 		if (pCmd->buttons & IN_ATTACK2)
 		{
-			// A zoom press landed inside the window. Remember how late it may be placed:
-			// the standard rifle refuses to fire for 0.1s after Zoom() (7 ticks), the
-			// Classic does not touch the primary attack (1 tick).
-			m_bRollingZoomPending = true;
+			// Only the sniper rifles have a legal "latest" zoom position. Any other
+			// IN_ATTACK2 (a spy's cloak press, for instance) must be left alone.
 			const auto pRollingWeapon = H::Entities.GetWeapon();
-			m_iRollingScopeLead = pRollingWeapon && pRollingWeapon->GetWeaponID() == TF_WEAPON_SNIPERRIFLE_CLASSIC ? 1 : 7;
+			const int iWeaponID = pRollingWeapon ? pRollingWeapon->GetWeaponID() : 0;
+			if (iWeaponID == TF_WEAPON_SNIPERRIFLE || iWeaponID == TF_WEAPON_SNIPERRIFLE_DECAP
+				|| iWeaponID == TF_WEAPON_SNIPERRIFLE_CLASSIC)
+			{
+				// A zoom press landed inside the window. Remember how late it may be
+				// placed: the standard rifle refuses to fire for 0.1s after Zoom()
+				// (7 ticks), the Classic does not touch the primary attack (1 tick).
+				m_bRollingZoomPending = true;
+				m_iRollingScopeLead = iWeaponID == TF_WEAPON_SNIPERRIFLE_CLASSIC ? 1 : 7;
+			}
 		}
 		if (!m_tRollingWindow.Append(iSequence, *pCmd))
 		{
@@ -1010,6 +1151,15 @@ void CPacketBuffer::RunPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket
 {
 	if (!pLocal || !pCmd || !pSendPacket)
 		return;
+
+	// Fast cloak owns its own roll and never touches the pose or the movement, so it
+	// must run before the fake-peek enable check (which would otherwise drain the
+	// window the moment Fake peek is off).
+	if (m_bCloakRoll)
+	{
+		RunCloakRoll(pLocal, pCmd, pSendPacket);
+		return;
+	}
 
 	// The roll has ended and the peek was never committed: the server still has us
 	// at the anchor, so put the local player back there exactly once. After a

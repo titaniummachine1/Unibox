@@ -360,6 +360,24 @@ static bool ShouldPeekWarp()
 	return Vars::AutoPeek::Enabled.Value && (Vars::AutoPeek::Warp.Value && F::Misc.IsPeekReturning() || F::PacketBuffer.ShouldWarpBack()) && !F::AntiCheatCompatibility.Active();
 }
 
+// Fast decloak warp: a decloak counts down 2.0s of fade (m_flInvisChangeCompleteTime)
+// and 2.0s of no-attack lockout (m_flStealthNoAttackExpire) in SERVER time. A warp
+// makes the server simulate banked ticks back to back, so both timers finish sooner
+// in wall-clock. Decloak only: warping forward while fading INTO stealth would drag
+// you into view exactly when you are trying to disappear.
+static bool ShouldCloakWarp(CTFPlayer* pLocal)
+{
+	if (!Vars::Doubletap::CloakWarp.Value || F::AntiCheatCompatibility.Active())
+		return false;
+	if (!pLocal || !pLocal->IsAlive() || pLocal->m_iClass() != TF_CLASS_SPY)
+		return false;
+	// A buffered cloak press owns the stream; a warp would abort the roll and lose
+	// the press, so the two never run together.
+	if (F::PacketBuffer.IsRollingActive() || pLocal->InCond(TF_COND_STEALTHED))
+		return false;
+	return pLocal->m_flInvisChangeCompleteTime() > I::GlobalVars->curtime;
+}
+
 void CTicks::Warp()
 {
 	if (!m_bGoalReached)
@@ -945,14 +963,19 @@ void CTicks::CreateMove(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCm
 	if (!F::PacketBuffer.IsRollingActive())
 		Doubletap(pLocal, pCmd);
 	const bool bPeekWarp = ShouldPeekWarp();
-	if (bPeekWarp && m_bFinalTick && CanSendMove(true) && !m_bDoubletap && !m_bRecharge && !m_bWarp && m_iShiftedTicks > 0)
+	const bool bCloakWarp = !bPeekWarp && ShouldCloakWarp(pLocal);
+	if ((bPeekWarp || bCloakWarp) && m_bFinalTick && CanSendMove(true) && !m_bDoubletap && !m_bRecharge && !m_bWarp && m_iShiftedTicks > 0)
 	{
 		m_bWarp = true;
-		m_eWarpOwner = EWarpOwner::Peek;
+		m_eWarpOwner = bPeekWarp ? EWarpOwner::Peek : EWarpOwner::Cloak;
 		const int iShift = std::min(Vars::Doubletap::WarpRate.Value, std::max(std::min(m_iMaxUsrCmdProcessTicks, MAX_COMMANDS) - I::ClientState->chokedcommands, 0));
 		m_iShiftedGoal = std::max(m_iShiftedTicks - iShift + 1, 0);
+		// Anti-warp is what decides whether the skip is walked back: same
+		// compensation doubletap uses, applied to a warp that exists to burn timers.
+		if (bCloakWarp && Vars::Doubletap::AntiWarp.Value)
+			m_bAntiWarp = pLocal->m_hGroundEntity() && !pLocal->InCond(TF_COND_SHIELD_CHARGE);
 	}
-	else if (m_bWarp && !Vars::Doubletap::Warp.Value && !bPeekWarp && !F::AimbotMelee.IsWarpActive() && !F::AutoTrickstab.IsCommitting())
+	else if (m_bWarp && !Vars::Doubletap::Warp.Value && !bPeekWarp && !bCloakWarp && !F::AimbotMelee.IsWarpActive() && !F::AutoTrickstab.IsCommitting())
 		m_iShiftedGoal = m_iShiftedTicks;
 	const bool bTrickstabStab = F::AutoTrickstab.IsCommitting() && G::Attacking == 1;
 	if (bTrickstabStab)

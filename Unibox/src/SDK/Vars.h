@@ -586,6 +586,12 @@ NAMESPACE_BEGIN(Vars)
 		CVar(Warp, "Warp", false);
 		CVar(RechargeTicks, "Recharge ticks", false);
 		CVar(AntiWarp, "Anti-warp", true);
+		// Fast decloak via warp: while a decloak is fading, spend banked ticks so the
+		// server simulates them back to back. The fade (tf_spy_invis_unstealth_time,
+		// 2.0s) and the no-attack lockout (tf_spy_cloak_no_attack_time, 2.0s) both
+		// count server time, so the warp ends them sooner in wall-clock. Anti-warp
+		// above decides whether the skip is walked back or left as a visible warp.
+		CVar(CloakWarp, "Fast decloak warp", false);
 		CVar(TickLimit, "Tick limit", 22, SLIDER_CLAMP, 2, 22);
 		CVar(WarpRate, "Warp rate", 22, SLIDER_CLAMP, 2, 22);
 		CVar(RechargeLimit, "Recharge limit", 22, SLIDER_CLAMP, 1, 22);
@@ -605,6 +611,14 @@ NAMESPACE_BEGIN(Vars)
 		CVar(RetainBlastJump, "Retain blastjump", false);
 		CVar(FakeDuck, "Fake duck", false);
 		CVar(MeleeSwingBuffer, "Melee buffer swing", false);
+		// Fast cloak / fast decloak: hold the cloak key and the press is withheld with
+		// the packet window; on release it is stamped on the window's OLDEST command,
+		// so the server starts the transition up to depth-1 ticks before the release
+		// command (the server advances curtime one tick per processed command).
+		// Separate toggles because the fades are separate: 1.0s to cloak, 2.0s to
+		// decloak plus a 2.0s no-attack lockout.
+		CVar(FastCloak, "Fast cloak", false);
+		CVar(FastDecloak, "Fast decloak", false);
 
 		CVar(RetainSoldierOnly, "Retain blastjump soldier only", true, NOSAVE | DEBUGVAR);
 	NAMESPACE_END(Fakelag)

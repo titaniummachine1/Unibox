@@ -995,6 +995,8 @@ static void HvHTicks()
 			FToggle(Vars::Doubletap::Warp);
 			FToggle(Vars::Doubletap::RechargeTicks);
 			FToggle(Vars::Doubletap::AntiWarp);
+			FToggle(Vars::Doubletap::CloakWarp);
+			FTooltip("Fast decloak warp: while a decloak is fading, spend banked ticks so the server simulates them back to back. Both the 2s fade and the 2s no-attack lockout count server time, so they end sooner. Anti-warp decides whether the skip is walked back or left as a visible warp.");
 			FSlider(Vars::Doubletap::TickLimit);
 			FSlider(Vars::Doubletap::WarpRate);
 			FSlider(Vars::Doubletap::RechargeLimit);
@@ -1040,6 +1042,9 @@ static void HvHTicks()
 			FToggle(Vars::Fakelag::RetainBlastJump);
 			FToggle(Vars::Fakelag::FakeDuck);
 			FToggle(Vars::Fakelag::MeleeSwingBuffer);
+			FToggle(Vars::Fakelag::FastCloak);
+			FToggle(Vars::Fakelag::FastDecloak);
+			FTooltip("Fast cloak: hold the cloak key and the press is held back with the packet window, then stamped on the window's oldest command when you release, so the fade starts up to 13 ticks earlier in server time. Fast decloak does the same for the decloak press, which also starts the 2s no-attack lockout earlier. Spy only; movement keeps streaming, only the button is delayed.");
 		}
 		PopDisabled();
 	} EndSection();
