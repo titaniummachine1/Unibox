@@ -93,14 +93,12 @@ bool CSpreadOptimizer::BuildKernel(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 		return false;
 
 	const bool bFixed = F::NoSpreadHitscan.IsFixedSpread(pWeapon);
-	const bool bKnownSeed = F::NoSpreadHitscan.UsesClientSeed();
-	// Client-seeded: the shot uses exactly this value, and it is readable now
-	// (Createmove runs NoSpread at :218, AFTER Aimbot.Run at :205, so
-	// NoSpreadHitscan::m_iSeed is still the previous command's at aim time).
-	// The synced server-seed prediction is not used here yet: it needs the
-	// private time-mantissa solve, and enumerating all 256 is a correct - if
-	// average - fallback until that is exposed without a header rebuild.
-	const int iSeed = bKnownSeed && G::CurrentUserCmd ? int(G::CurrentUserCmd->random_seed) & 255 : -1;
+	// Corrects() = the seed is knowable exactly: fixed pattern, client seed, or a
+	// synced server-seed prediction (m_bSynced). PeekSeed() gives that value
+	// without Run()'s side effects, and without caring that Createmove runs
+	// NoSpread (:218) after Aimbot (:205).
+	const bool bKnownSeed = F::NoSpreadHitscan.Corrects(pWeapon);
+	const int iSeed = bKnownSeed ? F::NoSpreadHitscan.PeekSeed(G::CurrentUserCmd) : -1;
 	const bool bBonus = !bFixed && TICKS_TO_TIME(pLocal->m_nTickBase()) - pWeapon->m_flLastFireTime() > (iBullets > 1 ? 0.25f : 1.25f);
 	const int iFirst = bBonus && !SDK::AttribHookValue(0.f, "mult_spread_scale_first_shot", pWeapon) ? 1 : 0;
 	if (m_iKernelBullets == iBullets && m_iKernelFirst == iFirst && m_bKernelFixed == bFixed

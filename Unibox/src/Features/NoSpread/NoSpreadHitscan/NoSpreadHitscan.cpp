@@ -82,6 +82,11 @@ bool CNoSpreadHitscan::IsFixedSpread(CTFWeaponBase* pWeapon)
 	return bFixed || int(SDK::AttribHookValue(0.f, "fixed_shot_pattern", pWeapon));
 }
 
+int CNoSpreadHitscan::PeekSeed(CUserCmd* pCmd)
+{
+	return pCmd ? GetSeed(pCmd) : 0;
+}
+
 bool CNoSpreadHitscan::Corrects(CTFWeaponBase* pWeapon)
 {
 	return ShouldRun(pWeapon) && (IsFixedSpread(pWeapon) || UsesClientSeed() || m_bSynced);

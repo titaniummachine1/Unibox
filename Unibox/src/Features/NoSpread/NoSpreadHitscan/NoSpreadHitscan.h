@@ -34,6 +34,13 @@ public:
 	bool IsFixedSpread(CTFWeaponBase* pWeapon);
 	bool Corrects(CTFWeaponBase* pWeapon);
 
+	// Seed the next shot will use, without the side effects of Run() and without
+	// requiring Run() to have happened yet. Createmove runs NoSpread AFTER Aimbot
+	// (NoSpread.Run :218, Aimbot.Run :205), so at aim time m_iSeed is one command
+	// stale; the spread optimizer needs the live value. Client seed: cmd value.
+	// Server seed: the time-mantissa solve, valid when m_bSynced (see Corrects).
+	int PeekSeed(CUserCmd* pCmd);
+
 	void AskForPlayerPerf();
 	bool ParsePlayerPerf(const std::string& sMsg);
 	bool IsWaitingForPlayerPerf() const { return m_bWaitingForPlayerPerf; }

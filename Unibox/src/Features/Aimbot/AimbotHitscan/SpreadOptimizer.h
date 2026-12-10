@@ -15,6 +15,12 @@
 // meaningful as a guarantee: >= 100 means every seed in the space lands, i.e.
 // spread cannot make the shot miss.
 //
+// When the seed is knowable exactly (NoSpreadHitscan::Corrects: fixed pattern,
+// client seed, or a synced server-seed prediction where the float ULP at the
+// server's uptime exceeds 1 ms) the 256-entry space collapses to the single
+// pattern the shot will actually fire, and the score becomes a deterministic
+// pellet count instead of an average. See m_bDeterministic.
+//
 // Multi-pellet weapons carry two different statements, because "the shot lands"
 // and "the shot connects" are not the same thing:
 //   >= 1 pellet lands  -> reachable at any range; this gates the shot.
