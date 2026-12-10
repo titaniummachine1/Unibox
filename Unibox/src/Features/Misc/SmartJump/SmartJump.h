@@ -11,10 +11,16 @@
 class CSmartJump
 {
 private:
-	// Grab state: obstacle top recorded when a jump fires; while ascending
-	// past it, a confirmed surface below releases duck (ledge grab: the
-	// unduck stands you onto the surface instead of falling back down).
-	bool m_bGrabArmed = false;
+	// Ledge grab state machine. The jump is fired on a GROUNDED tick, so
+	// "grounded" alone cannot mean "landed": GRAB_ARMED (fire tick, still on
+	// the ground) must survive until the player is actually airborne, or the
+	// grab disarms itself before it ever runs.
+	//   NONE -> ARMED (jump fired) -> AIR (tuck held, mount tested each tick)
+	//        -> RELEASED (unduck sent) -> NONE on landing
+	enum EGrab : int { GRAB_NONE = 0, GRAB_ARMED, GRAB_AIR, GRAB_RELEASED };
+	int m_iGrab = GRAB_NONE;
+	// Top of the obstacle we jumped at. A landing at/above it is a real mount,
+	// which is what makes the next box a new edge.
 	float m_flGrabTop = 0.f;
 	// Ctap sequence: 0 idle, 1 = crouched, jump fires next tick. Same-tick
 	// DUCK+JUMP from standing never reaches the ducked-liftoff path (hull
@@ -45,10 +51,12 @@ public:
 	// Returns true when it handled the tick (skip the normal logic).
 	bool RunSeq(CTFPlayer* pLocal, CUserCmd* pCmd);
 	void RunAuto(CTFPlayer* pLocal, CUserCmd* pCmd);
-	// Airborne companion to auto jump: ledge grab only (the tuck itself
-	// lives in CMisc::AirDuck, which runs earlier). Ascending past the
-	// recorded obstacle top with a confirmed surface below releases duck,
-	// standing you onto the surface instead of falling back down.
+	// Airborne companion to auto jump: the ledge grab. Once a jump is fired it
+	// owns the tuck for that jump: one tick of IN_DUCK in the air is an instant
+	// +20u of feet height (FinishDuck air path), which is both the extra reach
+	// and the state the mount needs. The mount itself is engine-exact (CanUnduck
+	// drop + CategorizePosition's 2u snap) and, if that window is never sampled,
+	// the landing is still a mount: stand up on the ground, which costs nothing.
 	// Never touches duck while the rocket-jump sequencer runs.
 	void RunAir(CTFPlayer* pLocal, CUserCmd* pCmd);
 };
@@ -70,6 +78,12 @@ ADD_FEATURE(CSmartJump, SmartJump);
 #define SJ_REGULAR_TOP 72.f
 #define SJ_DUCK_LIFT 20.f
 #define SJ_PROBE_TOP 91.f
+// Ledge grab, straight out of the engine (game/shared/gamemovement.cpp):
+// CategorizePosition snaps to ground only within flOffset = 2u of the feet.
+#define SJ_SNAP 2.f
+// ...and never while rising faster than NON_JUMP_VELOCITY (zvel > 140 or a
+// ladder climb force-clears ground), so an unduck above 140 cannot stick.
+#define SJ_NONJUMP_VEL 140.f
 
 // (movement sims removed: traces only, the live player is never written.
 // StableTicks below stands down while warp/doubletap rewrites usercmds.)
@@ -104,7 +118,7 @@ inline float CSmartJump::StepNeed(CTFPlayer* pLocal, const Vec3& vFeet, const Ve
 inline void CSmartJump::ArmGrab(CTFPlayer* pLocal, float flNeed)
 {
 	m_flGrabTop = pLocal->m_vecOrigin().z + flNeed;
-	m_bGrabArmed = true;
+	m_iGrab = GRAB_ARMED;
 }
 
 inline bool CSmartJump::RunSeq(CTFPlayer* pLocal, CUserCmd* pCmd)
@@ -256,38 +270,105 @@ inline void CSmartJump::RunAuto(CTFPlayer* pLocal, CUserCmd* pCmd)
 
 inline void CSmartJump::RunAir(CTFPlayer* pLocal, CUserCmd* pCmd)
 {
-	// Ledge grab only; the tuck lives in CMisc::AirDuck (runs earlier).
+	// Ledge grab only; the general tuck lives in CMisc::AirDuck (runs earlier).
 	if (!Vars::Misc::Movement::AutoJump.Value)
 	{
-		m_bGrabArmed = false;
+		m_iGrab = GRAB_NONE;
 		m_iDuckSeq = 0;
 		return;
 	}
-	if (pLocal->m_hGroundEntity() || F::AutoRocketJump.IsRunning())
+	if (F::AutoRocketJump.IsRunning())
 	{
-		// landed: grab window over. sequencer owns duck mid-jump.
-		m_bGrabArmed = false;
+		m_iGrab = GRAB_NONE;
 		return;
 	}
-	m_iDuckSeq = 0; // airborne: sequence either fired or walked off, clear
 
-	// ascending past the recorded obstacle top with a confirmed surface
-	// below? release duck: the unduck stands you onto it instead of falling
-	// back. evaluated ascending-only so jumpbug descents are never stripped.
-	if (m_bGrabArmed && pLocal->m_vecVelocity().z > 0.f && pLocal->m_vecOrigin().z > m_flGrabTop)
+	if (pLocal->m_hGroundEntity())
 	{
-		const Vec3 vPos = pLocal->m_vecOrigin();
-		CGameTrace trace = {};
-		CTraceFilterWorldAndPropsOnly filter = {};
-		filter.m_pSkip = pLocal;
-		SDK::TraceHull(Vec3(vPos.x, vPos.y, m_flGrabTop + 1), Vec3(vPos.x, vPos.y, m_flGrabTop - 10),
-			pLocal->m_vecMins(), pLocal->m_vecMaxs(), pLocal->SolidMask(), &filter, &trace);
-		if (trace.DidHit() && !trace.startsolid)
+		// The jump fires on a GROUNDED tick, so grounded alone is not a
+		// landing: GRAB_ARMED (fire tick) must keep its arm and wait for the
+		// air. Only AIR (we have been up) or RELEASED can land.
+		if (m_iGrab == GRAB_AIR || m_iGrab == GRAB_RELEASED)
 		{
+			// Standing up on the ground is free: FinishUnDuck's ground path
+			// shifts the origin by (duckHullMin - hullMin), and both TF2 hull
+			// mins are (-24,-24,0), so the shift is exactly zero. This is the
+			// guaranteed mount - no window, no velocity gate, no trace.
 			pCmd->buttons &= ~IN_DUCK;
-			m_bGrabArmed = false;
+			// Mounted on top of the obstacle we jumped at? Then the next box
+			// is a NEW edge: equal-height staircases would otherwise sit
+			// behind the 45-tick patient retry and climb dead slow.
+			if (m_iGrab == GRAB_AIR && m_flGrabTop > 0.f
+				&& pLocal->m_vecOrigin().z >= m_flGrabTop - 4.f)
+				m_flLastNeed = -1.f;
+			m_iGrab = GRAB_NONE;
 		}
+		m_iDuckSeq = 0;
+		return;
 	}
-	else if (pLocal->m_vecOrigin().z < m_flGrabTop - 100.f)
-		m_bGrabArmed = false; // fell far below: stale window, disarm
+
+	m_iDuckSeq = 0; // airborne: sequence either fired or walked off, clear
+	if (m_iGrab == GRAB_ARMED)
+		m_iGrab = GRAB_AIR; // first airborne tick: from here a landing is a landing
+	if (m_iGrab == GRAB_NONE)
+		return;
+
+	// Tuck. Engine fact (Duck:4394, FinishDuck air path): bInAir skips the 0.4s
+	// duck transition and FinishDuck raises the ORIGIN by the hull delta, so
+	// one tick of IN_DUCK in the air is an instant +20u of feet height. It is
+	// free height, and it also leaves us ducked if the mount window below is
+	// never sampled - which the ground stand-up then converts for free.
+	pCmd->buttons |= IN_DUCK;
+
+	// Mount, engine-exact (game/shared/gamemovement.cpp; TF2 hulls from
+	// tf_gamerules.cpp g_TFViewVectors: stand 0..82, duck 0..62, lift = 20u):
+	//  - FinishUnDuck in air drops the ORIGIN by (hullMax.z - duckHullMax.z),
+	//    i.e. the feet go down 20u.
+	//  - CanUnduck() refuses that drop unless a 20u down-sweep of the STANDING
+	//    hull is unobstructed (fraction == 1, not startsolid): the drop is
+	//    illegal while the standing feet would end up inside geometry.
+	//  - CategorizePosition() then sticks you to ground only within 2u, only on
+	//    a walkable plane (normal.z >= 0.7), and never while zvel > 140.
+	// So the whole test is ONE probe: sweep the standing hull down 22u. Travel
+	// in [20, 22] means the unduck is legal AND the drop lands inside the 2u
+	// snap -> the engine stands us on the ledge this tick. Shorter travel = the
+	// engine would refuse (we are inside the ledge's standing envelope); no hit
+	// = legal but nothing to land on, and unducking there would throw away the
+	// 20u of reach. Both hold, so no tick is spent on an unduck that the engine
+	// would reject - and a miss is not a failure, it just falls back to the
+	// land-ducked-then-stand path above.
+	if (m_iGrab != GRAB_AIR || pLocal->m_vecVelocity().z > SJ_NONJUMP_VEL)
+		return;
+
+	auto pGameRules = I::TFGameRules();
+	auto pViewVectors = pGameRules ? pGameRules->GetViewVectors() : nullptr;
+	if (!pViewVectors)
+		return;
+
+	const Vec3 vPos = pLocal->m_vecOrigin();
+	const float flScale = pLocal->m_flModelScale();
+	const Vec3 vStandMin = pViewVectors->m_vHullMin * flScale;
+	const Vec3 vStandMax = pViewVectors->m_vHullMax * flScale;
+	const float flLift = (pViewVectors->m_vHullMax.z - pViewVectors->m_vDuckHullMax.z) * flScale;
+
+	CGameTrace trace = {};
+	CTraceFilterWorldAndPropsOnly filter = {};
+	filter.m_pSkip = pLocal;
+	SDK::TraceHull(vPos, vPos - Vec3(0, 0, flLift + SJ_SNAP),
+		vStandMin, vStandMax, pLocal->SolidMask(), &filter, &trace);
+
+	if (!trace.DidHit() || trace.startsolid || trace.allsolid)
+	{
+		// Nothing to land on, or we are inside geometry: hold the tuck.
+		return;
+	}
+	if (trace.plane.normal.z < 0.7f)
+		return; // steep face: the engine would not set ground on it either
+
+	const float flTravel = vPos.z - trace.endpos.z;
+	if (flTravel < flLift || flTravel > flLift + SJ_SNAP)
+		return; // drop refused, or lands above the surface: hold the tuck
+
+	pCmd->buttons &= ~IN_DUCK;
+	m_iGrab = GRAB_RELEASED;
 }
