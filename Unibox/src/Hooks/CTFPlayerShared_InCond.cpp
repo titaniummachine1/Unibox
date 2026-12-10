@@ -20,7 +20,11 @@ MAKE_HOOK(CTFPlayerShared_InCond, S::CTFPlayerShared_InCond(), bool,
 	switch (nCond)
 	{
 	case TF_COND_ZOOMED:
-		if (dwRetAddr == dwZoomPlayer || dwRetAddr == dwZoomWearable || dwRetAddr == dwZoomHudScope && Vars::Visuals::Removals::Scope.Value && !SDK::CleanScreenshot())
+		// Parenthesised deliberately: the toggle must gate all three callers. It
+		// used to read `a || b || (c && toggle)`, so the player-model and wearable
+		// draw paths reported "not zoomed" even with the option off.
+		if ((dwRetAddr == dwZoomPlayer || dwRetAddr == dwZoomWearable || dwRetAddr == dwZoomHudScope)
+			&& Vars::Visuals::Removals::Scope.Value && !SDK::CleanScreenshot())
 			return false;
 		break;
 	case TF_COND_DISGUISED:

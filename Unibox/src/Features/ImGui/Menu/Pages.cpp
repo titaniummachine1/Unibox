@@ -240,6 +240,8 @@ static void AimbotWeapons()
 		PushTransparent(!Vars::Aimbot::Hitscan::SpreadOptimization.Value);
 		{
 			FSlider(Vars::Aimbot::Hitscan::SpreadHitChance);
+			FToggle(Vars::Aimbot::Hitscan::SpreadFullPattern);
+			FTooltip("Gate on the WHOLE pattern landing instead of at least one pellet. Stricter: only reachable while the target is wide enough to swallow the spread cone, i.e. close range.");
 		}
 		PopTransparent();
 	} EndSection();

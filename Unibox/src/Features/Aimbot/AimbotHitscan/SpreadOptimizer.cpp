@@ -546,7 +546,7 @@ float CSpreadOptimizer::CoverageFrom(const Score_t& tBest)
 		m_flGuarantee = tBest.m_flHits >= 1.f ? 1.f : 0.f;
 		m_flPerfect = tBest.m_flHits >= float(m_iKernelBullets) ? 1.f : 0.f;
 		m_flCoverage = m_iKernelBullets > 0 ? tBest.m_flHits / float(m_iKernelBullets) : 0.f;
-		return m_flGuarantee;
+		return Vars::Aimbot::Hitscan::SpreadFullPattern.Value ? m_flPerfect : m_flGuarantee;
 	}
 
 	m_flCoverage = m_flOpenHits > 0.f ? tBest.m_flHits / m_flOpenHits : 0.f;
@@ -564,7 +564,9 @@ float CSpreadOptimizer::CoverageFrom(const Score_t& tBest)
 	// (at its default of 0) accept anything.
 	m_flGuarantee = tBest.m_flGuarantee;
 	m_flPerfect = tBest.m_flPerfect;
-	return m_flGuarantee;
+	// Opt-in strict mode: require the WHOLE pattern, for people who would rather
+	// not fire at all than fire a partial blast.
+	return Vars::Aimbot::Hitscan::SpreadFullPattern.Value ? m_flPerfect : m_flGuarantee;
 }
 
 bool CSpreadOptimizer::RevalidateSeed(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)

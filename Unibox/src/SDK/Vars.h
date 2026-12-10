@@ -370,6 +370,11 @@ NAMESPACE_BEGIN(Vars)
 			CVar(TapfireDistance, "Tapfire distance", 1000.f, SLIDER_MIN | SLIDER_PRECISION, 250.f, 1000.f, 50.f);
 			CVar(SpreadOptimization, "Spread optimization", false);
 			CVar(SpreadHitChance, "Spread hit chance", 0.f, SLIDER_CLAMP | SLIDER_PRECISION, 0.f, 100.f, 5.f, "%g%%");
+			// Gate on the whole pattern landing (GetPerfect) instead of at least one
+			// pellet (GetGuarantee). Reachable only while the target's angular
+			// silhouette is wider than the spread cone - i.e. up close - but when it
+			// is reachable, 100 means every pellet of every plausible seed connects.
+			CVar(SpreadFullPattern, "Require full pattern## Spread full pattern", false);
 
 			CVar(ForwardTrack, "Forward tracking", false);
 			CVarEnum(ForwardTrackMode, "Forward track mode", 0, NOSAVE | DEBUGVAR, nullptr,
@@ -704,14 +709,11 @@ NAMESPACE_BEGIN(Vars)
 			CVar(Lerp, VA_LIST("Lerp", "Remove lerp"), false);
 			CVar(Disguises, VA_LIST("Disguises", "Remove disguises"), false, VISUAL);
 			CVar(Taunts, VA_LIST("Taunts", "Remove taunts"), false, VISUAL);
-			CVar(Scope, VA_LIST("Scope", "Remove scope overlay"), false, VISUAL);
-			// Scope is two separate effects: the overlay (drawn on top, above) and
-			// the camera FOV change (here). Sitting next to each other is the point:
-			// the usual annoyance is the overlay gone while the view still zooms.
-			// This one keeps TF_COND_ZOOMED - you stay scoped, sniper accuracy and
-			// every InCond(TF_COND_ZOOMED) check are untouched - and only pins the
-			// camera to the un-scoped FOV.
-			CVar(NoZoom, VA_LIST("No zoom", "No zoom (stay scoped, keep FOV)"), false, VISUAL);
+			CVar(Scope, VA_LIST("No scope overlay## Scope", "Remove the scope overlay; you still zoom normally"), false, VISUAL);
+			// The other half of scoping. Named to read as a pair with the above:
+			// this one removes the zoom itself (the camera FOV change) while keeping
+			// TF_COND_ZOOMED, so the rifle stays scoped and accurate.
+			CVar(NoZoom, VA_LIST("No zoom## NoZoom", "Stay scoped (accuracy kept) but the view does not zoom"), false, VISUAL);
 			CVar(PostProcessing, VA_LIST("Post processing", "Remove post processing"), false, VISUAL);
 			CVar(ScreenOverlays, VA_LIST("Screen overlays", "Remove screen overlays"), false, VISUAL);
 			CVar(ScreenEffects, VA_LIST("Screen effects", "Remove screen effects"), false, VISUAL);
