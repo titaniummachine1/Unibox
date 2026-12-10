@@ -456,11 +456,12 @@ void CPacketBuffer::PrePrediction(CTFPlayer* pLocal, CUserCmd* pCmd)
 	if (!pLocal || !pCmd)
 		return;
 	const bool bEnabled = Vars::AutoPeek::Enabled.Value && Vars::AutoPeek::FakePeek.Value && m_bPeekPlaced;
-	const bool bMoving = fabsf(pCmd->forwardmove) > 1.f || fabsf(pCmd->sidemove) > 1.f
-		|| (pCmd->buttons & IN_JUMP);
 	const bool bWasActive = m_tRollingWindow.Active();
+	// Do not wait for movement: enabling the peek with an anchor placed is the
+	// intent. The window then fills with the neutral/held input it actually has, and
+	// the budget only advances on real movement ticks, so idling costs nothing.
 	if (bEnabled && !m_tRollingWindow.Active() && !m_bPeekCommitted && !m_bPeekReturning
-		&& bMoving && !(pCmd->buttons & IN_ATTACK))
+		&& !(pCmd->buttons & IN_ATTACK))
 		StartRolling(pLocal);
 	// Only freeze on the tick a roll really started. The old mirror of the
 	// pre-start predicate also fired when StartRolling had refused (wrong
