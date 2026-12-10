@@ -728,7 +728,8 @@ static void VisualsView()
 			FSlider(Vars::Visuals::UI::FieldOfView);
 		}
 		PopTransparent();
-		PushTransparent(!Vars::Visuals::UI::ZoomFieldOfView.Value);
+		FToggle(Vars::Visuals::UI::NoZoom);
+		PushTransparent(!Vars::Visuals::UI::ZoomFieldOfView.Value || Vars::Visuals::UI::NoZoom.Value);
 		{
 			FSlider(Vars::Visuals::UI::ZoomFieldOfView);
 		}

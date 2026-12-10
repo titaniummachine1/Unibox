@@ -1222,6 +1222,14 @@ void CVisuals::FOV(CTFPlayer* pLocal, CViewSetup* pView)
 	if (SDK::CleanScreenshot())
 		flRegularOverride = flZoomOverride = flViewmodelOverride = 0.f;
 
+	// No zoom effect: you are still scoped as far as the game is concerned
+	// (TF_COND_ZOOMED, so the rifle keeps its accuracy and the crosshair is
+	// yours), but the camera is pinned to the un-scoped FOV, so the view does not
+	// change at all. Reuses the existing override path, which means the FOV-rate
+	// smoothing also has nothing to animate between.
+	if (Vars::Visuals::UI::NoZoom.Value && bZoomed)
+		flZoomOverride = flRegularOverride ? flRegularOverride : flRegularFOV;
+
 	if (flRegularOverride || flZoomOverride)
 	{
 		pView->fov = !bZoomed ? (flRegularOverride ? flRegularOverride : flRegularFOV) : (flZoomOverride ? flZoomOverride : flZoomFOV);
