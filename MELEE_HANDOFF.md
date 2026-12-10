@@ -3,7 +3,17 @@
 Branch `feat/melee-warp-buffer`, remote `myunibox`. Last pushed commit `690531fe`
 (refactor stage 2). ALL melee changes committed.
 
-## Refactor progress (for porting)
+## Margin ablation (763f68ed)
+- TRICKSTAB_MIN_BEHIND 0.5 -> 0.6; TrickstabBehindLegal (>0) -> >= 0.15
+  (single caller: fnArrivalLive).
+- stab rig (18 attempts): 16 commits, 16 deaths (100% of committed swings),
+  2/18 no-claim (same as 0.5 baseline), 2 aborts: 1 `foe_moved` at left:1
+  (graze -> clean pre-press abort, free retry), 1 `target_killed`.
+- Harness: acquisition unchanged, graze whiff eliminated. Small sample - no
+  <=1% reliability claim (needs ~300 clean trials; see statistical notes).
+- AutoWarp raw window (strict slice): 19 COMMIT rows / 9 END (all swung=1
+  smacked=1, zero swung=0) / 9 PLAYER_HURT. Completed swings: 9/9 damage.
+  PLAYER_HURT lands on sid:0 outside capture - match by time, not sid.
 - Stage 1 (`f82d57da`): named constants (BEHIND_EPS, CHARGE_ARM_DIST, TRICKSTAB_*).
 - Stage 2 (`690531fe`): `MeleeStepToward` / `MeleeStartChargeSim` extracted.
 - Stage 3A (`3e5cd05d`): `PlanMeleeWarp(MeleeWarpParams_t) -> MeleeWarpPlan_t`
