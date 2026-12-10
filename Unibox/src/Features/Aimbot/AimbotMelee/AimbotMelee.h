@@ -21,6 +21,10 @@ private:
 	void ResetWarp();
 	void TryArmChargeReach(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd, int iTargetEnt);
 	bool RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd, const std::vector<Target_t>& vTargets);
+	// Thin verbatim executor for an active warp commit: replays the plan's
+	// command packets, plants the charge press and the backtrack rewind.
+	// Returns true while the commit owns the tick; false when it ended.
+	bool ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd);
 
 	Vec3 m_vEyePos = {};
 	float m_flRange = 0.f;

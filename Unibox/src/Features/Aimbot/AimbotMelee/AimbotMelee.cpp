@@ -1524,36 +1524,8 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
     return tPlan;
 }
 
-bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd, const std::vector<Target_t>& vTargets)
+bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 {
-	// ────────────────────────────────────────────────────────────────────────
-	// AutoWarp: plan a choke-replayed melee warp, then execute it verbatim.
-	//
-	// Planning (only when no active commit and physically able to attack):
-	//   pass 0 = plain warp (base swing range); cap to instant P=0 on the
-	//            charge-ready first tick (free hugger clear),
-	//   pass 1 = charge warp (128 range, charge speed simulated, Early/Late).
-	//   The pre-swing budget P is extended until WarpHitAt verifies a hit from
-	//   the simulated arrival eye. No verified hit -> no commit.
-	//   Skip-plain: after the dual first tick only the charge pass runs until
-	//   the attack gate re-enables (s_bSkipPlain).
-	//
-	// Execution (m_bWarpCommitting): every tick replays m_vWarpPlanCmds[step]
-	//   verbatim (angles + forward/side) and the charge press at the plan's
-	//   step; the swing tick rewinds tick_count to the verified record
-	//   (PlantAttackTick) so the server resolves the foe at exactly the
-	//   simulated state. Do NOT re-aim live inside a commit - it desyncs
-	//   execution from the verified plan.
-	// ────────────────────────────────────────────────────────────────────────
-	if (!Vars::Aimbot::Melee::AutoWarp.Value || pWeapon->GetWeaponID() == TF_WEAPON_KNIFE)
-	{
-		if (m_bWarpCommitting)
-			ResetWarp();
-		return false;
-	}
-
-	if (m_bWarpCommitting)
-	{
 		if (pWeapon->m_flSmackTime() > 0.f)
 		{
 			m_bWarpSwung = true;
@@ -1813,7 +1785,44 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 				pCmd->viewangles.y, pCmd->buttons));
 		}
 		return true;
+}
+
+bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd, const std::vector<Target_t>& vTargets)
+{
+	// ────────────────────────────────────────────────────────────────────────
+	// AutoWarp: plan a choke-replayed melee warp, then execute it verbatim.
+	//
+	// Planning (only when no active commit and physically able to attack):
+	//   pass 0 = plain warp (base swing range); cap to instant P=0 on the
+	//            charge-ready first tick (free hugger clear),
+	//   pass 1 = charge warp (128 range, charge speed simulated, Early/Late).
+	//   The pre-swing budget P is extended until WarpHitAt verifies a hit from
+	//   the simulated arrival eye. No verified hit -> no commit.
+	//   Skip-plain: after the dual first tick only the charge pass runs until
+	//   the attack gate re-enables (s_bSkipPlain).
+	//
+	// Execution (m_bWarpCommitting): every tick replays m_vWarpPlanCmds[step]
+	//   verbatim (angles + forward/side) and the charge press at the plan's
+	//   step; the swing tick rewinds tick_count to the verified record
+	//   (PlantAttackTick) so the server resolves the foe at exactly the
+	//   simulated state. Do NOT re-aim live inside a commit - it desyncs
+	//   execution from the verified plan.
+	// ────────────────────────────────────────────────────────────────────────
+	if (!Vars::Aimbot::Melee::AutoWarp.Value || pWeapon->GetWeaponID() == TF_WEAPON_KNIFE)
+	{
+		if (m_bWarpCommitting)
+			ResetWarp();
+		return false;
 	}
+
+	if (m_bWarpCommitting)
+	{
+		// Verbatim executor: true while the commit owns the tick.
+		if (ReplayWarp(pLocal, pWeapon, pCmd))
+			return true;
+		return false;
+	}
+
 
 	if (F::Ticks.m_bWarp || F::Ticks.m_bDoubletap || IsChargeBusy()
 		|| pLocal->InCond(TF_COND_SHIELD_CHARGE) || pLocal->InCond(TF_COND_HALLOWEEN_KART) || F::AutoRocketJump.IsRunning())
@@ -1882,13 +1891,27 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	m_vWarpPlanCmds.clear();
 	if (tPlan.bFound && tPlan.pBestEnt)
 	{
+		const int iPressAt = std::max(tPlan.iBestLen - iSmackTicks - 1, 0);
 		const Vec3 vFeet = (tPlan.bBestBacktrack && tPlan.vBestTargetOrigin.Length2D() > 1.f)
 			? tPlan.vBestTargetOrigin : tPlan.pBestEnt->m_vecOrigin();
 		for (size_t t = 0; t < tPlan.vBestPlanMoves.size(); ++t)
 		{
-			const Vec3 vEye = (t < tPlan.vBestPlanPath.size() ? tPlan.vBestPlanPath[t] : tPlan.vBestDest) + vEyeOff;
-			const Vec3 vAimPos = vEye.Clamp(vFeet + tPlan.pBestEnt->m_vecMins(), vFeet + tPlan.pBestEnt->m_vecMaxs());
-			const Vec3 vAim = Math::CalcAngle(vEye, vAimPos);
+			Vec3 vAim;
+			const bool bImpactTick = int(t) + 1 >= int(tPlan.vBestPlanMoves.size());
+			if (bImpactTick)
+			{
+				// Impact/smack tick: replay the EXACT aim WarpHitAt verified at the
+				// arrival (post-move eye, record pose). Transit ticks keep their
+				// per-tick aim: Early Charge locks 750 HU/s to viewangles.y, so
+				// forcing the arrival yaw across transit would bend the charge.
+				vAim = tPlan.vSolvedAngle;
+			}
+			else
+			{
+				const Vec3 vEye = (t < tPlan.vBestPlanPath.size() ? tPlan.vBestPlanPath[t] : tPlan.vBestDest) + vEyeOff;
+				const Vec3 vAimPos = vEye.Clamp(vFeet + tPlan.pBestEnt->m_vecMins(), vFeet + tPlan.pBestEnt->m_vecMaxs());
+				vAim = Math::CalcAngle(vEye, vAimPos);
+			}
 			const auto vCmd = MeleeWorldToCommand(vAim.y, tPlan.vBestPlanMoves[t].x, tPlan.vBestPlanMoves[t].y);
 			m_vWarpPlanCmds.push_back({ vAim, vCmd[0], vCmd[1] });
 		}
