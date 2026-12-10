@@ -829,7 +829,30 @@ bool CPacketBuffer::MeleeWantsChoke(CTFPlayer* pLocal, CTFWeaponBase* pWeapon) c
 	// The earlier swing must be a new command in the eventual packet. Backups
 	// are normally run only to recover packet loss, not as extra swing history.
 	const int iCap = NewCommandChokeLimitFor(F::Ticks.m_iMaxUsrCmdProcessTicks);
-	return m_iChokedRun < iCap && I::ClientState->chokedcommands < iCap;
+	if (m_iChokedRun >= iCap || I::ClientState->chokedcommands >= iCap)
+		return false;
+
+	// Hold the buffer ONLY when a swing could actually land inside its own delay.
+	// Choking whenever a melee weapon is out made the player look permanently laggy
+	// for a payoff that was geometrically impossible - the window only buys iCap
+	// ticks, so the target has to be reachable within that time, not merely on the
+	// map. This is the whole point of the buffer: latency the buffer cannot repay
+	// must never be paid.
+	float flRange = SDK::AttribHookValue(pWeapon->GetSwingRange(), "melee_range_multiplier", pWeapon);
+	if (pLocal->m_flModelScale() > 1.f)
+		flRange *= pLocal->m_flModelScale();
+	// A target closing at sprint speed still arrives inside the window.
+	const float flLead = 300.f * TICKS_TO_TIME(std::max(iCap, 1));
+	const Vec3 vEye = pLocal->GetShootPos();
+	for (auto pEntity : H::Entities.GetGroup(EntityEnum::PlayerEnemy))
+	{
+		const auto pPlayer = pEntity->As<CTFPlayer>();
+		if (!pPlayer->IsAlive() || pPlayer->IsAGhost() || pPlayer->IsInvulnerable())
+			continue;
+		if (vEye.DistTo(pPlayer->GetCenter()) <= flRange + flLead)
+			return true;
+	}
+	return false;
 }
 
 bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, int& iSwingOffset) const
