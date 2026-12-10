@@ -187,7 +187,7 @@ static Vec3 TrickstabSteerDir(const Vec3& vCoastPos, const Vec3& vDest, const Ve
 	// had a dead zone (49 < d <= 49+speed*0.06) that steered straight into the
 	// foe's wall. Route around the 4 padded silhouette corners instead: no dead
 	// zone, no corner clipping, full access to the back face.
-	const float flPad = std::clamp(flSpeed * 0.02f, 2.f, 6.f);
+	const float flPad = std::clamp(flSpeed * 0.015f, 1.5f, 4.f);
 	const float flH = flHalfExt + flPad;
 	const Vec3 vMin = { vFoe.x - flH, vFoe.y - flH, 0.f };
 	const Vec3 vMax = { vFoe.x + flH, vFoe.y + flH, 0.f };
@@ -218,32 +218,47 @@ static Vec3 TrickstabSteerDir(const Vec3& vCoastPos, const Vec3& vDest, const Ve
 	if (bInside)
 	{
 		// Grazing/inside the padded AABB: steer off the nearest face toward the
-		// corner in our orbit direction (never bounce radially).
-		const int iWant = fnResolveSide();
+		// corner in our orbit direction. Sign MUST match exterior routing:
+		// iWant < 0 (left of approach) = CW around foe = tangent (ny, -nx);
+		// iWant > 0 = CCW = (-ny, nx). The inverted sign reversed the path 180
+		// degrees the instant the coast crossed flH (the U-turn / no_valid_path
+		// stall). Only reroute when actually heading INTO the face - an outward
+		// graze keeps its direction.
 		const float flPenX = flH - fabsf(vRel.x);
 		const float flPenY = flH - fabsf(vRel.y);
-		Vec3 vCorner = vFoe;
+		Vec3 vFaceN = {};
 		if (flPenX < flPenY)
-		{
-			const float flNX = (vRel.x >= 0.f) ? 1.f : -1.f;
-			const float flTY = (iWant < 0) ? flNX : -flNX;
-			vCorner.x += flNX * (flH + 4.f);
-			vCorner.y += flTY * (flH + 4.f);
-		}
+			vFaceN.x = (vRel.x >= 0.f) ? 1.f : -1.f;
 		else
+			vFaceN.y = (vRel.y >= 0.f) ? 1.f : -1.f;
+
+		const bool bInSolid = fabsf(vRel.x) < flHalfExt && fabsf(vRel.y) < flHalfExt;
+		if (bInSolid || vBase.Dot(vFaceN) < -0.05f)
 		{
-			const float flNY = (vRel.y >= 0.f) ? 1.f : -1.f;
-			const float flTX = (iWant < 0) ? -flNY : flNY;
-			vCorner.x += flTX * (flH + 4.f);
-			vCorner.y += flNY * (flH + 4.f);
-		}
-		Vec3 vDirC = vCorner - vCoastPos;
-		vDirC.z = 0.f;
-		const float flLC = vDirC.Length2D();
-		if (flLC >= 1.f)
-		{
-			vLastDir = vDirC * (1.f / flLC);
-			vAim = vCorner + vLastDir * TRICKSTAB_EXTENSION;
+			const int iWant = fnResolveSide();
+			Vec3 vCorner = vFoe;
+			if (flPenX < flPenY)
+			{
+				const float flNX = vFaceN.x;
+				const float flTY = (iWant < 0) ? -flNX : flNX;
+				vCorner.x += flNX * (flH + 4.f);
+				vCorner.y += flTY * (flH + 4.f);
+			}
+			else
+			{
+				const float flNY = vFaceN.y;
+				const float flTX = (iWant < 0) ? flNY : -flNY;
+				vCorner.x += flTX * (flH + 4.f);
+				vCorner.y += flNY * (flH + 4.f);
+			}
+			Vec3 vDirC = vCorner - vCoastPos;
+			vDirC.z = 0.f;
+			const float flLC = vDirC.Length2D();
+			if (flLC >= 1.f)
+			{
+				vLastDir = vDirC * (1.f / flLC);
+				vAim = vCorner + vLastDir * TRICKSTAB_EXTENSION;
+			}
 		}
 	}
 	else if (flDL >= 1.f && TrickstabSegBlocked(vCoastPos, vDest, vMin, vMax))
@@ -468,8 +483,10 @@ static bool SimWalkTick(CTFPlayer* pLocal, CTFPlayer* pFoe, int iSide, const Vec
 	Math::AngleVectors({ 0.f, flFoeYawLive, 0.f }, &vFoeFwdLive);
 	vFoeFwdLive.Normalize2D();
 
-	const float flFlankW = vOMax.y + vTMax.y + TRICKSTAB_MINK_PAD + 1.f;
 	const float flClear = (vTMax.x - vOMin.x) + TRICKSTAB_MINK_PAD;
+	// Frontal flank waypoint must sit OUTSIDE the steer's padded Minkowski
+	// half-extent (flClear + up to 4), or every frontal orbit enters bInside.
+	const float flFlankW = flClear + 8.f;
 	const auto bHullIn = [&](const Vec3& vP, const Vec3& vFoeK) -> bool
 	{
 		const Vec3 vEMin = vFoeK + (vTMin - vOMax);
@@ -2005,7 +2022,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 	// assist target must fall back to pExec: gating it on pBestEnt alone made it
 	// permanently -1, the rig never yielded, and homing fought the assist into
 	// the foe's AABB wall.
-	CBaseEntity* pFoeA = pBestEnt ? pBestEnt : pExec;
+	CTFPlayer* pFoeA = pBestEnt ? pBestEnt : pExec;
 	const bool bAssistInReach = pFoeA && (pFoeA->m_vecOrigin() - vMyPos).Length2D() <= flMaxReach;
 	m_iAssistTarget = (bAssist && !bWarpOwns && bAssistInReach) ? pFoeA->entindex() : -1;
 	if (m_bCommitting)
@@ -2074,14 +2091,28 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 		if (bManual)
 			iSide = (flSM <= -TRICKSTAB_MANUAL_THRESH) ? -1 : (flSM >= TRICKSTAB_MANUAL_THRESH ? 1 : 0);
 
-		const Vec3 vFoePosA = pFoeA->m_vecOrigin();
-		const float flYawA = H::Entities.GetEyeAngles(pFoeA->entindex()).y;
-		Vec3 vFoeFwdA = {};
-		Math::AngleVectors({ 0.f, flYawA, 0.f }, &vFoeFwdA);
-		vFoeFwdA.Normalize2D();
+		// Approach assist runs in LIVE time: lead the foe's origin and yaw to the
+		// intercept point, and route around the hull half-way into the intercept,
+		// so a bot walking straight at us does not close into our face before we
+		// clear its corner. Steering around the stale origin did exactly that.
+		const Vec3 vFoeNow = pFoeA->m_vecOrigin();
+		Vec3 vFoeVel = pFoeA->m_vecVelocity();
+		vFoeVel.z = 0.f;
+		const float flDistA = (vFoeNow - vMyPos).Length2D();
+		const float flCloseSpd = std::max(SDK::MaxSpeed(pLocal) + vFoeVel.Length2D(), 200.f);
+		const float flLeadT = std::clamp(flDistA / flCloseSpd, 0.04f, 0.25f);
+
+		const Vec3 vFoePred = vFoeNow + vFoeVel * flLeadT;
+		const float flYawNow = H::Entities.GetEyeAngles(pFoeA->entindex()).y;
+		const float flYawDelta = H::Entities.GetDeltaAngles(pFoeA->entindex()).y;
+		const float flYawPred = flYawNow + flYawDelta * (flLeadT / TICK_INTERVAL);
+		Vec3 vFoeFwdPred = {};
+		Math::AngleVectors({ 0.f, flYawPred, 0.f }, &vFoeFwdPred);
+		vFoeFwdPred.Normalize2D();
 
 		const float flHalfExt = (pFoeA->m_vecMaxs().x - pLocal->m_vecMins().x) + TRICKSTAB_MINK_PAD;
-		const Vec3 vDest = vFoePosA - vFoeFwdA * (flHalfExt + 2.f);
+		const Vec3 vDest = vFoePred - vFoeFwdPred * (flHalfExt + 4.f);
+		const Vec3 vAvoidFoe = vFoeNow + vFoeVel * std::min(flLeadT * 0.5f, 0.12f);
 
 		// Coast: where neutral input ends this tick. Steering from the current
 		// origin would chase a position we are already leaving.
@@ -2096,7 +2127,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 
 		static int iTanSideA = 0;
 		const float flSpeedA = pLocal->m_vecVelocity().Length2D();
-		Vec3 vDir = TrickstabSteerDir(vCoast, vDest, vFoePosA, flHalfExt, iSide,
+		Vec3 vDir = TrickstabSteerDir(vCoast, vDest, vAvoidFoe, flHalfExt, iSide,
 			flSpeedA, s_vLastDir, iTanSideA);
 		if (vDir.Length2D() >= 0.5f)
 		{
