@@ -171,7 +171,9 @@ void CAutoTrickstab::FinalizePlannedMovement(CUserCmd* pCmd)
 	}
 }
 
-static Vec3 TrickstabSteerDir(const Vec3& vCoastPos, const Vec3& vDest, const Vec3& vFoe, float flR, int iSide, float flSpeed, Vec3& vLastDir, int& iTanSide)
+static bool TrickstabSegBlocked(const Vec3& vA, const Vec3& vB, const Vec3& vMin, const Vec3& vMax);
+
+static Vec3 TrickstabSteerDir(const Vec3& vCoastPos, const Vec3& vDest, const Vec3& vFoe, float flHalfExt, int iSide, float flSpeed, Vec3& vLastDir, int& iTanSide)
 {
 	Vec3 vAimD = vDest - vCoastPos;
 	vAimD.z = 0.f;
@@ -180,58 +182,107 @@ static Vec3 TrickstabSteerDir(const Vec3& vCoastPos, const Vec3& vDest, const Ve
 	if (vBase.Length2D() >= 0.5f && flDL >= 1.f)
 		vLastDir = vBase;
 
-	const float flRS = flR + flSpeed * 0.06f;
-	Vec3 vCF = vFoe - vCoastPos;
-	vCF.z = 0.f;
-	const float flD = vCF.Length2D();
-	if (flDL < 1.f && flD > flR)
-		return {};
-	bool bCut = false;
-	if (flDL >= 1.f && flD > 1.f)
+	// Exact Minkowski AABB routing: two +-24 hu hulls form a 96x96 square whose
+	// corners reach 67.9 hu - a 49 hu circle clips them, and the old circle code
+	// had a dead zone (49 < d <= 49+speed*0.06) that steered straight into the
+	// foe's wall. Route around the 4 padded silhouette corners instead: no dead
+	// zone, no corner clipping, full access to the back face.
+	const float flPad = std::clamp(flSpeed * 0.02f, 2.f, 6.f);
+	const float flH = flHalfExt + flPad;
+	const Vec3 vMin = { vFoe.x - flH, vFoe.y - flH, 0.f };
+	const Vec3 vMax = { vFoe.x + flH, vFoe.y + flH, 0.f };
+
+	const Vec3 vRel = { vCoastPos.x - vFoe.x, vCoastPos.y - vFoe.y, 0.f };
+	const bool bInside = fabsf(vRel.x) < flH && fabsf(vRel.y) < flH;
+
+	// Orbit sign: -1 = CCW (left of approach), +1 = CW (right). iSide 0 resolves
+	// to the shorter way around from the approach cross product, latched so it
+	// does not flip mid-corner.
+	auto fnResolveSide = [&]() -> int
 	{
-		const float flT = std::clamp((vCF.x * vAimD.x + vCF.y * vAimD.y) / (flDL * flDL), 0.f, 1.f);
-		const float flCX = vCoastPos.x + vAimD.x * flT - vFoe.x;
-		const float flCY = vCoastPos.y + vAimD.y * flT - vFoe.y;
-		bCut = (flCX * flCX + flCY * flCY) < flRS * flRS;
-	}
+		if (iSide != 0)
+			return iTanSide = iSide;
+		const Vec3 vCF = { vFoe.x - vCoastPos.x, vFoe.y - vCoastPos.y, 0.f };
+		const float flD = vCF.Length2D();
+		if (flDL >= 1.f && flD >= 1.f)
+		{
+			const float flCross = (vAimD.x * vCF.y - vAimD.y * vCF.x) / (flDL * flD);
+			if (fabsf(flCross) > 0.05f || iTanSide == 0)
+				iTanSide = (flCross >= 0.f) ? 1 : -1;
+		}
+		return (iTanSide != 0) ? iTanSide : 1;
+	};
 
 	Vec3 vAim = vDest + vBase * TRICKSTAB_EXTENSION;
-	if (flD <= flR && flD >= 1.f)
+
+	if (bInside)
 	{
-		const Vec3 vOut = vCF * (-1.f / flD);
-		vLastDir = vOut;
-		vAim = vCoastPos + vOut * TRICKSTAB_EXTENSION;
-	}
-	else if (bCut && flD > flRS)
-	{
-		const Vec3 vU = vCF * (1.f / flD);
-		const float flA = asinf(std::clamp(flRS / flD, 0.f, 1.f));
-		const float flC = cosf(flA), flS = sinf(flA);
-		const Vec3 vT1 = { vU.x * flC - vU.y * flS, vU.x * flS + vU.y * flC, 0.f };
-		const Vec3 vT2 = { vU.x * flC + vU.y * flS, -vU.x * flS + vU.y * flC, 0.f };
-		const float flL = sqrtf(std::max(flD * flD - flRS * flRS, 1.f));
-		const Vec3 vP1 = vCoastPos + vT1 * flL;
-		const Vec3 vP2 = vCoastPos + vT2 * flL;
-		int iWant = iSide;
-		if (iWant == 0)
+		// Grazing/inside the padded AABB: steer off the nearest face toward the
+		// corner in our orbit direction (never bounce radially).
+		const int iWant = fnResolveSide();
+		const float flPenX = flH - fabsf(vRel.x);
+		const float flPenY = flH - fabsf(vRel.y);
+		Vec3 vCorner = vFoe;
+		if (flPenX < flPenY)
 		{
-			const float flCross = (vAimD.x * vCF.y - vAimD.y * vCF.x) / std::max(flDL * flD, 1.f);
-			if (fabsf(flCross) > 0.05f || iTanSide == 0)
-				iWant = (flCross >= 0.f) ? 1 : -1;
-			else
-				iWant = iTanSide;
+			const float flNX = (vRel.x >= 0.f) ? 1.f : -1.f;
+			const float flTY = (iWant < 0) ? flNX : -flNX;
+			vCorner.x += flNX * (flH + 4.f);
+			vCorner.y += flTY * (flH + 4.f);
 		}
-		iTanSide = iWant;
-		// Stable approach-relative side: vT1 is vU rotated CCW (left of the coast->foe
-		// approach), vT2 CW (right). The old test labelled the tangent by absolute world-Y
-		// ((vP1.y - vFoe.y) < 0), which flips as the player circles the foe and made the
-		// assist oscillate left/right at the corner. Pick by iWant sign instead so the
-		// chosen side stays consistent all the way around.
-		const bool bTake1 = (iWant < 0);
-		const Vec3 vTDir = bTake1 ? vT1 : vT2;
-		const Vec3 vTP = bTake1 ? vP1 : vP2;
-		vLastDir = vTDir;
-		vAim = vTP + vTDir * TRICKSTAB_EXTENSION;
+		else
+		{
+			const float flNY = (vRel.y >= 0.f) ? 1.f : -1.f;
+			const float flTX = (iWant < 0) ? -flNY : flNY;
+			vCorner.x += flTX * (flH + 4.f);
+			vCorner.y += flNY * (flH + 4.f);
+		}
+		Vec3 vDirC = vCorner - vCoastPos;
+		vDirC.z = 0.f;
+		const float flLC = vDirC.Length2D();
+		if (flLC >= 1.f)
+		{
+			vLastDir = vDirC * (1.f / flLC);
+			vAim = vCorner + vLastDir * TRICKSTAB_EXTENSION;
+		}
+	}
+	else if (flDL >= 1.f && TrickstabSegBlocked(vCoastPos, vDest, vMin, vMax))
+	{
+		// Exterior and the direct path cuts the AABB: aim through the exact
+		// CCW or CW silhouette vertex of the 4 padded corners.
+		const int iWant = fnResolveSide();
+		const Vec3 vCF = { vFoe.x - vCoastPos.x, vFoe.y - vCoastPos.y, 0.f };
+		const float flD = std::max(vCF.Length2D(), 1.f);
+		const Vec3 vU = vCF * (1.f / flD);
+
+		const Vec3 aCorners[4] = {
+			{ vFoe.x - flH, vFoe.y - flH, 0.f },
+			{ vFoe.x + flH, vFoe.y - flH, 0.f },
+			{ vFoe.x - flH, vFoe.y + flH, 0.f },
+			{ vFoe.x + flH, vFoe.y + flH, 0.f }
+		};
+
+		int iBestC = 0;
+		float flBestAng = (iWant < 0) ? -1e9f : 1e9f;
+		for (int i = 0; i < 4; i++)
+		{
+			const Vec3 vDC = { aCorners[i].x - vCoastPos.x, aCorners[i].y - vCoastPos.y, 0.f };
+			const float flAng = atan2f(vU.x * vDC.y - vU.y * vDC.x, vU.x * vDC.x + vU.y * vDC.y);
+			if ((iWant < 0 && flAng > flBestAng) || (iWant > 0 && flAng < flBestAng))
+			{
+				flBestAng = flAng;
+				iBestC = i;
+			}
+		}
+
+		Vec3 vDirC = aCorners[iBestC] - vCoastPos;
+		vDirC.z = 0.f;
+		const float flLC = vDirC.Length2D();
+		if (flLC >= 1.f)
+		{
+			vLastDir = vDirC * (1.f / flLC);
+			vAim = aCorners[iBestC] + vLastDir * TRICKSTAB_EXTENSION;
+		}
 	}
 
 	Vec3 vOut = vAim - vCoastPos;
@@ -1228,7 +1279,15 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 				pExec = pC;
 		}
 		if (!pExec)
-			fnCancelCommit("target_lost");
+		{
+			// A dead target AFTER our press is a kill, not a lost target: the
+			// bot dies on the swing tick and the remaining replay ticks see a
+			// corpse. Label it so aborts stop reading as failures.
+			if (m_bCommitPressed && m_iCommitLeft <= 1)
+				fnCancelCommit("target_killed");
+			else
+				fnCancelCommit("target_lost");
+		}
 	}
 	if (!pExec && !vCands.empty())
 		pExec = vCands.front();
@@ -1936,7 +1995,19 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 	};
 
 	const bool bAssist = Vars::Aimbot::Melee::TrickstabAssist.Value;
-	m_iAssistTarget = (bAssist && !m_bCommitting && pBestEnt) ? pBestEnt->entindex() : -1;
+	// Warp owns the approach the instant the sim verifies a hittable path.
+	// Assist (and the unit-test rig homing) must not steer during planning,
+	// the claim-cooldown wait, the commit, or the post-commit hold: any extra
+	// movement there knocks the player off the verified orbit entry. The
+	// assist target is exposed ONLY when assist actually owns movement.
+	const bool bWarpOwns = m_bCommitting || bBonusTick || m_bBestHittable;
+	// pBestEnt exists ONLY when a hittable path was found (=> bWarpOwns), so the
+	// assist target must fall back to pExec: gating it on pBestEnt alone made it
+	// permanently -1, the rig never yielded, and homing fought the assist into
+	// the foe's AABB wall.
+	CBaseEntity* pFoeA = pBestEnt ? pBestEnt : pExec;
+	const bool bAssistInReach = pFoeA && (pFoeA->m_vecOrigin() - vMyPos).Length2D() <= flMaxReach;
+	m_iAssistTarget = (bAssist && !bWarpOwns && bAssistInReach) ? pFoeA->entindex() : -1;
 	if (m_bCommitting)
 	{
 		// Track the live target's closest AABB point every tick: movement is a
@@ -1987,116 +2058,77 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 			fnPlantPlan(iStepNow);
 		}
 	}
-	else if (bAssist && !bBonusTick)
+	else if (bAssist && !bBonusTick && !m_bBestHittable && bAssistInReach)
 	{
-		// Assist rule: take the optimal stab point on the left and on the right,
-		// pick one, and aim the movement at it with the same steering and
-		// correction the simulation uses (TrickstabSteerDir). The steering is
-		// derived from where this tick's coast ends, not from the current
-		// origin, so it does not oscillate. Manual input picks the side.
-		//
-		// Assist only writes forwardmove/sidemove. It never touches the view,
-		// jump or duck, and it gives control back the instant the user's input
-		// points 90+ degrees away from the optimal direction.
-		CBaseEntity* pFoeA = pBestEnt ? pBestEnt : pExec;
-		// Reach gate, pure math (no sim): only assist when a stab is physically
-		// reachable with the current warp bank. Steering from mile away is
-		// reserved for the unit test, not live play.
-		if (pFoeA && (pFoeA->m_vecOrigin() - vMyPos).Length2D() <= flMaxReach)
+		// Approach assist (no viable warp yet): steer toward the foe's behind-back
+		// spot, routing around the padded Minkowski corner on the shorter side
+		// (iSide 0 = auto). Never target the foe origin - walking straight at it
+		// from the side is the side-hug/wall-pin bug. The steer already extends
+		// past the silhouette corner, so no extra overshoot projection here.
+		// Movement only; view/jump/duck untouched; a hard counter-push (90+
+		// degrees off) hands control back instantly.
+		const float flSM = G::OriginalCmd.sidemove;
+		const float flFM = G::OriginalCmd.forwardmove;
+		const bool bManual = Vars::Aimbot::Melee::TrickstabSide.Value == Vars::Aimbot::Melee::TrickstabSideEnum::Manual;
+		int iSide = 0;
+		if (bManual)
+			iSide = (flSM <= -TRICKSTAB_MANUAL_THRESH) ? -1 : (flSM >= TRICKSTAB_MANUAL_THRESH ? 1 : 0);
+
+		const Vec3 vFoePosA = pFoeA->m_vecOrigin();
+		const float flYawA = H::Entities.GetEyeAngles(pFoeA->entindex()).y;
+		Vec3 vFoeFwdA = {};
+		Math::AngleVectors({ 0.f, flYawA, 0.f }, &vFoeFwdA);
+		vFoeFwdA.Normalize2D();
+
+		const float flHalfExt = (pFoeA->m_vecMaxs().x - pLocal->m_vecMins().x) + TRICKSTAB_MINK_PAD;
+		const Vec3 vDest = vFoePosA - vFoeFwdA * (flHalfExt + 2.f);
+
+		// Coast: where neutral input ends this tick. Steering from the current
+		// origin would chase a position we are already leaving.
+		Vec3 vCoast = vMyPos;
+		if (I::ClientState)
 		{
-			const float flSM = G::OriginalCmd.sidemove;
-			const float flFM = G::OriginalCmd.forwardmove;
-			const bool bManual = Vars::Aimbot::Melee::TrickstabSide.Value == Vars::Aimbot::Melee::TrickstabSideEnum::Manual;
-			int iSide = 0;
-			if (bManual)
-				iSide = (flSM <= -TRICKSTAB_MANUAL_THRESH) ? -1 : (flSM >= TRICKSTAB_MANUAL_THRESH ? 1 : 0);
-			else
-				iSide = (iSideG < 0) ? -1 : 1; // planner's winning side
+			MoveStorage tObserved = {};
+			const int iSeq = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
+			if (GetMeleePlanningState(pLocal, iSeq, tObserved))
+				vCoast = TrickstabCoastProbe(tObserved);
+		}
 
-			Vec3 vDest = {};
-			bool bHaveDest = false;
-			if (iSide < 0 && bAssistHitL) { vDest = vAssistHitL; bHaveDest = true; }
-			else if (iSide > 0 && bAssistHitR) { vDest = vAssistHitR; bHaveDest = true; }
-			else if (!bManual)
+		static int iTanSideA = 0;
+		const float flSpeedA = pLocal->m_vecVelocity().Length2D();
+		Vec3 vDir = TrickstabSteerDir(vCoast, vDest, vFoePosA, flHalfExt, iSide,
+			flSpeedA, s_vLastDir, iTanSideA);
+		if (vDir.Length2D() >= 0.5f)
+		{
+			// If the user is actively pushing 90+ degrees away from the
+			// optimal direction, stop assisting instantly and hand control
+			// back. In manual mode the left/right input already chose the
+			// closest side they mean; a hard counter-push still releases.
+			bool bRelease = false;
+			const float flInMag = std::hypot(flFM, flSM);
+			if (flInMag > TRICKSTAB_MANUAL_THRESH)
 			{
-				// Planner's side has no point yet: take whichever side has one.
-				if (bAssistHitL) { vDest = vAssistHitL; iSide = -1; bHaveDest = true; }
-				else if (bAssistHitR) { vDest = vAssistHitR; iSide = 1; bHaveDest = true; }
-			}
-
-			// Coast: where neutral input ends this tick. Steering from the current
-			// origin would chase a position we are already leaving.
-			Vec3 vCoast = vMyPos;
-			if (I::ClientState)
-			{
-				MoveStorage tObserved = {};
-				const int iSeq = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
-				if (GetMeleePlanningState(pLocal, iSeq, tObserved))
-					vCoast = TrickstabCoastProbe(tObserved);
-			}
-
-			if (vDest.Length2D() < 1.f)
-			{
-				// No optimal point: head for the enemy, stopping short of them.
-				vDest = pFoeA->m_vecOrigin();
-				bHaveDest = true;
-			}
-
-			// Overshoot rule (user): walk in the DIRECTION of the optimal corner, not
-			// exactly to it. Project the destination 400 hu along the direction from the
-			// simulated coast position (the planning capture, before movement correction)
-			// to the optimal point. Movement correction then steers against this far point
-			// and naturally carries around the foe instead of hugging the corner - no
-			// special anti-hug logic is needed.
-			if (bHaveDest)
-			{
-				const Vec3 vTo = (vDest - vMyPos).To2D();
-				const float flLen = vTo.Length2D();
-				if (flLen >= 1.f)
-					vDest = vMyPos + vTo * (400.f / flLen);
-			}
-
-			if (bHaveDest)
-			{
-				const float flClear = (pLocal->m_vecMaxs().x - pLocal->m_vecMins().x) + TRICKSTAB_MINK_PAD;
-				static int iTanSideA = 0;
-				const float flSpeedA = pLocal->m_vecVelocity().Length2D();
-				Vec3 vDir = TrickstabSteerDir(vCoast, vDest, pFoeA->m_vecOrigin(), flClear, iSide,
-					flSpeedA, s_vLastDir, iTanSideA);
-				if (vDir.Length2D() >= 0.5f)
+				const float flRad = pCmd->viewangles.y * TRICKSTAB_DEG2RAD;
+				const auto vUserW = TrickstabMoveWorld(cosf(flRad), sinf(flRad), flFM, flSM);
+				const float flUL = std::hypot(vUserW[0], vUserW[1]);
+				if (flUL > 1.f)
 				{
-					// If the user is actively pushing 90+ degrees away from the
-					// optimal direction, stop assisting instantly and hand control
-					// back. In manual mode the left/right input already chose the
-					// closest side they mean; a hard counter-push still releases.
-					bool bRelease = false;
-					const float flInMag = std::hypot(flFM, flSM);
-					if (flInMag > TRICKSTAB_MANUAL_THRESH)
-					{
-						const float flRad = pCmd->viewangles.y * TRICKSTAB_DEG2RAD;
-						const auto vUserW = TrickstabMoveWorld(cosf(flRad), sinf(flRad), flFM, flSM);
-						const float flUL = std::hypot(vUserW[0], vUserW[1]);
-						if (flUL > 1.f)
-						{
-							const float flDot = (vUserW[0] * vDir.x + vUserW[1] * vDir.y) / (flUL * vDir.Length2D());
-							if (flDot <= 0.f)
-								bRelease = true; // 90 degrees or more off
-						}
-					}
-					if (!bRelease)
-					{
-						s_vLastDir = vDir;
-						const auto vMove = MeleeWorldToCommand(pCmd->viewangles.y,
-							s_vLastDir.x * TRICKSTAB_MOVE_SPEED, s_vLastDir.y * TRICKSTAB_MOVE_SPEED);
-						// Forward/side only. Jump, duck and view are left exactly
-						// as AutoJump/the user set them - assist must never clobber
-						// the bhop edge (that is what stopped bhop after a miss).
-						SetCommandMovementOnly(pCmd, { vMove[0], vMove[1] });
-					}
+					const float flDot = (vUserW[0] * vDir.x + vUserW[1] * vDir.y) / (flUL * vDir.Length2D());
+					if (flDot <= 0.f)
+						bRelease = true; // 90 degrees or more off
 				}
 			}
+			if (!bRelease)
+			{
+				s_vLastDir = vDir;
+				const auto vMove = MeleeWorldToCommand(pCmd->viewangles.y,
+					s_vLastDir.x * TRICKSTAB_MOVE_SPEED, s_vLastDir.y * TRICKSTAB_MOVE_SPEED);
+				// Forward/side only. Jump, duck and view are left exactly
+				// as AutoJump/the user set them - assist must never clobber
+				// the bhop edge (that is what stopped bhop after a miss).
+				SetCommandMovementOnly(pCmd, { vMove[0], vMove[1] });
+			}
 		}
-		// Nothing reachable / nothing to steer toward: leave the user's movement untouched.
 	}
 
 	const int iMaxPacket = std::max(std::min({
@@ -2269,11 +2301,22 @@ namespace
 		}
 		if (!pBest)
 		{
-			SetCommandMovement(pCmd, { 0.f, 0.f });
+			SetCommandMovementOnly(pCmd, { 0.f, 0.f });
 			return;
 		}
-		pCmd->viewangles = { 0.f, Math::CalcAngle(pLocal->GetShootPos(), pBest->GetCenter()).y, 0.f };
-		SetCommandMovement(pCmd, { 450.f, 0.f });
+		// Movement ONLY: walk toward the foe in world space using the CURRENT view.
+		// Never writes viewangles, never clears IN_JUMP/IN_DUCK (the old
+		// SetCommandMovement cleared the bhop edge every tick).
+		Vec3 vTo = (pBest->m_vecOrigin() - pLocal->m_vecOrigin()).To2D();
+		const float flL = vTo.Length2D();
+		if (flL < 1.f)
+		{
+			SetCommandMovementOnly(pCmd, { 0.f, 0.f });
+			return;
+		}
+		vTo = vTo * (1.f / flL);
+		const auto vMove = MeleeWorldToCommand(pCmd->viewangles.y, vTo.x * 450.f, vTo.y * 450.f);
+		SetCommandMovementOnly(pCmd, { vMove[0], vMove[1] });
 	}
 
 	// dt mode: doubletap + antiwarp has NO warp movement, so the player must close
@@ -2298,12 +2341,27 @@ namespace
 		}
 		if (!pBest)
 		{
-			SetCommandMovement(pCmd, { 0.f, 0.f });
+			SetCommandMovementOnly(pCmd, { 0.f, 0.f });
 			return;
 		}
-		pCmd->viewangles = { 0.f, Math::CalcAngle(pLocal->GetShootPos(), pBest->GetCenter()).y, 0.f };
+		// Movement ONLY (same rule as the walk): world-space approach on the current
+		// view, stop inside 40 hu. No view write, no jump/duck clobber.
 		const float flDist2D = (pLocal->m_vecOrigin() - pBest->m_vecOrigin()).Length2D();
-		SetCommandMovement(pCmd, flDist2D > 40.f ? Vec2{ 450.f, 0.f } : Vec2{ 0.f, 0.f });
+		if (flDist2D <= 40.f)
+		{
+			SetCommandMovementOnly(pCmd, { 0.f, 0.f });
+			return;
+		}
+		Vec3 vTo = (pBest->m_vecOrigin() - pLocal->m_vecOrigin()).To2D();
+		const float flL = vTo.Length2D();
+		if (flL < 1.f)
+		{
+			SetCommandMovementOnly(pCmd, { 0.f, 0.f });
+			return;
+		}
+		vTo = vTo * (1.f / flL);
+		const auto vMove = MeleeWorldToCommand(pCmd->viewangles.y, vTo.x * 450.f, vTo.y * 450.f);
+		SetCommandMovementOnly(pCmd, { vMove[0], vMove[1] });
 	}
 
 	// Force the config the phase needs, regardless of the loaded config.
@@ -2455,7 +2513,7 @@ void CAutoTrickstab::RunUnitTest(CTFPlayer* pLocal, CUserCmd* pCmd)
 		return;
 	if (g_iTestStage == 3)
 	{
-		SetCommandMovement(pCmd, { 0.f, 0.f });
+		SetCommandMovementOnly(pCmd, { 0.f, 0.f });
 		return;
 	}
 
@@ -2622,8 +2680,13 @@ void CAutoTrickstab::RunUnitTest(CTFPlayer* pLocal, CUserCmd* pCmd)
 		}
 		if (g_iTestPhase == 2)
 			TrickstabTestHug(pLocal, pCmd);
-		else
+		else if (F::AutoTrickstab.GetAssistTarget() < 0 && !F::AutoTrickstab.IsCommitting()
+			&& !F::AutoTrickstab.m_bBestHittable && F::AutoTrickstab.GetBonusLeft() <= 0)
 			TrickstabTestWalk(pLocal, pCmd);
+		// Homing is disabled UNCONDITIONALLY while a warp owns the sequence:
+		// viable sim path (even pre-claim), commit, or post-commit hold. The
+		// rig's walk would chase the bot and fight the orbit. Assist locked on
+		// (no viable warp yet) also owns movement - leave it to the assist.
 		return;
 	}
 	// NO per-tick teleport. The spot is the exact ON-GROUND location given; it is

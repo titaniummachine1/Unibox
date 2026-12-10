@@ -891,7 +891,8 @@ void SmartAvoidRun(CTFPlayer* pLocal, CUserCmd* pCmd)
 	// simulated against exact inputs, so rewriting them here desyncs live motion
 	// from the sim and the hit misses. Leave the commit untouched - the warp goes
 	// straight at the target, no left/right evasion.
-	if (F::AutoTrickstab.IsCommitting() || F::AimbotMelee.IsWarpActive())
+	if (F::AutoTrickstab.IsCommitting() || F::AimbotMelee.IsWarpActive()
+		|| F::AutoTrickstab.GetBonusLeft() > 0 || F::AutoTrickstab.GetAssistTarget() >= 0)
 		return;
 	// Focus on the assist's target player by default (not every enemy). On the
 	// ground we ONLY run for that target so walking assistance slides around it
