@@ -671,10 +671,6 @@ NAMESPACE_BEGIN(Vars)
 				Local = 1 << 0, Friends = 1 << 1, Party = 1 << 2, Assigned = 1 << 3);
 			CVar(FieldOfView, "Field of view## FOV", 0.f, VISUAL | SLIDER_MIN | SLIDER_PRECISION, 0.f, 160.f, 5.f);
 			CVar(ZoomFieldOfView, "Zoomed field of view## Zoomed FOV", 0.f, VISUAL | SLIDER_MIN | SLIDER_PRECISION, 0.f, 160.f, 5.f);
-			// Keep the scoped state (TF_COND_ZOOMED: accuracy, crosshair, scope
-			// behaviour) but pin the camera to the un-scoped FOV, so scoping does
-			// not change what you see. Independent of the Zoomed FOV slider.
-			CVar(NoZoom, "No zoom effect (keep scoped FOV)", false, VISUAL);
 			CVar(AspectRatio, "Aspect ratio", 0.f, VISUAL | SLIDER_MIN | SLIDER_PRECISION, 0.f, 5.f, 0.05f);
 			CVar(RevealScoreboard, "Reveal scoreboard", false, VISUAL);
 			CVar(ScoreboardUtility, "Scoreboard utility", false);
@@ -708,7 +704,14 @@ NAMESPACE_BEGIN(Vars)
 			CVar(Lerp, VA_LIST("Lerp", "Remove lerp"), false);
 			CVar(Disguises, VA_LIST("Disguises", "Remove disguises"), false, VISUAL);
 			CVar(Taunts, VA_LIST("Taunts", "Remove taunts"), false, VISUAL);
-			CVar(Scope, VA_LIST("Scope", "Remove scope"), false, VISUAL);
+			CVar(Scope, VA_LIST("Scope", "Remove scope overlay"), false, VISUAL);
+			// Scope is two separate effects: the overlay (drawn on top, above) and
+			// the camera FOV change (here). Sitting next to each other is the point:
+			// the usual annoyance is the overlay gone while the view still zooms.
+			// This one keeps TF_COND_ZOOMED - you stay scoped, sniper accuracy and
+			// every InCond(TF_COND_ZOOMED) check are untouched - and only pins the
+			// camera to the un-scoped FOV.
+			CVar(NoZoom, VA_LIST("No zoom", "No zoom (stay scoped, keep FOV)"), false, VISUAL);
 			CVar(PostProcessing, VA_LIST("Post processing", "Remove post processing"), false, VISUAL);
 			CVar(ScreenOverlays, VA_LIST("Screen overlays", "Remove screen overlays"), false, VISUAL);
 			CVar(ScreenEffects, VA_LIST("Screen effects", "Remove screen effects"), false, VISUAL);

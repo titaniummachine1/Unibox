@@ -1227,7 +1227,7 @@ void CVisuals::FOV(CTFPlayer* pLocal, CViewSetup* pView)
 	// yours), but the camera is pinned to the un-scoped FOV, so the view does not
 	// change at all. Reuses the existing override path, which means the FOV-rate
 	// smoothing also has nothing to animate between.
-	if (Vars::Visuals::UI::NoZoom.Value && bZoomed)
+	if (Vars::Visuals::Removals::NoZoom.Value && bZoomed)
 		flZoomOverride = flRegularOverride ? flRegularOverride : flRegularFOV;
 
 	if (flRegularOverride || flZoomOverride)

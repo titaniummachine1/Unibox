@@ -728,8 +728,7 @@ static void VisualsView()
 			FSlider(Vars::Visuals::UI::FieldOfView);
 		}
 		PopTransparent();
-		FToggle(Vars::Visuals::UI::NoZoom);
-		PushTransparent(!Vars::Visuals::UI::ZoomFieldOfView.Value || Vars::Visuals::UI::NoZoom.Value);
+		PushTransparent(!Vars::Visuals::UI::ZoomFieldOfView.Value || Vars::Visuals::Removals::NoZoom.Value);
 		{
 			FSlider(Vars::Visuals::UI::ZoomFieldOfView);
 		}
@@ -859,6 +858,7 @@ static void VisualsWorld()
 		FToggle(Vars::Visuals::Removals::Disguises);
 		FToggle(Vars::Visuals::Removals::Taunts);
 		FToggle(Vars::Visuals::Removals::Scope);
+		FToggle(Vars::Visuals::Removals::NoZoom);
 		FToggle(Vars::Visuals::Removals::PostProcessing);
 		FToggle(Vars::Visuals::Removals::ScreenOverlays);
 		FToggle(Vars::Visuals::Removals::ScreenEffects);
