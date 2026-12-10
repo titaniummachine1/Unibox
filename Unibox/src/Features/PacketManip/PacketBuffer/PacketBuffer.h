@@ -24,6 +24,9 @@ private:
 	FakePeekBatch_t m_tRollingBatch = {};
 	std::array<CUserCmd, MAX_NEW_COMMANDS> m_aRollingOriginals = {};
 	std::array<FakePeekWindow_t::Edit, MAX_NEW_COMMANDS> m_aRollingShifted = {};
+	// Live input, rewritten into every retained slot so the window reads as a
+	// constant input history rather than a rolling record.
+	CUserCmd m_tRollingInput = {};
 	std::size_t m_iRollingPatchedCount = 0;
 	int m_iRollingDepth = 0;
 	bool m_bRollingSendPrepared = false;

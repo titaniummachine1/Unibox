@@ -556,17 +556,17 @@ bool CPacketBuffer::PrepareRollingSend()
 		m_aRollingOriginals[i] = pEntry->original;
 	}
 
-	// Prepare a full shifted path before touching the input ring. Commands
-	// retain their own identity, tick and weapon data. Copy the original
-	// movement and view angles together: repeatedly rotating/clamping a
-	// diagonal path would otherwise shorten it as the player looks around.
+	// Rewrite the retained window to the CURRENT input, so the history reads as if
+	// the player had been walking this way for its whole duration. The destination
+	// keeps its own sequence, tick and non-movement buttons; only movement, angles
+	// and movement buttons come from the live command.
 	if (bShiftPath)
 	{
 		if (!m_tRollingWindow.BuildShifted(m_aRollingShifted.data(), iPatchCount - 1,
-			[](const CUserCmd& tFrom, CUserCmd& tTo)
+			[this](const CUserCmd&, CUserCmd& tTo)
 		{
 			constexpr int iMovementButtons = IN_JUMP | IN_DUCK | IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT;
-			FakePeekCopyMovement(tFrom, tTo, iMovementButtons);
+			FakePeekCopyMovement(m_tRollingInput, tTo, iMovementButtons);
 			return true;
 		}))
 		{
@@ -674,6 +674,10 @@ void CPacketBuffer::Snapshot(CUserCmd* pCmd, bool bSendPacket)
 
 	if (m_tRollingWindow.Active())
 	{
+		// Live input, rewritten into every retained slot on the next send. This is
+		// what makes the window read as "I have been walking this way the whole
+		// time" instead of a rolling record of the last N ticks.
+		m_tRollingInput = *pCmd;
 		if (!m_tRollingWindow.Append(iSequence, *pCmd))
 		{
 			m_bRollingDrainPending = true;
