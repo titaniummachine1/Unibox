@@ -614,6 +614,17 @@ NAMESPACE_BEGIN(Vars)
 		CVar(Warp, VA_LIST("Warp", "Auto peek warp"), false);
 		CVar(FakePeek, "Fake peek", false);
 		CVar(FakePeekWindow, "Fake peek max window", 150, SLIDER_CLAMP, 50, 500);
+		// Peek preference: two different trades, not two speeds.
+		//   Prefer range  - the zoom press is placed as late as the rifle allows, so the
+		//                   window moves un-scoped for as long as possible and the peek
+		//                   reaches further. The shot is un-charged (0.3s of focus cannot
+		//                   fit in a 14-command window).
+		//   Prefer charge - the zoom press is placed on the oldest command, so the server
+		//                   is scoped from the start of the window and the focus accrues
+		//                   while you hold; you pay the scoped speed cap meanwhile.
+		CVarEnum(PeekPreference, "Peek preference", 0, NONE, nullptr,
+			VA_LIST("Prefer range", "Prefer charge"),
+			PreferRange, PreferCharge);
 		CVar(WarpBack, "Warp back on commit", false);
 	NAMESPACE_END(AutoPeek)
 

@@ -679,8 +679,14 @@ bool CPacketBuffer::PrepareRollingSend()
 			if (m_bRollingZoomPending)
 			{
 				const int iAge = m_tRollingInput.command_number - tTo.command_number;
+				// Prefer range: as late as the rifle's fire gate allows, so the window moves
+				// un-scoped for as long as possible. Prefer charge: on the oldest command, so
+				// the server is scoped from the start and the 0.3s focus accrues while you
+				// hold - paid for with the scoped speed cap on the whole window.
+				const bool bCharge = Vars::AutoPeek::PeekPreference.Value == Vars::AutoPeek::PeekPreferenceEnum::PreferCharge;
+				const int iLead = bCharge ? std::max(m_iRollingDepth - 1, 0) : m_iRollingScopeLead;
 				tTo.buttons &= ~IN_ATTACK2;
-				if (iAge == m_iRollingScopeLead)
+				if (iAge == iLead)
 					tTo.buttons |= IN_ATTACK2;
 			}
 			return true;

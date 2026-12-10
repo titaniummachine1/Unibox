@@ -1009,6 +1009,12 @@ static void HvHTicks()
 		{
 			FToggle(Vars::AutoPeek::Warp);
 			FToggle(Vars::AutoPeek::FakePeek);
+			PushDisabled(!Vars::AutoPeek::FakePeek.Value);
+			{
+				FDropdown(Vars::AutoPeek::PeekPreference);
+				FTooltip("Prefer range: zoom as late as the rifle allows, so the window moves un-scoped for as long as possible (shot un-charged). Prefer charge: zoom on the oldest command so focus accrues while you hold, at the cost of the scoped speed cap.");
+			}
+			PopDisabled();
 		}
 		PopDisabled();
 	} EndSection();
