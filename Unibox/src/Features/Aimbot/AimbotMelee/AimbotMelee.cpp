@@ -1449,12 +1449,12 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		return false;
 	// No planning while physically unable to attack: the whole candidate sim is
 	// wasted during smack windup / cooldown. When we become able to attack again,
-	// the plain (no-charge) probe re-arms so we can preserve the shield if the
-	// foe closed the gap during the cooldown.
-	static bool s_bPlainProbeDone = false;
+	// the plain pass re-arms so we can preserve the shield if the foe closed the
+	// gap during the cooldown.
+	static bool s_bSkipPlain = false;
 	if (pWeapon->m_flSmackTime() >= 0.f || !G::CanPrimaryAttack)
 	{
-		s_bPlainProbeDone = false;
+		s_bSkipPlain = false;
 		return false;
 	}
 
@@ -1486,13 +1486,13 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	// plain-first full-budget walk reached almost everything on foot, so charge
 	// almost never fired despite being toggled on and ready.
 	const bool bChargeFirst = bChargeReachReady;
-	// Plain probe: exactly ONE tick per readiness window (the first tick we are
-	// able to attack again). If the foe already sits in swing range, plain
-	// reaches them and the shield charge is preserved; afterwards the charge sim
-	// is the only plan. s_bPlainProbeDone resets whenever we cannot attack.
-	const bool bPlainProbe = bChargeFirst && !s_bPlainProbeDone;
-	if (bPlainProbe)
-		s_bPlainProbeDone = true;
+	// First attack tick after the gate re-enables: naive dual sim (plain warp,
+	// then charge warp). After that only the charge pass runs until we cannot
+	// attack again. No extra predicates: the charge plan needs a prep tick
+	// anyway, and the dual first tick covers anyone who hugged us.
+	const bool bPlainPass = !bChargeFirst || !s_bSkipPlain;
+	if (bChargeFirst && bPlainPass)
+		s_bSkipPlain = true;
 	float flUseRange = flRange;
 	bool bPlanCharge = false;
 	bool bBestCharge = false, bBestEarly = false;
@@ -1585,16 +1585,14 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	// Phase 0: plain instant swing when charge-first (P=0 only), else full plain.
 	// Phase 1: the charge-reach plan (full budget). Phase 2: plain full-budget
 	// fallback, only in charge-first mode when no charge plan validated.
-	for (int iPhase = 0; iPhase < 3 && !bFound; ++iPhase)
+	for (int iPhase = 0; iPhase < 2 && !bFound; ++iPhase)
 	{
 		bPlanCharge = (iPhase == 1) && bChargeReachReady;
 		if (iPhase == 1 && !bChargeReachReady)
 			continue;
-		// Charge ready: plain phases run ONLY on the one probe tick per window.
-		if (iPhase == 0 && bChargeFirst && !bPlainProbe)
+		// Charge ready: the plain pass runs only on the dual-sim first tick.
+		if (iPhase == 0 && bChargeFirst && !bPlainPass)
 			continue;
-		if (iPhase == 2 && (!bChargeFirst || !bPlainProbe))
-			break;
 		flUseRange = bPlanCharge ? std::max(flRange, kChargeReachDistance) : flRange;
 		flSimTurnCap = 360.f; // frozen time: permanent closest-AABB lock, no turn-rate limiting
 	for (const auto& tTarget : vTargets)
@@ -1759,8 +1757,11 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		// the instant DT-style swing; larger P warps further before the smack lands, maximizing reach.
 		// Cap so total length P+iSmackTicks+1 stays within iMaxPacket. If nothing hits, the closest-
 		// approach fallback (recorded in fTryHit) spends the full budget by default.
-		// Charge-first: phase 0 is the instant plain swing only (P=0); the full
-		// walk budget belongs to the charge plan (phase 1) and the plain fallback.
+		// Phase 0 (plain) on the dual-sim first tick is capped to the INSTANT
+		// pre-budget: press now, only the smack-windup walk (~48 + 3 ticks reach).
+		// That clears anyone hugging us for free, while a target beyond instant
+		// reach falls through to the charge pass instead of being walked down for
+		// ~150 hu with a plain warp.
 		const int iPhaseMaxPacket = (iPhase == 0 && bChargeFirst) ? std::min(iMaxPacket, iSmackTicks + 1) : iMaxPacket;
 		const int iMaxPre = std::max(iPhaseMaxPacket - iSmackTicks - 1, 0);
 		MoveStorage tPre = tLS;
