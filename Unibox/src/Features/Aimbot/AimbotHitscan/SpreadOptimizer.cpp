@@ -84,7 +84,7 @@ bool CSpreadOptimizer::Applies(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 	return !(Vars::Aimbot::General::NoSpread.Value && F::NoSpreadHitscan.Corrects(pWeapon));
 }
 
-bool CSpreadOptimizer::BuildKernel(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
+bool CSpreadOptimizer::BuildKernel(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, int iSeedOverride)
 {
 	const int iBullets = std::clamp(pWeapon->GetBulletsPerShot(), 1, MaxBullets);
 	m_flSpread = pWeapon->GetWeaponSpread();
@@ -96,9 +96,11 @@ bool CSpreadOptimizer::BuildKernel(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 	// Corrects() = the seed is knowable exactly: fixed pattern, client seed, or a
 	// synced server-seed prediction (m_bSynced). PeekSeed() gives that value
 	// without Run()'s side effects, and without caring that Createmove runs
-	// NoSpread (:218) after Aimbot (:205).
-	const bool bKnownSeed = F::NoSpreadHitscan.Corrects(pWeapon);
-	const int iSeed = bKnownSeed ? F::NoSpreadHitscan.PeekSeed(G::CurrentUserCmd) : -1;
+	// NoSpread (:218) after Aimbot (:205). iSeedOverride is used by
+	// RevalidateSeed() to score the seed the command will actually carry.
+	const bool bKnownSeed = iSeedOverride != INT_MIN || F::NoSpreadHitscan.Corrects(pWeapon);
+	const int iSeed = iSeedOverride != INT_MIN ? iSeedOverride
+		: bKnownSeed ? F::NoSpreadHitscan.PeekSeed(G::CurrentUserCmd) : -1;
 	const bool bBonus = !bFixed && TICKS_TO_TIME(pLocal->m_nTickBase()) - pWeapon->m_flLastFireTime() > (iBullets > 1 ? 0.25f : 1.25f);
 	const int iFirst = bBonus && !SDK::AttribHookValue(0.f, "mult_spread_scale_first_shot", pWeapon) ? 1 : 0;
 	if (m_iKernelBullets == iBullets && m_iKernelFirst == iFirst && m_bKernelFixed == bFixed
@@ -482,6 +484,56 @@ CSpreadOptimizer::Score_t CSpreadOptimizer::Refine(float& flA, float& flB, Score
 	return tBest;
 }
 
+float CSpreadOptimizer::CoverageFrom(const Score_t& tBest)
+{
+	if (m_bDeterministic)
+	{
+		// One seed, exact pattern: coverage is the fraction of the pellets that
+		// will actually be fired and land. 100% here is a deterministic
+		// full-damage statement - the whole pattern connects - not an average.
+		const float flCoverage = m_iKernelBullets > 0 ? tBest.m_flHits / float(m_iKernelBullets) : 0.f;
+		m_flGuarantee = flCoverage;
+		m_flPerfect = tBest.m_flHits >= float(m_iKernelBullets) ? 1.f : 0.f;
+		m_flCoverage = flCoverage;
+		return flCoverage;
+	}
+
+	const float flCoverage = m_flOpenHits > 0.f ? tBest.m_flHits / m_flOpenHits : 0.f;
+	// For a multi-pellet weapon the pellet fraction can never reach 100%, so the
+	// gate uses the reachable per-shot statement instead: "at least one pellet
+	// lands, for every seed". Single bullet: the same number.
+	m_flGuarantee = m_vSeedPellets.empty() ? flCoverage : tBest.m_flGuarantee;
+	m_flPerfect = m_vSeedPellets.empty() ? flCoverage : tBest.m_flPerfect;
+	m_flCoverage = flCoverage;
+	return flCoverage;
+}
+
+bool CSpreadOptimizer::RevalidateSeed(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
+{
+	// Nothing scored for a specific seed (distribution mode, or no optimization
+	// ran): there is nothing to contradict, so do not block the shot.
+	if (!pCmd || m_iScoredSeed < 0 || !m_pScoredWeapon || pWeapon != m_pScoredWeapon)
+		return true;
+
+	const int iFinal = F::NoSpreadHitscan.PeekSeed(pCmd);
+	if (iFinal == m_iScoredSeed)
+		return true;
+
+	// The seed changed after we aimed: CritHack sets command_number AND
+	// random_seed at Createmove :219 / :873, both after Aimbot.Run. Re-score the
+	// SAME aim point against the pattern that will actually be fired, and let the
+	// caller drop the shot when it no longer passes the gate.
+	if (!BuildKernel(pLocal, pWeapon, iFinal))
+		return true;
+
+	float flU, flV;
+	if (!Project(m_vScoredAim, flU, flV))
+		return true;
+
+	const Score_t tScore = Score(flU / m_flCell, flV / m_flCell);
+	return CoverageFrom(tScore) * 100.f >= Vars::Aimbot::Hitscan::SpreadHitChance.Value;
+}
+
 bool CSpreadOptimizer::Optimize(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBaseEntity* pTarget, const matrix3x4* aBones, float flModelScale, const Vec3& vHullMins, const Vec3& vHullMaxs, const Vec3& vEye, Vec3& vAimPos, ITraceFilter& tTraceFilter, int& iRemainingTraces)
 {
 	PERF_SCOPE("Hitscan.SpreadOptimizer");
@@ -511,36 +563,21 @@ bool CSpreadOptimizer::Optimize(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBase
 	if (flA != flSeedA || flB != flSeedB)
 		vAimPos = Point(flA, flB);
 
-	float flCoverage;
-	if (m_bDeterministic)
-	{
-		// One seed, exact pattern: coverage is the fraction of the pellets that
-		// will actually be fired and land. 100% here is a deterministic
-		// full-damage statement - the whole pattern connects - not an average.
-		flCoverage = m_iKernelBullets > 0 ? tBest.m_flHits / float(m_iKernelBullets) : 0.f;
-		m_flGuarantee = flCoverage;
-		m_flPerfect = tBest.m_flHits >= float(m_iKernelBullets) ? 1.f : 0.f;
-	}
-	else
-	{
-		flCoverage = m_flOpenHits > 0.f ? tBest.m_flHits / m_flOpenHits : 0.f;
-		// For a multi-pellet weapon the pellet fraction can never reach 100%, so
-		// the gate uses the reachable per-shot statement instead: "at least one
-		// pellet lands, for every seed". Single bullet: the same number.
-		m_flGuarantee = m_vSeedPellets.empty() ? flCoverage : tBest.m_flGuarantee;
-		m_flPerfect = m_vSeedPellets.empty() ? flCoverage : tBest.m_flPerfect;
-	}
-	m_flCoverage = flCoverage;
+	const float flCoverage = CoverageFrom(tBest);
 	PERF_WORK(m_iTraces, 0, 0, 0);
 
-	// Nothing scored (no open hits) / not a single seed in the entire space
-	// lands: this aim is unverifiable for every possible spread offset, so it
-	// must never be accepted, whatever the threshold is set to. With the old
-	// `coverage >= SpreadHitChance` alone, a 0% threshold let an aim with zero
-	// hits through, which is the exact "verified but impossible" case.
 	if (m_flOpenHits <= 0.f || tBest.m_flHits <= 0.f)
 		return false;
 
 	// Threshold semantics are the guarantee: 100 requires every seed to land.
-	return flCoverage * 100.f >= Vars::Aimbot::Hitscan::SpreadHitChance.Value;
+	if (flCoverage * 100.f < Vars::Aimbot::Hitscan::SpreadHitChance.Value)
+		return false;
+
+	// Remember what was accepted, so RevalidateSeed() can re-check it against the
+	// command's final seed (CritHack rewrites it after this point).
+	m_vScoredAim = vAimPos;
+	m_vScoredEye = vEye;
+	m_iScoredSeed = m_bDeterministic ? m_iDeterministicSeed : -1;
+	m_pScoredWeapon = pWeapon;
+	return true;
 }

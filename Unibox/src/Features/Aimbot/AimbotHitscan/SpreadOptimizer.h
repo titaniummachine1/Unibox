@@ -86,7 +86,7 @@ private:
 		float m_flY = 0.f;
 	};
 
-	bool BuildKernel(CTFPlayer* pLocal, CTFWeaponBase* pWeapon);
+	bool BuildKernel(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, int iSeedOverride = INT_MIN);
 	bool SetupMask(CBaseEntity* pTarget, const matrix3x4* aBones, float flModelScale, const Vec3& vHullMins, const Vec3& vHullMaxs, const Vec3& vEye);
 	bool Project(const Vec3& vPoint, float& flU, float& flV) const;
 	Vec3 Point(float flI, float flJ) const;
@@ -106,6 +106,16 @@ private:
 	// the score is a deterministic pellet count, not an average over 256.
 	bool m_bDeterministic = false;
 	int m_iDeterministicSeed = -1;
+	// The accepted aim, kept so the FINAL command state can be re-checked. The seed
+	// is not safe to assume: CritHack rewrites command_number and random_seed at
+	// Createmove :219 and :873, both after Aimbot.Run. A shot verified for one
+	// spread pattern must never be fired under another.
+	Vec3 m_vScoredAim = {}, m_vScoredEye = {};
+	int m_iScoredSeed = -1;
+	CTFWeaponBase* m_pScoredWeapon = nullptr;
+	// Coverage from a finished Score_t (handles the deterministic and the
+	// distribution cases identically, so Optimize and RevalidateSeed can't drift).
+	float CoverageFrom(const Score_t& tScore);
 	float m_flKernelWeight = 0.f;
 	int m_iKernelBullets = 0, m_iKernelFirst = -1;
 	bool m_bKernelFixed = false;
@@ -152,6 +162,11 @@ public:
 	// True when the last score was computed for one known seed's exact pattern
 	// rather than averaged over the whole seed space.
 	bool IsDeterministic() const { return m_bDeterministic; }
+	// Last line of defence, called after every other CreateMove module: is the
+	// aim we accepted still valid for the seed this command will actually send?
+	// Returns false when the shot must not be fired. Fails open when nothing was
+	// scored (no spread work was done for this command).
+	bool RevalidateSeed(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd);
 	bool Applies(CTFPlayer* pLocal, CTFWeaponBase* pWeapon);
 	bool Optimize(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBaseEntity* pTarget, const matrix3x4* aBones, float flModelScale, const Vec3& vHullMins, const Vec3& vHullMaxs, const Vec3& vEye, Vec3& vAimPos, ITraceFilter& tTraceFilter, int& iRemainingTraces);
 };

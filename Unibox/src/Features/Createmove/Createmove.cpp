@@ -7,6 +7,7 @@
 #include "../Aimbot/AimbotMelee/CombatTelemetry.h"
 #include "../Aimbot/AimbotMelee/MeleePlanningCapture.h"
 #include "../Aimbot/AimbotMelee/MeleeSwingTrace.h"
+#include "../Aimbot/AimbotHitscan/SpreadOptimizer.h"
 #include "../Aimbot/AutoDetonate/AutoDetonate.h"
 #include "../Backtrack/Backtrack.h"
 #include "../CritHack/CritHack.h"
@@ -242,6 +243,12 @@ void CCreateMove::Run(int nSequenceNum, float flInputSampleFrametime)
 	// later writer can undo the tick the swing was verified against.
 	if (const int iAttackTick = F::AimbotMelee.GetAttackTickPush(); iAttackTick > 0)
 		pCmd->tick_count = iAttackTick;
+	// Spread seed is a last writer too: CritHack rewrites command_number AND
+	// random_seed after Aimbot.Run (:219, :873), so a shot whose pellet pattern
+	// was verified for one seed must be re-checked against the seed that actually
+	// ships - and dropped if the pattern no longer passes the gate.
+	if ((pCmd->buttons & IN_ATTACK) && !F::SpreadOptimizer.RevalidateSeed(pLocal, pWeapon, pCmd))
+		pCmd->buttons &= ~IN_ATTACK;
 	{
 		CCombatTelemetry::TickSnap_t tSnap{};
 		tSnap.m_iTickCount = I::GlobalVars->tickcount;
