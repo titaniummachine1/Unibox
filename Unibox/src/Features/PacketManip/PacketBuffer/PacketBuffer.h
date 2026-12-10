@@ -34,6 +34,7 @@ private:
 	CUserCmd m_tSnapInput = {};
 	bool m_bSnapValid = false;
 	void SnapLocalToWindow(CTFPlayer* pLocal);
+	void RestoreAnchorPose(CTFPlayer* pLocal);
 	std::size_t m_iRollingPatchedCount = 0;
 	int m_iRollingDepth = 0;
 	bool m_bRollingSendPrepared = false;

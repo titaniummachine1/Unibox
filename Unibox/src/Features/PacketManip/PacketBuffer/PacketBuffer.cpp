@@ -545,6 +545,23 @@ void CPacketBuffer::SnapLocalToWindow(CTFPlayer* pLocal)
 	pLocal->SetAbsOrigin(pLocal->m_vecOrigin() = m_vSnapEnd);
 }
 
+void CPacketBuffer::RestoreAnchorPose(CTFPlayer* pLocal)
+{
+	// The peek is over: put the player back where the server has always thought
+	// they were. Without this, disabling the peek strands the local player at the
+	// simulated peek until the next authoritative update rubber-bands them.
+	if (!pLocal || !pLocal->IsAlive() || s_tRollingAnchor.m_bFailed)
+		return;
+	const Vec3 vAnchor = s_tRollingAnchor.m_MoveData.m_vecAbsOrigin;
+	const Vec3 vVel = s_tRollingAnchor.m_MoveData.m_vecVelocity;
+	pLocal->m_vecVelocity() = vVel;
+	pLocal->SetAbsVelocity(vVel);
+	pLocal->SetAbsOrigin(pLocal->m_vecOrigin() = vAnchor);
+	m_bSnapValid = false;
+	g_CombatTelemetry.LogEvent("FAKEPEEK_ANCHOR_RESTORE", std::format(
+		"{{\"anchor\":[{:.2f},{:.2f},{:.2f}]}}", vAnchor.x, vAnchor.y, vAnchor.z));
+}
+
 bool CPacketBuffer::RollingShouldSend() const
 {
 	if (!m_tRollingWindow.Active())
@@ -868,6 +885,12 @@ void CPacketBuffer::RunPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket
 {
 	if (!pLocal || !pCmd || !pSendPacket)
 		return;
+
+	// The roll has ended and the peek was never committed: the server still has us
+	// at the anchor, so put the local player back there exactly once. After a
+	// commit the server is at the peek, so the local pose stays where it is.
+	if (!m_tRollingWindow.Active() && m_bSnapValid && !m_bPeekCommitted)
+		RestoreAnchorPose(pLocal);
 
 	// Server-visible vs local pose, sampled (every 4th tick) and only while
 	// capturing. This is what the fake-peek unit test asserts on: while the roll is
