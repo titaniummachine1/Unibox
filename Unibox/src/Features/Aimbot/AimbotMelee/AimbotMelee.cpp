@@ -1223,7 +1223,11 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		// for the rest of this burst. Keep using the charge path in that window.
 		const bool bChargePending = !bChargingNow && m_bChargeLockActive && m_bWarpUsesCharge
 			&& m_iWarpStep >= 0 && size_t(m_iWarpStep) < m_vWarpPlanYaws.size();
-		const bool bSteerCharge = bChargingNow || bChargePending;
+		// Permanent closest-AABB lock starts 1 tick BEFORE the charge press, so the aim is locked
+		// before launch and the charge moves toward the foe (user: lock 1 tick before charge).
+		const bool bChargeLockWindow = m_bWarpUsesCharge && m_iWarpChargePressStep > 0
+			&& m_iWarpStep >= m_iWarpChargePressStep - 1;
+		const bool bSteerCharge = bChargingNow || bChargePending || bChargeLockWindow;
 		if (m_iWarpStep >= 0 && size_t(m_iWarpStep) < m_vWarpPlanMoves.size())
 		{
 			m_iWarpPlanSequence = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
@@ -1304,13 +1308,12 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 			}
 			else
 			{
-				const Vec3 vFeet = pTarget->m_vecOrigin();
-				const Vec3 vClosest = vEyeNow.Clamp(vFeet + pTarget->m_vecMins(), vFeet + pTarget->m_vecMaxs());
-				const Vec3 vLock = Math::CalcAngle(vEyeNow, vClosest);
+				// Plain warp (no charge): Rijin server-side silent aim - apply the verified commit aim
+				// silently, no permanent lock / visible angle snaps; the hit resolves on the exact tick.
 				if ((bShouldPress || G::Attacking == 1 || bSmackNow) && bBacktrack)
 					PlantAttackTick(pCmd, flSimTime);
-				SDK::FixMovement(pCmd, vLock);
-				pCmd->viewangles = vLock;
+				SDK::FixMovement(pCmd, vAim);
+				pCmd->viewangles = vAim;
 				G::PSilentAngles = true;
 			}
 			if (bSmackNow && g_CombatTelemetry.IsCapturing())
@@ -1350,12 +1353,9 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		}
 		else if (!bChargePress)
 		{
-			const Vec3 vEyeNow = pLocal->GetShootPos();
-			const Vec3 vFeet = pTarget->m_vecOrigin();
-			const Vec3 vClosest = vEyeNow.Clamp(vFeet + pTarget->m_vecMins(), vFeet + pTarget->m_vecMaxs());
-			const Vec3 vLock = Math::CalcAngle(vEyeNow, vClosest);
-			SDK::FixMovement(pCmd, vLock);
-			pCmd->viewangles = vLock;
+			// Plain warp, non-swing tick: silent verified aim, no permanent lock.
+			SDK::FixMovement(pCmd, m_vWarpAim);
+			pCmd->viewangles = m_vWarpAim;
 			G::PSilentAngles = true;
 		}
 		if (g_CombatTelemetry.IsCapturing())
