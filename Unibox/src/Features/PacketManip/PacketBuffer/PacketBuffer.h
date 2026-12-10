@@ -27,6 +27,13 @@ private:
 	// Live input, rewritten into every retained slot so the window reads as a
 	// constant input history rather than a rolling record.
 	CUserCmd m_tRollingInput = {};
+	// Local snap: simulate the rewritten window from the anchor and pin the local
+	// player to its end point, so the camera and the aimbot see the peek instead of
+	// the anchor. Cached against the input it was computed from.
+	Vec3 m_vSnapEnd = {}, m_vSnapVel = {};
+	CUserCmd m_tSnapInput = {};
+	bool m_bSnapValid = false;
+	void SnapLocalToWindow(CTFPlayer* pLocal);
 	std::size_t m_iRollingPatchedCount = 0;
 	int m_iRollingDepth = 0;
 	bool m_bRollingSendPrepared = false;

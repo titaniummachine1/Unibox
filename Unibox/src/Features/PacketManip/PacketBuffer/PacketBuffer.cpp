@@ -79,6 +79,18 @@ bool FakePeekGetCapture(int iSequence, MoveStorage& tMove)
 	return true;
 }
 
+// The peek's simulated end state. AutoTrickstab's engine step (SetupMove ->
+// ProcessMovement -> FinishMove, with the real tick_count and a full state
+// save/restore) is the faithful way to advance a command, so the peek reuses it
+// instead of approximating physics: the server will run exactly this movement.
+bool MeleeEngineBegin(CTFPlayer* pLocal, int iSequence);
+void MeleeEngineEnd(CTFPlayer* pLocal);
+bool MeleeEngineStep(CTFPlayer* pLocal, MoveStorage& tStorage, int iSequence, int iStep, bool bPath);
+
+// Pre-command state captured when the roll starts; the rewritten window is
+// simulated from here. File-static like the other caches in this file.
+static MoveStorage s_tRollingAnchor = {};
+
 CPacketBuffer::RollingDebug_t CPacketBuffer::GetRollingDebug(CTFPlayer* pLocal) const
 {
 	RollingDebug_t tDebug = {};
@@ -411,6 +423,11 @@ void CPacketBuffer::StartRolling(CTFPlayer* pLocal)
 	m_bRollingSendPrepared = m_bRollingCommitPending = m_bRollingDrainPending = false;
 	m_bPeekBudgetExhausted = false;
 	m_iPeekMovementTicks = 0;
+	// Capture the pre-command state once: the rewritten window is simulated from
+	// here, and CanStartRolling already guarantees the player is at the anchor and
+	// near-stationary, so this is the anchor state.
+	F::MoveSim.Initialize(pLocal, s_tRollingAnchor, false, false, false);
+	m_bSnapValid = false;
 }
 
 // One place writes the peek's frozen movement, so the peek can never win a
@@ -478,6 +495,54 @@ void CPacketBuffer::FinalizePeekCommand(CUserCmd* pCmd)
 	// call and takes the whole movement domain from SetCommandMovement.
 	if (pCmd && m_bPeekOwnsMovement)
 		FreezePeekMovement(pCmd);
+}
+
+void CPacketBuffer::SnapLocalToWindow(CTFPlayer* pLocal)
+{
+	if (!pLocal || !pLocal->IsAlive() || m_iRollingDepth <= 0 || s_tRollingAnchor.m_bFailed)
+		return;
+	const int iSequence = m_tRollingWindow.LastReleased();
+	if (iSequence <= 0)
+		return;
+
+	// Re-simulate only when the input changed: the window is rewritten to the
+	// CURRENT input, so an unchanged input means an unchanged end point.
+	const bool bSame = m_bSnapValid
+		&& m_tSnapInput.forwardmove == m_tRollingInput.forwardmove
+		&& m_tSnapInput.sidemove == m_tRollingInput.sidemove
+		&& m_tSnapInput.upmove == m_tRollingInput.upmove
+		&& m_tSnapInput.viewangles.y == m_tRollingInput.viewangles.y
+		&& (m_tSnapInput.buttons & (IN_JUMP | IN_DUCK)) == (m_tRollingInput.buttons & (IN_JUMP | IN_DUCK));
+	if (!bSame)
+	{
+		MoveStorage tSim = s_tRollingAnchor;
+		if (!MeleeEngineBegin(pLocal, iSequence))
+			return;
+		for (int i = 0; i < m_iRollingDepth; i++)
+		{
+			tSim.m_MoveData.m_flForwardMove = m_tRollingInput.forwardmove;
+			tSim.m_MoveData.m_flSideMove = m_tRollingInput.sidemove;
+			tSim.m_MoveData.m_flUpMove = m_tRollingInput.upmove;
+			tSim.m_MoveData.m_vecViewAngles = m_tRollingInput.viewangles;
+			if (!MeleeEngineStep(pLocal, tSim, iSequence, i + 1, false))
+				break;
+		}
+		MeleeEngineEnd(pLocal);
+		if (tSim.m_bFailed)
+			return;
+
+		m_vSnapEnd = tSim.m_MoveData.m_vecAbsOrigin;
+		m_vSnapVel = tSim.m_MoveData.m_vecVelocity;
+		m_tSnapInput = m_tRollingInput;
+		m_bSnapValid = true;
+	}
+
+	// Pin the local player to the end of the rewritten history, so the camera and
+	// the aimbot see the peek instead of the anchor. The engine step already wrote
+	// these onto the player and MeleeEngineEnd restored them, so write once here.
+	pLocal->m_vecVelocity() = m_vSnapVel;
+	pLocal->SetAbsVelocity(m_vSnapVel);
+	pLocal->SetAbsOrigin(pLocal->m_vecOrigin() = m_vSnapEnd);
 }
 
 bool CPacketBuffer::RollingShouldSend() const
@@ -881,6 +946,7 @@ void CPacketBuffer::RunPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket
 		// the anchor must not burn the window and then freeze the player.
 		else if (bMovingInput && ++m_iPeekMovementTicks >= m_iRollingDepth)
 			m_bPeekBudgetExhausted = true;
+		SnapLocalToWindow(pLocal);
 		*pSendPacket = RollingShouldSend();
 		m_bPeekRun = m_iPeekMovementTicks > 0 || m_tRollingWindow.Size() > 0;
 		return;
