@@ -156,6 +156,13 @@ void CCreateMove::Run(int nSequenceNum, float flInputSampleFrametime)
 	}
 
 	UpdateInfo(pLocal, pWeapon, pCmd);
+#ifdef TRICKSTAB_UNIT_TEST
+	// Run the unit-test rig FIRST, before Ticks/Aimbot/everything else, so the vars it
+	// forces (AutoWarp off, Doubletap+AntiWarp on for dt, etc.) and its approach movement
+	// are what the aimbot / doubletap / antiwarp read and override. Running it last left
+	// the features reading the loaded config, so dt never isolated (warp stayed on).
+	{ PERF_SCOPE("AutoTrickstab.UnitTest"); F::AutoTrickstab.RunUnitTest(pLocal, pCmd); }
+#endif
 #ifndef TEXTMODE
 	{ PERF_SCOPE("Spectate.CreateMove"); F::Spectate.CreateMove(pCmd); }
 #endif
@@ -197,9 +204,6 @@ void CCreateMove::Run(int nSequenceNum, float flInputSampleFrametime)
 		F::Aimbot.Run(pLocal, pWeapon, pCmd);
 	}
 	{ PERF_SCOPE("Ticks.End"); F::Ticks.End(pLocal, pCmd); }
-#ifdef TRICKSTAB_UNIT_TEST
-	{ F::AutoTrickstab.RunUnitTest(pLocal, pCmd); }
-#endif
 	{
 		{ PERF_SCOPE("FollowBot.Run"); F::FollowBot.Run(pLocal, pCmd); }
 		{ PERF_SCOPE("NavBot.Run"); F::NavBotCore.Run(pLocal, pWeapon, pCmd); }

@@ -2270,6 +2270,36 @@ namespace
 		SetCommandMovement(pCmd, { 450.f, 0.f });
 	}
 
+	// dt mode: doubletap + antiwarp has NO warp movement, so the player must close
+	// the distance itself and then HUG the target (stop shifting) while the doubletap
+	// warps away the smack delay. Walk at the nearest enemy until inside melee range,
+	// then hold position. The old walk held forward forever and chased bots across the
+	// map, never stopping in range, so no swing / doubletap ever fired.
+	void TrickstabTestHug(CTFPlayer* pLocal, CUserCmd* pCmd)
+	{
+		CTFPlayer* pBest = nullptr;
+		float flBestD2 = 1e30f;
+		for (int i = 1; i <= I::EngineClient->GetMaxClients(); i++)
+		{
+			auto pE = I::ClientEntityList->GetClientEntity(i);
+			if (!pE || pE->IsDormant())
+				continue;
+			auto pFoe = pE->As<CTFPlayer>();
+			if (!pFoe || !pFoe->IsAlive() || pFoe == pLocal || pFoe->m_iTeamNum() == pLocal->m_iTeamNum())
+				continue;
+			const float flD2 = pLocal->m_vecOrigin().DistToSqr(pFoe->m_vecOrigin());
+			if (flD2 < flBestD2) { flBestD2 = flD2; pBest = pFoe; }
+		}
+		if (!pBest)
+		{
+			SetCommandMovement(pCmd, { 0.f, 0.f });
+			return;
+		}
+		pCmd->viewangles = { 0.f, Math::CalcAngle(pLocal->GetShootPos(), pBest->GetCenter()).y, 0.f };
+		const float flDist2D = (pLocal->m_vecOrigin() - pBest->m_vecOrigin()).Length2D();
+		SetCommandMovement(pCmd, flDist2D > 40.f ? Vec2{ 450.f, 0.f } : Vec2{ 0.f, 0.f });
+	}
+
 	// Force the config the phase needs, regardless of the loaded config.
 	void TrickstabTestApplyVars()
 	{
@@ -2435,13 +2465,15 @@ void CAutoTrickstab::RunUnitTest(CTFPlayer* pLocal, CUserCmd* pCmd)
 			auto pW = H::Entities.GetWeapon();
 			const Vec3 vP = pLocal->m_vecOrigin();
 			std::ofstream dbg("C:/gitProjects/amalgam-unibox/output/test_setup_diag.txt", std::ios_base::app);
-			dbg << std::format("ct={:.1f} inGame={} alive={} class={} desired={} wpn={} melee={} focus={} menu={} con={} pos=[{:.0f},{:.0f},{:.0f}] stage={} ready={}\n",
+			dbg << std::format("ct={:.1f} inGame={} alive={} class={} desired={} wpn={} melee={} focus={} menu={} con={} pos=[{:.0f},{:.0f},{:.0f}] stage={} ready={} phase={} AW={} DT={} AntiW={} Warp={}\n",
 				I::GlobalVars->curtime, I::EngineClient->IsInGame() ? 1 : 0, pLocal->IsAlive() ? 1 : 0,
 				pLocal->m_iClass(), pLocal->m_iDesiredPlayerClass(), pW ? pW->GetWeaponID() : -1,
 				(pW && SDK::GetWeaponType(pW) == EWeaponType::MELEE) ? 1 : 0,
 				SDK::IsGameWindowInFocus() ? 1 : 0,
 				I::EngineVGui->IsGameUIVisible() ? 1 : 0, I::EngineClient->Con_IsVisible() ? 1 : 0,
-				vP.x, vP.y, vP.z, g_iTestStage, g_bTestPhaseReady ? 1 : 0);
+				vP.x, vP.y, vP.z, g_iTestStage, g_bTestPhaseReady ? 1 : 0, g_iTestPhase,
+				Vars::Aimbot::Melee::AutoWarp.Value ? 1 : 0, Vars::Doubletap::Doubletap.Value ? 1 : 0,
+				Vars::Doubletap::AntiWarp.Value ? 1 : 0, Vars::Doubletap::Warp.Value ? 1 : 0);
 		}
 	}
 
@@ -2582,7 +2614,10 @@ void CAutoTrickstab::RunUnitTest(CTFPlayer* pLocal, CUserCmd* pCmd)
 			else if (TrickstabTestTeleport(pLocal))
 				++g_iTestReturnTries;
 		}
-		TrickstabTestWalk(pLocal, pCmd);
+		if (g_iTestPhase == 2)
+			TrickstabTestHug(pLocal, pCmd);
+		else
+			TrickstabTestWalk(pLocal, pCmd);
 		return;
 	}
 	// NO per-tick teleport. The spot is the exact ON-GROUND location given; it is

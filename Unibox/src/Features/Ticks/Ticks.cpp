@@ -448,7 +448,10 @@ void CTicks::Doubletap(CTFPlayer* pLocal, CUserCmd* pCmd)
 	if (!Vars::Doubletap::Doubletap.Value
 		|| m_iWait || m_bWarp || m_bRecharge || F::AutoTrickstab.IsCommitting())
 		return;
-	if (G::PrimaryWeaponType == EWeaponType::MELEE && (F::AimbotMelee.IsChargeBusy() || F::AimbotMelee.IsWarpActive()))
+	// Melee doubletap has exactly one owner: CAimbotMelee's press site arms it on
+	// the true swing tick. This send-tick-gated latch must not also write the goal
+	// for melee - two writers desync the shift. Guns keep this path.
+	if (G::PrimaryWeaponType == EWeaponType::MELEE)
 		return;
 
 	auto pWeapon = H::Entities.GetWeapon();

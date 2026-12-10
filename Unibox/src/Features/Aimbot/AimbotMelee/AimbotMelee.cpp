@@ -277,6 +277,24 @@ void CAimbotMelee::PlantAttackTick(CUserCmd* pCmd, float flSimTime)
 	m_iAttackTickPush = iTick;
 }
 
+// Potential doubletap shift for swing prediction: the bank that COULD be spent
+// this tick, independent of whether this CreateMove happens to be a send tick.
+// CTicks::GetTicks gates on CanShift (m_bFinalTick && CanSendMove), which made the
+// predicted DT length flicker frame-to-frame. Prediction needs the stable potential;
+// the actual shift is still armed only on the true swing tick at the press site.
+static int MeleeAvailableShiftTicks(CTFWeaponBase* pWeapon)
+{
+	if (F::Ticks.m_bDoubletap && F::Ticks.m_iShiftedGoal < F::Ticks.m_iShiftedTicks)
+		return F::Ticks.m_iShiftedTicks - F::Ticks.m_iShiftedGoal;
+	if (!Vars::Doubletap::Doubletap.Value || F::Ticks.m_iWait || F::Ticks.m_bWarp
+		|| F::Ticks.m_bRecharge || F::AutoRocketJump.IsRunning())
+		return 0;
+	const int iChoked = I::ClientState ? I::ClientState->chokedcommands : 0;
+	return std::max(std::min({ Vars::Doubletap::TickLimit.Value - 1, F::Ticks.m_iShiftedTicks,
+		F::Ticks.m_iMaxShift, F::Ticks.m_iMaxUsrCmdProcessTicks - iChoked - 1,
+		MAX_COMMANDS - iChoked - 1 }), 0);
+}
+
 void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd, const std::vector<Target_t>& vTargets)
 {
 	m_mRecordMap.clear(); m_mPaths.clear();
@@ -303,7 +321,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		m_flRange = std::max(m_flRange, m_flPressRange);
 
 	m_iSimulatedTicks = GetSwingTime(pWeapon), m_iSwingTicks = GetSwingTime(pWeapon, false);
-	m_iDoubletapTicks = F::Ticks.GetTicks(pWeapon);
+	m_iDoubletapTicks = MeleeAvailableShiftTicks(pWeapon);
 
 	// The current command's movement has already been predicted. PrimaryAttack
 	// ends an ordinary shield charge before the subsequent swing-delay ticks.
@@ -1742,28 +1760,11 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		MeleePreview::AddPath(MeleePreview::Warp, vPreviewPath, flUntil, tColor);
 	}
 
-	// No verified hit: spend the full budget toward the closest approach (user default).
-	if (!bFound && pFbEnt && iFbLen > 0)
-	{
-		bFound = true;
-		pBestEnt = pFbEnt;
-		iBestLen = iFbLen;
-		vBestDest = vFbDest;
-		vSolvedAngle = vFbAim;
-		vBestTargetOrigin = vFbTgtOrg;
-		flPlannedLaunchYaw = flFbLaunchYaw;
-		flPlannedImpactYaw = flFbImpactYaw;
-		flBestSimTime = flFbSimTime;
-		bBestBacktrack = bFbBacktrack;
-		bBestPreCapture = bFbPreCapture;
-		vBestPlanPath = vFbPath;
-		vBestPlanMoves = vFbMoves;
-		vBestPlanYaws = vFbYaws;
-		bBestCharge = bFbCharge;
-		bBestEarly = bFbEarly;
-		flBestRange = flFbRange;
-	}
-
+	// Confirmed-hit-only (user): a warp commits and swings ONLY when fTryHit verified
+	// a hit at the simulated resolution. The old closest-approach fallback committed a
+	// warp with NO verified hit and swung at the end anyway - those were the range-48
+	// frac-1.0 whiffs. If nothing validates, do not warp/swing; wait until a plain hit
+	// exists or a warp plan actually confirms a hit.
 	if (!bFound || iBestLen < 0 || !pBestEnt)
 		return false;
 
@@ -2272,29 +2273,30 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		const bool bKnifeStabLegal = pWeapon->GetWeaponID() != TF_WEAPON_KNIFE
 			|| F::AutoTrickstab.IsCommitting()
 			|| (tTarget.m_pRecord && CanBackstab(tTarget.m_pEntity, pLocal, pWeapon, tTarget.m_vAngleTo, tTarget.m_pRecord));
-		if (Vars::Aimbot::General::AutoShoot.Value && bTrickstabAttackAllowed
-			&& pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack && bKnifeStabLegal
-			// One commit spends exactly one swing. Our press is never predicted
-			// (no ItemPostFrame in EnginePrediction::Simulate), so the cooldown
-			// netvar never advances locally and this gate would otherwise
-			// re-open every tick - and again during the post-commit hold window.
-			&& !F::AutoTrickstab.ShouldSuppressPress())
-		{
-			const int iBank = F::Ticks.m_iShiftedTicks;
-			const bool bPress = m_bShouldSwing || iBank >= m_iSwingTicks;
-			if (bPress && (Vars::Aimbot::General::AimType.Value != Vars::Aimbot::General::AimTypeEnum::LegitForBots
+		// Rijin's press rule (melee_aimbot.cpp:451): with auto-shoot and a
+		// validated target, hold IN_ATTACK. The weapon fires on the tick it is
+		// ready; we do not gate the press on our own cooldown bookkeeping.
+		// Only the knife commit's own hold window may suppress, and only for
+		// the knife - a pan/other melee must never be blocked by it.
+		const bool bKnifeHold = pWeapon->GetWeaponID() == TF_WEAPON_KNIFE && F::AutoTrickstab.ShouldSuppressPress();
+		if (Vars::Aimbot::General::AutoShoot.Value && bTrickstabAttackAllowed && bKnifeStabLegal && !bKnifeHold
+			&& pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack
+			&& (Vars::Aimbot::General::AimType.Value != Vars::Aimbot::General::AimTypeEnum::LegitForBots
 				|| F::BotUtils.IsLegitAimReady(tTarget.m_pEntity->entindex())))
-			{
-				pCmd->buttons |= IN_ATTACK;
-				m_bAimbotSwing = true;
-				bPressedSwing = true;
-				F::AutoTrickstab.NotePressed();
-				m_flPressRange = m_flRange;
-				G::AimTarget = { tTarget.m_pEntity->entindex(), I::GlobalVars->tickcount, 0 };
-			}
-			const bool bDumpUsable = Vars::Doubletap::Doubletap.Value && !F::Ticks.m_bWarp && !F::AutoRocketJump.IsRunning();
-			const bool bDumpReady = m_iDoubletapTicks > 0 || (bDumpUsable && iBank >= m_iSwingTicks);
-			if (bDumpReady && !IsChargeBusy() && !F::Ticks.m_bDoubletap)
+		{
+			pCmd->buttons |= IN_ATTACK;
+			m_bAimbotSwing = true;
+			bPressedSwing = true;
+			F::AutoTrickstab.NotePressed();
+			m_flPressRange = m_flRange;
+			G::AimTarget = { tTarget.m_pEntity->entindex(), I::GlobalVars->tickcount, 0 };
+			// Doubletap is TRANSPORT, not a fire condition. The shift only arms on
+			// the tick the swing truly goes out (weapon ready, smack not started),
+			// and spends whatever the bank holds - full, partial, or none.
+			const int iBank = F::Ticks.m_iShiftedTicks;
+			if (iBank > 0 && pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack
+				&& !IsChargeBusy() && !F::Ticks.m_bDoubletap && Vars::Doubletap::Doubletap.Value
+				&& !F::Ticks.m_bWarp && !F::AutoRocketJump.IsRunning())
 			{
 				F::Ticks.m_bDoubletap = true;
 				F::Ticks.m_iShiftedGoal = std::min(F::Ticks.m_iShiftedGoal, std::max(iBank - std::max(m_iSwingTicks, 1), 0));
