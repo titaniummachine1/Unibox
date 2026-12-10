@@ -103,6 +103,7 @@ bool CSpreadOptimizer::BuildKernel(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 	m_bKernelFixed = bFixed;
 	m_vKernel.clear();
 	m_vKernel.reserve(SpreadSeeds + MaxBullets);
+	m_vSeedPellets.clear();
 	m_flKernelWeight = 0.f;
 	m_bPrior = !bFixed;
 	if (bFixed)
@@ -129,6 +130,26 @@ bool CSpreadOptimizer::BuildKernel(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 				continue;
 
 			m_vKernel.push_back({ aTable[iSeed].first, aTable[iSeed].second, float(iHigh - iLow + 1) / float(SpreadSeeds) });
+		}
+
+		// Joint pattern space, for multi-pellet weapons only: seed s, pellet i
+		// -> offset table[s + i]. Same (offset, pellet) pairs the marginal above
+		// just counted, so the two can never disagree. Kept separate because the
+		// marginal discards which pellets co-occur for one seed, and without the
+		// joint there is no per-shot statement to make about a shotgun.
+		if (iBullets > 1)
+		{
+			m_vSeedPellets.reserve(SpreadSeeds * iBullets);
+			for (int iSeed = iFirst; iSeed < SpreadSeeds + iBullets - 1; iSeed++)
+			{
+				const int iLow = std::max(iFirst, iSeed - (SpreadSeeds - 1));
+				const int iHigh = std::min(iBullets - 1, iSeed);
+				if (iHigh < iLow)
+					continue;
+
+				for (int iPellet = iLow; iPellet <= iHigh; iPellet++)
+					m_vSeedPellets.push_back({ iSeed - iPellet, aTable[iSeed].first, aTable[iSeed].second });
+			}
 		}
 	}
 
@@ -310,6 +331,39 @@ CSpreadOptimizer::Score_t CSpreadOptimizer::Score(float flA, float flB)
 		tScore.m_flMeanJ = flSumJ / tScore.m_flHits;
 	}
 
+	// Joint pass: for each of the 256 seeds, did at least one of ITS pellets
+	// land? This is the only per-shot guarantee reachable for a multi-pellet
+	// weapon - "every pellet of every seed lands" is impossible, and gating on
+	// the pellet fraction would therefore never fire a shotgun. Grid lookups
+	// only (m_bPrior is always true here), so the trace budget is untouched.
+	if (!m_vSeedPellets.empty())
+	{
+		bool aSeedLanded[SpreadSeeds] = {};
+		for (auto& tPair : m_vSeedPellets)
+		{
+			const Vec3 vDirection = vForward + vRight * (tPair.m_flX * m_flSpread) + vUp * (tPair.m_flY * m_flSpread);
+			const float flDepth = vDirection.Dot(m_vForward);
+			if (flDepth <= SpreadEpsilon)
+				continue;
+
+			const float flScale = m_flDistance / (flDepth * m_flCell);
+			const float flPairI = vDirection.Dot(m_vRight) * flScale;
+			const float flPairJ = vDirection.Dot(m_vUp) * flScale;
+			if (Cell(ToCell(flPairI), ToCell(flPairJ)) != Cell_t::Hit)
+				continue;
+
+			aSeedLanded[std::clamp(tPair.m_iSeed, 0, SpreadSeeds - 1)] = true;
+		}
+
+		int iLanded = 0;
+		for (int i = 0; i < SpreadSeeds; i++)
+		{
+			if (aSeedLanded[i])
+				iLanded++;
+		}
+		tScore.m_flGuarantee = float(iLanded) / float(SpreadSeeds);
+	}
+
 	m_flOpenHits = std::max(m_flOpenHits, tScore.m_flOpenHits);
 	return tScore;
 }
@@ -418,7 +472,11 @@ bool CSpreadOptimizer::Optimize(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBase
 		vAimPos = Point(flA, flB);
 
 	const float flCoverage = m_flOpenHits > 0.f ? tBest.m_flHits / m_flOpenHits : 0.f;
-	m_flCoverage = flCoverage;
+	// For a multi-pellet weapon the pellet fraction can never reach 100%, so the
+	// gate uses the reachable per-shot statement instead: "at least one pellet
+	// lands, for every seed". Single bullet: this is exactly the same number.
+	m_flGuarantee = m_vSeedPellets.empty() ? flCoverage : tBest.m_flGuarantee;
+	m_flCoverage = m_flGuarantee;
 	PERF_WORK(m_iTraces, 0, 0, 0);
 
 	// Nothing scored (no open hits) / not a single seed in the entire space

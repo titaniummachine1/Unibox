@@ -53,6 +53,22 @@ private:
 		float m_flOpenHits = 0.f;
 		float m_flMeanI = 0.f;
 		float m_flMeanJ = 0.f;
+		// Fraction of the 256 seeds with at least one pellet landing. For a
+		// single-bullet weapon this equals Hits/OpenHits; for a multi-pellet
+		// weapon it is the only meaningful guarantee, because requiring every
+		// pellet of every seed to land is unreachable and would refuse every
+		// shotgun shot.
+		float m_flGuarantee = 0.f;
+	};
+
+	// One (seed, pellet) pair. The marginal kernel above merges pairs with an
+	// identical offset and loses which pellets co-occur for a seed; this keeps
+	// the joint so a per-shot statement (">= 1 pellet lands") is possible.
+	struct SeedPellet_t
+	{
+		int m_iSeed = 0;
+		float m_flX = 0.f;
+		float m_flY = 0.f;
 	};
 
 	bool BuildKernel(CTFPlayer* pLocal, CTFWeaponBase* pWeapon);
@@ -65,6 +81,10 @@ private:
 	Score_t Refine(float& flA, float& flB, Score_t tBest);
 
 	std::vector<KernelEntry_t> m_vKernel = {};
+	// Joint pattern space, built only for multi-pellet weapons with non-fixed
+	// spread (i.e. exactly the case m_bPrior covers, so scoring stays on the
+	// cached grid and never consumes the trace budget).
+	std::vector<SeedPellet_t> m_vSeedPellets = {};
 	float m_flKernelWeight = 0.f;
 	int m_iKernelBullets = 0, m_iKernelFirst = -1;
 	bool m_bKernelFixed = false;
@@ -93,11 +113,16 @@ private:
 	// Exact probability that the last optimized aim lands, over the whole seed
 	// space (m_flHits / m_flOpenHits). 0 when there was nothing to score.
 	float m_flCoverage = 0.f;
+	// Fraction of seeds with >= 1 pellet landing (see Score_t::m_flGuarantee).
+	float m_flGuarantee = 0.f;
 
 public:
 	// Coverage of the last accepted aim, in [0, 1]. Exposed so a caller can gate
 	// or log the guarantee instead of only asking yes/no.
 	float GetCoverage() const { return m_flCoverage; }
+	// Per-shot guarantee: fraction of the 256 seeds for which at least one
+	// pellet lands (single bullet: the same as GetCoverage()).
+	float GetGuarantee() const { return m_flGuarantee; }
 	bool Applies(CTFPlayer* pLocal, CTFWeaponBase* pWeapon);
 	bool Optimize(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBaseEntity* pTarget, const matrix3x4* aBones, float flModelScale, const Vec3& vHullMins, const Vec3& vHullMaxs, const Vec3& vEye, Vec3& vAimPos, ITraceFilter& tTraceFilter, int& iRemainingTraces);
 };
