@@ -638,17 +638,32 @@ bool CPacketBuffer::PrepareRollingSend()
 		m_aRollingOriginals[i] = pEntry->original;
 	}
 
-	// Rewrite the retained window to the CURRENT input, so the history reads as if
-	// the player had been walking this way for its whole duration. The destination
-	// keeps its own sequence, tick and non-movement buttons; only movement, angles
-	// and movement buttons come from the live command.
+	// Rewrite the retained window to the CURRENT MOVEMENT INPUT, so the history reads
+	// as if the player had been walking this way for its whole duration. View angles
+	// are NOT touched: the live input is converted to a world direction using the
+	// current yaw, then re-projected into each slot's own yaw, so every slot walks
+	// the same world line while each command keeps its own aim angles.
 	if (bShiftPath)
 	{
 		if (!m_tRollingWindow.BuildShifted(m_aRollingShifted.data(), iPatchCount - 1,
 			[this](const CUserCmd&, CUserCmd& tTo)
 		{
 			constexpr int iMovementButtons = IN_JUMP | IN_DUCK | IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT;
-			FakePeekCopyMovement(m_tRollingInput, tTo, iMovementButtons);
+
+			// Source's yaw-only basis: forward = (cos,sin), right = (sin,-cos).
+			const float flYaw = m_tRollingInput.viewangles.y * 0.01745329251994329577f;
+			const float flCos = std::cos(flYaw), flSin = std::sin(flYaw);
+			const float flWorldX = m_tRollingInput.forwardmove * flCos + m_tRollingInput.sidemove * flSin;
+			const float flWorldY = m_tRollingInput.forwardmove * flSin - m_tRollingInput.sidemove * flCos;
+
+			float flForward = 0.f, flSide = 0.f;
+			if (!FakePeekProjectMovement(tTo.viewangles.y, flWorldX, flWorldY, flForward, flSide))
+				return false;
+
+			tTo.forwardmove = flForward;
+			tTo.sidemove = flSide;
+			tTo.upmove = m_tRollingInput.upmove;
+			tTo.buttons = (tTo.buttons & ~iMovementButtons) | (m_tRollingInput.buttons & iMovementButtons);
 			return true;
 		}))
 		{
