@@ -42,6 +42,11 @@ private:
 	// aged release sends. Force that release on the injection tick so the server
 	// receives the attack now instead of whenever the next send happens.
 	bool m_bRollingForceSend = false;
+	// A zoom press inside the window is re-placed at the latest tick that still lets
+	// the rifle fire: Zoom() sets m_flNextPrimaryAttack += 0.1s (~7 ticks), and
+	// charge needs 0.3s (~20), which no window can buy. Earlier slots stay unscoped,
+	// so movement runs at the un-scoped speed cap instead of the scoped one.
+	bool m_bRollingZoomPending = false;
 	bool m_bRollingCommitPending = false;
 	bool m_bRollingDrainPending = false;
 	bool m_bSuppressBackupAfterCommit = false;

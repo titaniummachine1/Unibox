@@ -424,6 +424,7 @@ void CPacketBuffer::StartRolling(CTFPlayer* pLocal)
 	m_bRollingForceSend = false;
 	m_bPeekBudgetExhausted = false;
 	m_iPeekMovementTicks = 0;
+	m_bRollingZoomPending = false;
 	// Capture the pre-command state once: the rewritten window is simulated from
 	// here, and CanStartRolling already guarantees the player is at the anchor and
 	// near-stationary, so this is the anchor state.
@@ -667,6 +668,21 @@ bool CPacketBuffer::PrepareRollingSend()
 			tTo.sidemove = flSide;
 			tTo.upmove = m_tRollingInput.upmove;
 			tTo.buttons = (tTo.buttons & ~iMovementButtons) | (m_tRollingInput.buttons & iMovementButtons);
+
+			// Zoom is placed as late as the rifle allows. Zoom() sets
+			// m_flNextPrimaryAttack += 0.1s, so a press must sit ~7 commands before the
+			// newest one for the shot on the newest command to be accepted; charge
+			// needs 0.3s, which no window can buy, so this buys scoped-and-firing
+			// rather than scoped-and-charged. Every earlier slot is un-scoped, so the
+			// window's movement runs at the un-scoped speed cap.
+			if (m_bRollingZoomPending)
+			{
+				constexpr int iScopeLead = 7; // ceil(0.1s / TICK_INTERVAL)
+				const int iAge = m_tRollingInput.command_number - tTo.command_number;
+				tTo.buttons &= ~IN_ATTACK2;
+				if (iAge == iScopeLead)
+					tTo.buttons |= IN_ATTACK2;
+			}
 			return true;
 		}))
 		{
@@ -784,6 +800,8 @@ void CPacketBuffer::Snapshot(CUserCmd* pCmd, bool bSendPacket)
 		// what makes the window read as "I have been walking this way the whole
 		// time" instead of a rolling record of the last N ticks.
 		m_tRollingInput = *pCmd;
+		if (pCmd->buttons & IN_ATTACK2)
+			m_bRollingZoomPending = true; // a zoom press landed inside the window
 		if (!m_tRollingWindow.Append(iSequence, *pCmd))
 		{
 			m_bRollingDrainPending = true;
