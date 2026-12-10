@@ -8,6 +8,9 @@ class CMisc
 {
 private:
 	void AutoJump(CTFPlayer* pLocal, CUserCmd* pCmd);
+	// Early tuck while ascending (SmartJump ledge-grab companion): duck only
+	// while airborne and rising; every other duck owner gets final say later.
+	void AirDuck(CTFPlayer* pLocal, CUserCmd* pCmd);
 	void AutoJumpbug(CTFPlayer* pLocal, CUserCmd* pCmd);
 	void AutoEdgebug(CTFPlayer* pLocal, CUserCmd* pCmd);
 	void AutoRevJump(CTFPlayer* pLocal, CUserCmd* pCmd);

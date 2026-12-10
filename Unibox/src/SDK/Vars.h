@@ -929,6 +929,8 @@ NAMESPACE_BEGIN(Vars)
 			CVar(EdgeJump, "Edge jump", false);
 			CVar(BreakJump, "Break jump", false);
 			CVar(AutoJumpbug, "Auto jumpbug", false);
+			CVar(AutoJump, "Auto jump", false);
+			CVar(AirDuck, "Air duck", false);
 			CVarEnum(AutoEdgebug, "Auto edgebug", 0, NONE, nullptr,
 				VA_LIST("Off", "Legit", "Strafe", "Strafe silent"),
 				Off, Legit, Strafe, StrafeSilent);

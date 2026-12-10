@@ -1,5 +1,6 @@
 #include "Misc.h"
 #include "SmartAvoid.h"
+#include "SmartJump/SmartJump.h"
 #include "../PacketManip/PacketBuffer/PacketBuffer.h"
 #include "../Aimbot/AimbotMelee/AutoTrickstab.h"
 #include "../Aimbot/AimbotMelee/CombatTelemetry.h"
@@ -57,6 +58,7 @@ void CMisc::RunPre(CTFPlayer* pLocal, CUserCmd* pCmd)
 	// for it.
 	if (!F::AutoTrickstab.IsCommitting())
 	{
+		{ PERF_SCOPE("Misc.AirDuck"); AirDuck(pLocal, pCmd); }
 		{ PERF_SCOPE("Misc.AutoJump"); AutoJump(pLocal, pCmd); }
 		{ PERF_SCOPE("Misc.EdgeJump"); EdgeJump(pLocal, pCmd); }
 		if (pLocal->InCond(TF_COND_HALLOWEEN_KART))
@@ -66,6 +68,13 @@ void CMisc::RunPre(CTFPlayer* pLocal, CUserCmd* pCmd)
 		{ PERF_SCOPE("Misc.AutoRevJump"); AutoRevJump(pLocal, pCmd); }
 		{ PERF_SCOPE("Misc.AutoPeek"); AutoPeek(pLocal, pCmd); }
 		{ PERF_SCOPE("Misc.BreakJump"); BreakJump(pLocal, pCmd); }
+		// SmartJump: ctap tick two first (a decided launch is not re-probed),
+		// then the reactive wall probe. The ledge grab runs on every airborne
+		// tick: ascending past the recorded obstacle top with a confirmed
+		// surface below releases duck, standing you onto the ledge.
+		if (!F::SmartJump.RunSeq(pLocal, pCmd) && Vars::Misc::Movement::AutoJump.Value)
+			F::SmartJump.RunAuto(pLocal, pCmd);
+		F::SmartJump.RunAir(pLocal, pCmd);
 	}
 	{ PERF_SCOPE("Misc.AutoStrafe"); AutoStrafe(pLocal, pCmd); }
 }
@@ -163,6 +172,19 @@ void CMisc::AutoJump(CTFPlayer* pLocal, CUserCmd* pCmd)
 	}
 
 	F::AntiCheatCompatibility.BunnyHop(pCmd, bValid, bLastValid);
+}
+
+void CMisc::AirDuck(CTFPlayer* pLocal, CUserCmd* pCmd)
+{
+	if (!Vars::Misc::Movement::AirDuck.Value)
+		return;
+	// Single purpose: tuck while ascending. Runs first so every other duck
+	// owner (jumpbug release, RJ sequencer, ledge-grab unduck) gets final say.
+	// Falling is never touched.
+	if (pLocal->m_hGroundEntity() || F::AutoRocketJump.IsRunning())
+		return;
+	if (pLocal->m_vecVelocity().z > 0.f)
+		pCmd->buttons |= IN_DUCK;
 }
 
 struct FallPhysics_t

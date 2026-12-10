@@ -1151,6 +1151,8 @@ static void MiscMain()
 		FToggle(SmartAvoid);
 		FToggle(EdgeJump);
 		FToggle(AutoJumpbug);
+		FToggle(AutoJump);
+		FToggle(AirDuck);
 		FToggle(BreakJump);
 		FToggle(AutoRocketJump);
 		FToggle(AutoCTap);
