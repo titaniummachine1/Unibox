@@ -5,14 +5,18 @@
 #include "../Aimbot/AimbotMelee/AimbotMelee.h"
 #include "../Aimbot/AimbotMelee/AutoTrickstab.h"
 #include "../Aimbot/AimbotMelee/CombatTelemetry.h"
+#include "../Aimbot/AimbotMelee/MeleePlanningCapture.h"
 #include "../Aimbot/AutoDetonate/AutoDetonate.h"
 #include "../Backtrack/Backtrack.h"
 #include "../CritHack/CritHack.h"
 #include "../EnginePrediction/EnginePrediction.h"
 #include "../Misc/Misc.h"
+#include "../Misc/SmartAvoid.h"
 #include "../NoSpread/NoSpread.h"
 #include "../NoSpread/NoSpreadHitscan/NoSpreadHitscan.h"
 #include "../PacketManip/PacketManip.h"
+#include "../PacketManip/PacketBuffer/FakePeekCapture.h"
+#include "../PacketManip/PacketBuffer/PacketBuffer.h"
 #include "../Resolver/Resolver.h"
 #include "../Ticks/Ticks.h"
 #include "../Visuals/Visuals.h"
@@ -37,6 +41,7 @@ void CCreateMove::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd
 	G::LastUserCmd = G::CurrentUserCmd ? G::CurrentUserCmd : pCmd;
 	G::CurrentUserCmd = pCmd;
 	G::OriginalCmd = *pCmd;
+	F::AimbotMelee.ClearAttackTickPush();
 
 	if (!pWeapon)
 		return;
@@ -47,9 +52,83 @@ void CCreateMove::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd
 	G::CanHeadshot = pWeapon->CanHeadshot() || pWeapon->AmbassadorCanHeadshot(TICKS_TO_TIME(pLocal->m_nTickBase()));
 }
 
+// The final word on movement for this command. Writers are listed in ascending
+// priority and each one takes the whole movement domain through
+// SetCommandMovement, so the command that reaches the server belongs to the
+// highest-priority owner with nothing inherited from the others. FakePeek only
+// holds a defensive anchor; a committed melee plan replays a validated path
+// and therefore runs last. The game's own local prediction happens after
+// CreateMove, so this is still ahead of it.
+static void ApplyMovementPrecedence(CUserCmd* pCmd)
+{
+	F::PacketBuffer.FinalizePeekCommand(pCmd);
+	F::AutoTrickstab.FinalizePlannedMovement(pCmd);
+	F::AimbotMelee.FinalizePlannedMovement(pCmd);
+}
+
+// Dumps every scalar CVar once per inject so telemetry always carries the
+// exact config a capture ran under. Complex types (colors, ranges, lists)
+// are skipped; every behavior toggle is bool/int/float.
+static void LogConfigSnapshot()
+{
+	std::string sOut = "{";
+	bool bFirst = true;
+	for (BaseVar* pBase : G::Vars())
+	{
+		if (!pBase || !pBase->Name())
+			continue;
+		std::string sVal;
+		if (const auto* pB = pBase->As<bool>())
+			sVal = pB->Value ? "true" : "false";
+		else if (const auto* pI = pBase->As<int>())
+			sVal = std::to_string(pI->Value);
+		else if (const auto* pF = pBase->As<float>())
+			sVal = std::format("{:.4g}", pF->Value);
+		else
+			continue;
+		std::string sName = pBase->Name();
+		for (char& c : sName)
+		{
+			if (c == '"' || c == '\\')
+				c = '_';
+		}
+		if (!bFirst)
+			sOut += ',';
+		bFirst = false;
+		sOut += std::format("\"{}\":{}", sName, sVal);
+	}
+	sOut += '}';
+	g_CombatTelemetry.LogEvent("CONFIG", std::format("{{\"vars\":{}}}", sOut));
+}
+
 void CCreateMove::Run(int nSequenceNum, float flInputSampleFrametime)
 {
 	PERF_SCOPE("CreateMove");
+	// One config snapshot per inject: identifies every capture that follows.
+	static bool bConfigLogged = false;
+	if (!bConfigLogged)
+	{
+		bConfigLogged = true;
+		LogConfigSnapshot();
+	}
+	// CreateMove is a pipeline of writers ordered by priority: a module that
+	// must own a field runs *after* the modules it overrides, and does not
+	// test their state to decide whether it may write. Read this list before
+	// inserting a call that touches movement, SendPacket or the command ring.
+	//
+	//   1. decisions   - UpdateInfo, FakePeek roll start/movement ownership
+	//                    (PacketBuffer::PrePrediction), melee state capture.
+	//   2. staging     - Ticks.Start, Aimbot::Run (decides and records the
+	//                    world-space move plan; does not own the final word).
+	//   3. packets     - FakeLag -> anti-aim veto -> FakePeek roll
+	//                    (PacketManip::Run), then the warp/doubletap sender
+	//                    (Ticks::CreateMove). A warp that is not the peek's own
+	//                    takes the stream here. AntiCheatCompatibility still
+	//                    rewrites G::SendPacket afterwards, so it, not the
+	//                    sender, is the last packet writer.
+	//   4. movement    - ApplyMovementPrecedence below: the last writer wins,
+	//                    and each writer takes the whole movement domain.
+	//   5. telemetry   - snapshot of exactly what is about to be sent.
 	{
 		PERF_SCOPE("Engine.CreateMove");
 		char autoallow[16];
@@ -89,12 +168,38 @@ void CCreateMove::Run(int nSequenceNum, float flInputSampleFrametime)
 	{ PERF_SCOPE("AutoVote.Run"); F::AutoVote.Run(pLocal); }
 	{ PERF_SCOPE("Backtrack.CreateMove"); F::Backtrack.CreateMove(pLocal, pWeapon, pCmd); }
 
+	F::PacketBuffer.PrePrediction(pLocal, pCmd);
+	CaptureMeleePlanningState(pLocal, pWeapon, nSequenceNum);
+	// Pre-move origin for the trickstab plan-index sync. Sampled here, before
+	// Ticks::Start runs our own prediction on this command, so it is the one
+	// position sample uncontaminated by anything planted later this tick.
+	F::AutoTrickstab.NotePreMoveOrigin(pLocal->m_vecOrigin());
+	if (g_CombatTelemetry.IsCapturing())
+	{
+		// Phase probe. This is the last point before Ticks::Start runs our own
+		// EnginePrediction on this command, so both the origin and the command
+		// fields here are uncontaminated by anything we plant at :174. Comparing
+		// this origin against the plan's path[iStep] is the only comparison that
+		// can prove the replay is aligned; the origin read inside the aimbot is
+		// post-move and therefore one tick of travel away from path[iStep].
+		const Vec3 vPreMove = pLocal->m_vecOrigin();
+		const Vec3 vPreVel = pLocal->m_vecVelocity();
+		g_CombatTelemetry.LogEvent("CREATEMOVE_PREMOVE", std::format(
+			"{{\"seq\":{},\"cmd\":{},\"origin\":[{:.2f},{:.2f},{:.2f}],\"vel\":[{:.2f},{:.2f},{:.2f}],\"fwd\":{:.2f},\"side\":{:.2f},\"btn\":{},\"yaw\":{:.2f}}}",
+			I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1,
+			pCmd->command_number, vPreMove.x, vPreMove.y, vPreMove.z,
+			vPreVel.x, vPreVel.y, vPreVel.z,
+			pCmd->forwardmove, pCmd->sidemove, pCmd->buttons, pCmd->viewangles.y));
+	}
 	{ PERF_SCOPE("Ticks.Start"); F::Ticks.Start(pLocal, pCmd); }
 	{
 		PERF_SCOPE("Aimbot.Run");
 		F::Aimbot.Run(pLocal, pWeapon, pCmd);
 	}
 	{ PERF_SCOPE("Ticks.End"); F::Ticks.End(pLocal, pCmd); }
+#ifdef TRICKSTAB_UNIT_TEST
+	{ F::AutoTrickstab.RunUnitTest(pLocal, pCmd); }
+#endif
 	{
 		{ PERF_SCOPE("FollowBot.Run"); F::FollowBot.Run(pLocal, pCmd); }
 		{ PERF_SCOPE("NavBot.Run"); F::NavBotCore.Run(pLocal, pWeapon, pCmd); }
@@ -122,11 +227,22 @@ void CCreateMove::Run(int nSequenceNum, float flInputSampleFrametime)
 		{ PERF_SCOPE("Visuals.LocalAnimations"); F::Visuals.LocalAnimations(pLocal, pWeapon, pCmd); }
 #endif
 	}
+	// Movement precedence, lowest priority first; see ApplyMovementPrecedence.
+	ApplyMovementPrecedence(pCmd);
+	// Smart avoidance runs last and treats the precedence result (user or trickstab)
+	// as its input wish, refining only forward/side to evade collisions in sync.
+	{ PERF_SCOPE("Misc.SmartAvoid"); SmartAvoidRun(pLocal, pCmd); }
+	// Attack tick is the LAST writer (Rijin interpolation_manager::post_create_move):
+	// re-apply the registered backtrack rewind after every module has run, so no
+	// later writer can undo the tick the swing was verified against.
+	if (const int iAttackTick = F::AimbotMelee.GetAttackTickPush(); iAttackTick > 0)
+		pCmd->tick_count = iAttackTick;
 	{
 		CCombatTelemetry::TickSnap_t tSnap{};
 		tSnap.m_iTickCount = I::GlobalVars->tickcount;
 		tSnap.m_flCurTime = I::GlobalVars->curtime;
 		tSnap.m_iCmdNum = pCmd->command_number;
+		tSnap.m_iSequenceNum = nSequenceNum;
 		tSnap.m_iCmdTickCount = pCmd->tick_count;
 		tSnap.m_iTickBase = pLocal->m_nTickBase();
 		tSnap.m_iShiftedTicks = F::Ticks.m_iShiftedTicks;
@@ -174,6 +290,35 @@ void CCreateMove::Run(int nSequenceNum, float flInputSampleFrametime)
 		g_CombatTelemetry.RecordTick(tSnap, bBurst);
 	}
 	{ PERF_SCOPE("EnginePrediction.End"); F::EnginePrediction.End(pLocal, pCmd); }
+	if (g_CombatTelemetry.IsCapturing())
+	{
+		// Attack-state probe, sampled after every writer has had its say, so
+		// `btn` is exactly what leaves this command. EnginePrediction::Simulate
+		// runs ProcessMovement only - no ItemPostFrame - so our own presses
+		// never advance m_flNextPrimaryAttack locally; it only moves when the
+		// server's update lands, which a warp delays by the whole choke window.
+		// That is why CanPrimaryAttack can still read true ticks after a press.
+		// Latency is logged so a delayed PLAYER_HURT can be told apart from a
+		// first swing that never reached the server.
+		float flLatIn = 0.f, flLatOut = 0.f;
+		if (auto pNetChan = I::EngineClient->GetNetChannelInfo())
+		{
+			flLatIn = std::max(pNetChan->GetLatency(FLOW_INCOMING), 0.f);
+			flLatOut = std::max(pNetChan->GetLatency(FLOW_OUTGOING), 0.f);
+		}
+		const int iTickBase = pLocal->m_nTickBase();
+		g_CombatTelemetry.LogEvent("CREATEMOVE_ATTACK_STATE", std::format(
+			"{{\"seq\":{},\"cmd\":{},\"ctc\":{},\"origCtc\":{},\"send\":{},\"tickBase\":{},\"curTime\":{:.4f},\"nextPrimary\":{:.4f},\"nextAttack\":{:.4f},\"canPrimary\":{},\"btn\":{},\"attack\":{},\"smack\":{:.4f},\"latIn\":{:.4f},\"latOut\":{:.4f},\"choked\":{},\"commit\":{}}}",
+			I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1,
+			pCmd->command_number, pCmd->tick_count, G::OriginalCmd.tick_count, G::SendPacket ? 1 : 0,
+			iTickBase, TICKS_TO_TIME(iTickBase),
+			pWeapon ? pWeapon->m_flNextPrimaryAttack() : -1.f,
+			pLocal->m_flNextAttack(), G::CanPrimaryAttack ? 1 : 0,
+			pCmd->buttons, (pCmd->buttons & IN_ATTACK) ? 1 : 0,
+			pWeapon ? pWeapon->m_flSmackTime() : -1.f,
+			flLatIn, flLatOut, I::ClientState->chokedcommands,
+			F::AutoTrickstab.IsCommitting() ? 1 : 0));
+	}
 		{ PERF_SCOPE("Resolver.CreateMove"); F::Resolver.CreateMove(); }
 		{ PERF_SCOPE("NoSpreadHitscan.AskForPlayerPerf"); F::NoSpreadHitscan.AskForPlayerPerf(); }
 	G::Choking = !G::SendPacket, G::LastUserCmd = pCmd;

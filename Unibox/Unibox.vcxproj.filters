@@ -193,6 +193,7 @@
     <ClCompile Include="src\Features\NavBot\ObjectivesPasstime.cpp" />
     <ClCompile Include="src\Features\NavBot\ObjectivesPD.cpp" />
     <ClCompile Include="src\Features\NavBot\ObjectivesVSH.cpp" />
+    <ClCompile Include="src\Features\NavBot\WorldTracker.cpp" />
     <ClCompile Include="src\Features\NavBot\ObjectivesRD.cpp" />
     <ClCompile Include="src\Features\NavBot\ObjectivesZI.cpp" />
     <ClCompile Include="src\Features\NavBot\ObjectivesSpecialMaps.cpp" />
@@ -399,6 +400,8 @@
     <ClInclude Include="src\Features\Aimbot\AimbotHitscan\AimbotHitscan.h" />
     <ClInclude Include="src\Features\Aimbot\AimbotMelee\AimbotMelee.h" />
     <ClInclude Include="src\Features\Aimbot\AimbotMelee\AutoTrickstab.h" />
+    <ClInclude Include="src\Features\Aimbot\AimbotMelee\MeleePreview.h" />
+    <ClInclude Include="src\Features\CritHack\CritRefillSettings.h" />
     <ClInclude Include="src\Features\Aimbot\AimbotProjectile\AimbotProjectile.h" />
     <ClInclude Include="src\Features\Aimbot\AimbotProjectile\ProjProfiler.h" />
     <ClInclude Include="src\Features\Aimbot\AutoAirblast\AutoAirblast.h" />
@@ -476,6 +479,7 @@
     <ClInclude Include="src\Features\NavBot\NavBotConfig.h" />
     <ClInclude Include="src\Features\NavBot\Map.h" />
     <ClInclude Include="src\Features\NavBot\PathWorker.h" />
+    <ClInclude Include="src\Features\NavBot\WorldTracker.h" />
     <ClInclude Include="src\Features\NavBot\TFConstants.h" />
     <ClInclude Include="src\Features\NavBot\Jobs\NavBotJobs.h" />
     <ClInclude Include="src\Features\Players\SteamProfileCache.h" />
@@ -643,6 +647,9 @@
       <Filter>SDK\Definitions\Entities</Filter>
     </ClInclude>
     <ClInclude Include="src\SDK\Definitions\Entities\CPlayerResource.h">
+      <Filter>SDK\Definitions\Entities</Filter>
+    </ClInclude>
+    <ClInclude Include="src\SDK\Definitions\Entities\CTeamTrainWatcher.h">
       <Filter>SDK\Definitions\Entities</Filter>
     </ClInclude>
     <ClInclude Include="src\SDK\Definitions\Entities\CServerBaseEntity.h">

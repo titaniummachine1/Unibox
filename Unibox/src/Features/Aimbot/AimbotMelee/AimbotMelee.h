@@ -38,6 +38,15 @@ private:
 	int m_iWarpPressAt = 0;
 	Vec3 m_vWarpDest = {};
 	Vec3 m_vWarpAim = {};
+	std::vector<Vec3> m_vWarpPlanMoves = {};
+	std::vector<Vec3> m_vWarpPlanPositions = {};
+	std::vector<float> m_vWarpPlanYaws = {};
+	bool m_bWarpUsesCharge = false;
+	float m_flWarpLaunchYaw = 0.f;
+	int m_iWarpChargePressStep = 0;
+	int m_iWarpChargeFiredStep = -1;
+	int m_iWarpPlanSequence = 0;
+	Vec3 m_vWarpCurrentMove = {};
 	float m_flWarpSimTime = 0.f;
 	bool m_bWarpBacktrack = false;
 	bool m_bWarpSwung = false;
@@ -60,6 +69,7 @@ private:
 
 public:
 	void Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd);
+	void FinalizePlannedMovement(CUserCmd* pCmd);
 
 	void BacktrackToCrosshair(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd);
 
@@ -71,6 +81,16 @@ public:
 	bool IsWarpActive() const { return m_bWarpCommitting; }
 	int GetWarpStep() const { return m_iWarpStep; }
 	int GetChargeStateInt() const { return int(m_eChargeState); }
+
+	// Rijin-style attack-tick push (interpolation_manager::post_create_move):
+	// the backtrack rewind is registered here and re-applied as the LAST writer
+	// of CreateMove, so no later module can undo the tick the swing verified.
+	void PlantAttackTick(CUserCmd* pCmd, float flSimTime);
+	void ClearAttackTickPush() { m_iAttackTickPush = 0; }
+	int GetAttackTickPush() const { return m_iAttackTickPush; }
+
+private:
+	int m_iAttackTickPush = 0;
 };
 
 ADD_FEATURE(CAimbotMelee, AimbotMelee);

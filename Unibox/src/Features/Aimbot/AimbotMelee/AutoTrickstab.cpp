@@ -1,6 +1,9 @@
 #include "AutoTrickstab.h"
+#include "MeleePreview.h"
 #include "AimbotMelee.h"
 #include "CombatTelemetry.h"
+#include "MeleePlanPolicy.h"
+#include "MeleePlanningCapture.h"
 #include "../../../Utils/Profiler/Profiler.h"
 
 #include "../AimbotGlobal/AimbotGlobal.h"
@@ -8,7 +11,12 @@
 #include "../../Ticks/Ticks.h"
 #include "../../Misc/Misc.h"
 #include "../../Backtrack/Backtrack.h"
+#include "../../CritHack/CritRefillSettings.h"
 #include "../../AntiCheatCompatibility/AntiCheatCompatibility.h"
+#include "../../Createmove/CommandMovement.h"
+#include "MeleeSwingTrace.h"
+#include "../../EnginePrediction/EnginePrediction.h"
+#include <chrono>
 
 #define TRICKSTAB_SCORE_DIST 120.f
 #define TRICKSTAB_YAW_W 0.7f
@@ -23,6 +31,34 @@
 #define TRICKSTAB_MOVE_SPEED 450.f
 #define TRICKSTAB_PLAN_FLOOR 14
 #define TRICKSTAB_HIST_DEPTH 4
+// Execution honesty: the replayed position must track the plan ~1:1 (median
+// drift is ~0.3 HU). Two consecutive ticks past this means the sim and the
+// game disagree about the world (stairs the sim climbed but the game didn't,
+// a wall the sim slipped) and the arrival geometry is void.
+#define TRICKSTAB_DIVERGE_ABORT 10.f
+// Side hysteresis: one commit owns one side (left/right/forward). After an
+// abort, the same target may not be re-claimed from a different side inside
+// this window - that flicker is what reads as random air swings.
+#define TRICKSTAB_SIDE_HYSTERESIS 45
+// Arrival slack: the claim needs this many CONSECUTIVE hittable steps ending
+// at the arrival, so a tick of release jitter or foe movement still lands on a
+// verified step instead of a lone graze.
+#define TRICKSTAB_MIN_HITTABLE_TICKS 2
+// Minimum behind margin for a claim. Measured (KNIFE_TRUTH + PLAYER_HURT events):
+// every failure at 0.3 sat at behind-dot 0.30-0.34 (~72 deg off dead-behind) -
+// corner-graze whiffs and server-rejected backstabs (40-dmg body hits) from
+// arc-boundary jitter; kills at >=0.4 were solid. 0.5 keeps claims within 60 deg
+// of dead-behind where the aim hits a box face, not a corner, and the server's
+// positional dot>0 check has ~30 deg of buffer. Fewer claims, ~zero misses.
+#define TRICKSTAB_MIN_BEHIND 0.5f
+// Tick-skip sync tolerance: if the pre-move origin already sits on the next
+// plan point (within this), the plan is one step behind reality.
+#define TRICKSTAB_SYNC_TOL 2.f
+// Arrival slack: a claim needs this many CONSECUTIVE hittable ticks ending at
+// the arrival, not one graze tick. A single-tick hit means any 1-tick error
+// (early/late release, foe jitter, 1-tick sim/exec drift) voids the stab, and
+// telemetry shows exactly that: press-tick geometry verified, live swing
+// whiffs. 2 is the default: arrival plus one tick of margin on either side.
 
 static float TrickstabYaw(const Vec3& vFrom, const Vec3& vTo)
 {
@@ -38,12 +74,101 @@ static float TrickstabNorm(float flAngle)
 
 static Vec3 TrickstabCoastProbe(const MoveStorage& tStorage)
 {
-	MoveStorage tProbe = tStorage;
-	tProbe.m_MoveData.m_flForwardMove = 0.f;
-	tProbe.m_MoveData.m_flSideMove = 0.f;
-	tProbe.m_MoveData.m_flUpMove = 0.f;
-	F::MoveSim.RunTick(tProbe, false);
-	return tProbe.m_MoveData.m_vecAbsOrigin;
+	return MeleeRcsCoastNoCollision(tStorage);
+}
+
+// Mirror the player's held jump into the sim so planned inputs match what the
+// engine will execute: same StepTick hop path the game uses, no separate jump
+// model. Without this a held spacebar means the sim walks while the game
+// bunny-hops (or vice versa) and every arrival is wrong. Read from the
+// pristine user command, never the feature-modified one.
+static void TrickstabSimHop(MoveStorage& tStorage)
+{
+	if (G::OriginalCmd.buttons & IN_JUMP)
+	{
+		tStorage.m_bBunnyHop = true;
+		tStorage.m_iHopTicks = 0;
+	}
+	// Seed the engine's jump edge-lock from the live input so the sim's first
+	// jump decision matches reality: CheckJumpButton refuses to re-jump while
+	// IN_JUMP is already in m_nOldButtons (held), until it is released.
+	tStorage.m_MoveData.m_nOldButtons = G::OriginalCmd.buttons;
+}
+
+// Real bhop drive: press jump only while on ground AND only when the engine's
+// jump edge-lock is clear (only when needed, never spam). If the lock is set
+// (held), release this tick to clear it so the next ground tick can jump; in the
+// air we also release. That re-jumps on every landing and preserves momentum
+// without pogo-sticking or button spam. Sim and replay use the identical rule.
+static bool TrickstabHopJump(const MoveStorage& tStorage)
+{
+	return tStorage.m_bBunnyHop && tStorage.m_bOnGround
+		&& !(tStorage.m_MoveData.m_nOldButtons & IN_JUMP);
+}
+
+static constexpr std::array<float, 2> TrickstabMoveWorld(float flC, float flS, float flForward, float flSide)
+{
+	return { flForward * flC + flSide * flS, flForward * flS - flSide * flC };
+}
+static constexpr std::array<float, 2> TrickstabMoveCommand(float flC, float flS, float flX, float flY)
+{
+	return { flX * flC + flY * flS, flX * flS - flY * flC };
+}
+static_assert(TrickstabMoveWorld(1.f, 0.f, 100.f, 50.f)[0] == 100.f);
+static_assert(TrickstabMoveWorld(1.f, 0.f, 100.f, 50.f)[1] == -50.f);
+static_assert(TrickstabMoveCommand(0.f, 1.f, 100.f, -50.f)[0] == -50.f);
+static_assert(TrickstabMoveCommand(0.f, 1.f, 100.f, -50.f)[1] == 100.f);
+static constexpr int TrickstabPlanIndex(int iLength, int iRemaining) { return iLength - iRemaining; }
+static_assert(TrickstabPlanIndex(10, 9) == 1 && TrickstabPlanIndex(10, 0) == 10);
+
+static Vec3 TrickstabWorldMove(float flYaw, float flForward, float flSide)
+{
+	const float flRad = flYaw * TRICKSTAB_DEG2RAD;
+	const auto vMove = TrickstabMoveWorld(cosf(flRad), sinf(flRad), flForward, flSide);
+	return { vMove[0], vMove[1], 0.f };
+}
+
+// The solver stores an absolute world-space wish vector, not a forward/side
+// pair tied to an old view angle. Reproject it using the command's final yaw;
+// otherwise an aim or anti-aim change rotates the movement away from the plan.
+// Stance and jump come from the claim latch, never from live input: the plan
+// was simulated against that exact stance, so replaying anything else is a
+// guaranteed divergence.
+static void TrickstabPlantRecorded(CUserCmd* pCmd, const Vec3& vWorldMove, bool bJump, bool bDuck)
+{
+	const auto vMove = MeleeWorldToCommand(pCmd->viewangles.y, vWorldMove.x, vWorldMove.y);
+	SetCommandMovement(pCmd, { vMove[0], vMove[1] }, bJump);
+	if (bDuck)
+		pCmd->buttons |= IN_DUCK;
+	else
+		pCmd->buttons &= ~IN_DUCK;
+}
+
+void CAutoTrickstab::FinalizePlannedMovement(CUserCmd* pCmd)
+{
+	if (!pCmd || !I::ClientState || !m_iPlanCommandSequence)
+		return;
+	const int iSequence = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
+	if (iSequence != m_iPlanCommandSequence)
+		return;
+	TrickstabPlantRecorded(pCmd, m_vPlanCommandMove, m_vPlanCommandMove.z > 0.5f, m_bCommitDuck);
+	if (g_CombatTelemetry.IsCapturing())
+	{
+		MoveStorage tObserved = {};
+		const bool bPreCapture = GetMeleePlanningState(H::Entities.GetLocal(), iSequence, tObserved);
+		const Vec3 vPre = bPreCapture ? tObserved.m_MoveData.m_vecAbsOrigin : Vec3{};
+		const Vec3 vVelocity = bPreCapture ? tObserved.m_MoveData.m_vecVelocity : Vec3{};
+		const bool bRcs = bPreCapture && !m_bCommitOld;
+		const Vec3 vCoast = bRcs ? MeleeRcsCoastNoCollision(tObserved) : Vec3{};
+		g_CombatTelemetry.LogEvent("TRICKSTAB_COMMAND_FINAL", std::format(
+			"{{\"seq\":{},\"cmd\":{},\"preCapture\":{},\"pre\":[{:.2f},{:.2f},{:.2f}],\"preVel\":[{:.2f},{:.2f},{:.2f}],\"rcs\":{},\"coast\":[{:.2f},{:.2f},{:.2f}],\"planBefore\":[{:.2f},{:.2f},{:.2f}],\"planAfter\":[{:.2f},{:.2f},{:.2f}],\"world\":[{:.2f},{:.2f}],\"yaw\":{:.2f},\"move\":[{:.2f},{:.2f}],\"buttons\":{}}}",
+			iSequence, pCmd->command_number, bPreCapture ? 1 : 0, vPre.x, vPre.y, vPre.z,
+			vVelocity.x, vVelocity.y, vVelocity.z, bRcs ? 1 : 0, vCoast.x, vCoast.y, vCoast.z,
+			m_vPlanCommandBefore.x, m_vPlanCommandBefore.y, m_vPlanCommandBefore.z,
+			m_vPlanCommandAfter.x, m_vPlanCommandAfter.y, m_vPlanCommandAfter.z,
+			m_vPlanCommandMove.x, m_vPlanCommandMove.y,
+			pCmd->viewangles.y, pCmd->forwardmove, pCmd->sidemove, pCmd->buttons));
+	}
 }
 
 static Vec3 TrickstabSteerDir(const Vec3& vCoastPos, const Vec3& vDest, const Vec3& vFoe, float flR, int iSide, float flSpeed, Vec3& vLastDir, int& iTanSide)
@@ -59,6 +184,8 @@ static Vec3 TrickstabSteerDir(const Vec3& vCoastPos, const Vec3& vDest, const Ve
 	Vec3 vCF = vFoe - vCoastPos;
 	vCF.z = 0.f;
 	const float flD = vCF.Length2D();
+	if (flDL < 1.f && flD > flR)
+		return {};
 	bool bCut = false;
 	if (flDL >= 1.f && flD > 1.f)
 	{
@@ -110,23 +237,171 @@ static Vec3 TrickstabSteerDir(const Vec3& vCoastPos, const Vec3& vDest, const Ve
 	return vOut * (1.f / flL);
 }
 
+// Real engine movement ticks. Runs the chain the command itself goes through in
+// CEnginePrediction::Simulate (SetupMove -> ProcessMovement -> FinishMove) on the
+// local player. The state is saved once for the whole walk and put back at the
+// end, so consecutive ticks carry the engine's own flags, ground entity and
+// timers exactly as consecutive real commands do. Each tick starts from the
+// planned origin and velocity, never from whatever the live object happens to
+// hold at the moment the planner runs.
+static byte* s_pEngineStepSave = nullptr;
+static size_t s_nEngineStepSize = 0;
+static int s_nEngineStepTickCount = 0;
+static float s_flEngineStepCurTime = 0.f, s_flEngineStepFrameTime = 0.f;
+static bool s_bEngineStepFirstTime = false, s_bEngineStepInPrediction = false;
+
+static bool TrickstabEngineBegin(CTFPlayer* pLocal, int iSequence)
+{
+	if (!pLocal || !I::Prediction || !I::GameMovement || !I::MoveHelper || !I::GlobalVars || !I::MemAlloc)
+		return false;
+	auto pMap = pLocal->GetPredDescMap();
+	if (!pMap)
+		return false;
+	const size_t iSize = pLocal->GetIntermediateDataSize();
+	if (!s_pEngineStepSave)
+		s_pEngineStepSave = reinterpret_cast<byte*>(I::MemAlloc->Alloc(iSize)), s_nEngineStepSize = iSize;
+	else if (s_nEngineStepSize != iSize)
+		s_pEngineStepSave = reinterpret_cast<byte*>(I::MemAlloc->Realloc(s_pEngineStepSave, iSize)), s_nEngineStepSize = iSize;
+	if (!s_pEngineStepSave)
+		return false;
+	CPredictionCopy tSave = { PC_EVERYTHING, s_pEngineStepSave, PC_DATA_PACKED, pLocal, PC_DATA_NORMAL };
+	tSave.TransferData("TrickstabEngineBegin", pLocal->entindex(), pMap);
+
+	s_nEngineStepTickCount = I::GlobalVars->tickcount;
+	s_flEngineStepCurTime = I::GlobalVars->curtime;
+	s_flEngineStepFrameTime = I::GlobalVars->frametime;
+	s_bEngineStepFirstTime = I::Prediction->m_bFirstTimePredicted;
+	s_bEngineStepInPrediction = I::Prediction->m_bInPrediction;
+	I::Prediction->m_bFirstTimePredicted = false;
+	I::Prediction->m_bInPrediction = true;
+	I::MoveHelper->SetHost(pLocal);
+	// The real execution adjusts the tickbase for this command before it runs
+	// (CPrediction_RunSimulation hook); do the same so the clock matches.
+	F::Ticks.AdjustTickbase(pLocal, iSequence);
+	return true;
+}
+
+static void TrickstabEngineEnd(CTFPlayer* pLocal)
+{
+	if (!pLocal)
+		return;
+	I::MoveHelper->SetHost(nullptr);
+	pLocal->m_pCurrentCommand() = nullptr;
+	G::RandomSeed() = -1;
+	I::Prediction->m_bFirstTimePredicted = s_bEngineStepFirstTime;
+	I::Prediction->m_bInPrediction = s_bEngineStepInPrediction;
+	I::GlobalVars->tickcount = s_nEngineStepTickCount;
+	I::GlobalVars->curtime = s_flEngineStepCurTime;
+	I::GlobalVars->frametime = s_flEngineStepFrameTime;
+	if (auto pMap = pLocal->GetPredDescMap(); pMap && s_pEngineStepSave)
+	{
+		CPredictionCopy tRestore = { PC_EVERYTHING, pLocal, PC_DATA_NORMAL, s_pEngineStepSave, PC_DATA_PACKED };
+		tRestore.TransferData("TrickstabEngineEnd", pLocal->entindex(), pMap);
+	}
+}
+
+// One tick of the walk: load the planned state, run the game's movement, read the
+// result back. bPath records the position after the tick, as the plan path does.
+static bool TrickstabEngineStep(CTFPlayer* pLocal, MoveStorage& tStorage, int iSequence, int iStep, bool bPath)
+{
+	if (!pLocal || !I::Prediction || !I::GameMovement || !I::GlobalVars)
+		return false;
+	auto& mv = tStorage.m_MoveData;
+	const Vec3 vPreOrigin = mv.m_vecAbsOrigin;
+	const Vec3 vPreVel = mv.m_vecVelocity;
+	if (bPath && tStorage.m_vPath.empty())
+		tStorage.m_vPath.push_back(mv.m_vecAbsOrigin);
+
+	// The engine reads the player's origin and velocity through SetupMove, so
+	// the planned state has to be on the player before the tick runs. SetupMove
+	// reads GetAbsVelocity(), which is cached separately from the velocity
+	// netvar, so both must be written.
+	pLocal->m_vecVelocity() = mv.m_vecVelocity;
+	pLocal->SetAbsVelocity(mv.m_vecVelocity);
+	pLocal->SetAbsOrigin(pLocal->m_vecOrigin() = mv.m_vecAbsOrigin);
+
+	// The engine times a command by its own tick_count, not by the player's
+	// warp-shifted tickbase. Read the real command's tick and advance one per
+	// planned step so curtime matches the real execution exactly.
+	const int iBaseTick = I::Input->m_pCommands[iSequence % MULTIPLAYER_BACKUP].tick_count;
+	CUserCmd tCmd = {};
+	tCmd.command_number = iSequence + iStep;
+	tCmd.tick_count = iBaseTick + iStep;
+	tCmd.viewangles = mv.m_vecViewAngles;
+	// Same movement writer the real command uses, so the button bits that mirror
+	// the move are identical too. Jump is the real bhop drive (only when needed).
+	SetCommandMovement(&tCmd, { mv.m_flForwardMove, mv.m_flSideMove }, TrickstabHopJump(tStorage));
+	if (pLocal->IsDucking() || (G::OriginalCmd.buttons & IN_DUCK) != 0)
+		tCmd.buttons |= IN_DUCK;
+
+	I::GlobalVars->tickcount = tCmd.tick_count;
+	I::GlobalVars->curtime = TICKS_TO_TIME(I::GlobalVars->tickcount);
+	I::GlobalVars->frametime = TICK_INTERVAL;
+
+	pLocal->m_pCurrentCommand() = &tCmd;
+	G::RandomSeed() = MD5_PseudoRandom(tCmd.command_number) & std::numeric_limits<int>::max();
+	I::Prediction->SetLocalViewAngles(tCmd.viewangles);
+
+	F::EnginePrediction.AdjustPlayers(pLocal);
+	CMoveData tMove = {};
+	I::Prediction->SetupMove(pLocal, &tCmd, I::MoveHelper, &tMove);
+	// Carry the jump edge-lock across steps exactly as consecutive real commands
+	// do (the real prediction keeps a persistent CMoveData). A fresh CMoveData
+	// each step would reset m_nOldButtons to 0 and let a held jump pogo-stick.
+	tMove.m_nOldButtons = mv.m_nOldButtons;
+	I::GameMovement->ProcessMovement(pLocal, &tMove);
+	I::Prediction->FinishMove(pLocal, &tCmd, &tMove);
+	mv.m_nOldButtons = tMove.m_nOldButtons;
+	F::EnginePrediction.RestorePlayers();
+
+	mv.m_vecAbsOrigin = pLocal->GetAbsOrigin();
+	mv.m_vecVelocity = pLocal->GetAbsVelocity();
+	tStorage.m_bOnGround = (pLocal->m_fFlags() & FL_ONGROUND) != 0;
+	if (bPath)
+		tStorage.m_vPath.push_back(mv.m_vecAbsOrigin);
+	if (g_CombatTelemetry.IsCapturing())
+	{
+		// The engine tick's own inputs and outputs, so the plan can be compared
+		// against the real command's execution tick by tick.
+		g_CombatTelemetry.LogEvent("TRICKSTAB_ENGINE_STEP", std::format(
+			"{{\"seq\":{},\"step\":{},\"pre\":[{:.3f},{:.3f},{:.3f}],\"preVel\":[{:.2f},{:.2f},{:.2f}],\"post\":[{:.3f},{:.3f},{:.3f}],\"postVel\":[{:.2f},{:.2f},{:.2f}],\"maxSpeed\":{:.2f},\"playerMax\":{:.2f},\"fwd\":{:.2f},\"side\":{:.2f},\"yaw\":{:.2f},\"pitch\":{:.3f},\"btn\":{},\"ground\":{},\"ducked\":{},\"flags\":{},\"groundEnt\":{},\"friction\":{:.4f},\"tickBase\":{},\"curTime\":{:.4f},\"frameTime\":{:.5f}}}",
+			iSequence + iStep, iStep,
+			vPreOrigin.x, vPreOrigin.y, vPreOrigin.z,
+			vPreVel.x, vPreVel.y, vPreVel.z,
+			pLocal->m_vecOrigin().x, pLocal->m_vecOrigin().y, pLocal->m_vecOrigin().z,
+			pLocal->m_vecVelocity().x, pLocal->m_vecVelocity().y, pLocal->m_vecVelocity().z,
+			tMove.m_flMaxSpeed, pLocal->m_flMaxspeed(),
+			tCmd.forwardmove, tCmd.sidemove, tCmd.viewangles.y, tCmd.viewangles.x, tCmd.buttons,
+			tStorage.m_bOnGround ? 1 : 0, pLocal->IsDucking() ? 1 : 0,
+			pLocal->m_fFlags(), pLocal->m_hGroundEntity().Get() ? pLocal->m_hGroundEntity().Get()->entindex() : -1,
+			pLocal->m_surfaceFriction(), pLocal->m_nTickBase(), I::GlobalVars->curtime, I::GlobalVars->frametime));
+	}
+	pLocal->m_pCurrentCommand() = nullptr;
+	return true;
+}
+
 static bool SimWalkTick(CTFPlayer* pLocal, CTFPlayer* pFoe, int iSide, const Vec3& vBackOff, const Vec3& vFarC,
 	int iTicks, const std::vector<Vec3>& vFoePath, float flFoeYaw, float flFoeYawLive, bool bBreakHull, bool bDirect,
 	const Vec3& vOMin, const Vec3& vOMax, const Vec3& vTMin, const Vec3& vTMax,
-	std::vector<Vec3>& vPathOut, Vec3& vEndOut, Vec3& vLastDirOut)
+	std::vector<Vec3>& vPathOut, std::vector<Vec3>& vMovesOut, Vec3& vEndOut, Vec3& vLastDirOut)
 {
 	vPathOut.clear();
+	vMovesOut.clear();
 	vEndOut = {};
 	vLastDirOut = {};
 	if (!pLocal || iTicks <= 0 || vFoePath.empty())
 		return false;
 
 	MoveStorage tStorage = {};
-	if (!F::MoveSim.Initialize(pLocal, tStorage, false, false, false))
+	const int iSequence = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
+	if (!GetMeleePlanningState(pLocal, iSequence, tStorage)
+		&& !F::MoveSim.Initialize(pLocal, tStorage, false, false, false))
 		return false;
+	TrickstabSimHop(tStorage);
 
 	const bool bPoseFoe = (pFoe != nullptr);
 	const Vec3 vFoeOrgSave = bPoseFoe ? pFoe->m_vecOrigin() : Vec3{};
+	const Vec3 vFoeAbsSave = bPoseFoe ? pFoe->GetAbsOrigin() : Vec3{};
 
 	auto& mv = tStorage.m_MoveData;
 	const int iFoeN = int(vFoePath.size());
@@ -149,45 +424,16 @@ static bool SimWalkTick(CTFPlayer* pLocal, CTFPlayer* pFoe, int iSide, const Vec
 	};
 
 	const Vec3 vLocalOrgSave = pLocal->m_vecOrigin();
-	if (bPoseFoe)
-	{
-		const int iUnstickCount = bDirect ? 1 : 2;
-		for (int iF = 0; iF < iUnstickCount; iF++)
-		{
-			const Vec3 vFC = (iF == 0) ? pFoe->m_vecOrigin() : vFoePath[0];
-			Vec3 vP = mv.m_vecAbsOrigin;
-			const float flHX = (vTMax.x - vOMin.x) + TRICKSTAB_MINK_PAD + 2.f;
-			const float flHY = (vTMax.y - vOMin.y) + TRICKSTAB_MINK_PAD + 2.f;
-			const float flPenMinX = vP.x - (vFC.x - flHX);
-			const float flPenMaxX = (vFC.x + flHX) - vP.x;
-			const float flPenMinY = vP.y - (vFC.y - flHY);
-			const float flPenMaxY = (vFC.y + flHY) - vP.y;
-			if (flPenMinX <= 0.f || flPenMaxX <= 0.f || flPenMinY <= 0.f || flPenMaxY <= 0.f)
-				continue;
-
-			const float flEMinZ = vFC.z + (vTMin.z - vOMax.z);
-			const float flEMaxZ = vFC.z + (vTMax.z - vOMin.z);
-			if (vP.z <= flEMinZ || vP.z >= flEMaxZ)
-				continue;
-
-			if (flPenMinX <= flPenMaxX && flPenMinX <= flPenMinY && flPenMinX <= flPenMaxY)
-				vP.x = vFC.x - flHX;
-			else if (flPenMaxX <= flPenMinY && flPenMaxX <= flPenMaxY)
-				vP.x = vFC.x + flHX;
-			else if (flPenMinY <= flPenMaxY)
-				vP.y = vFC.y - flHY;
-			else
-				vP.y = vFC.y + flHY;
-
-			mv.m_vecAbsOrigin = vP;
-			pLocal->SetAbsOrigin(pLocal->m_vecOrigin() = vP);
-		}
-	}
-
+	const Vec3 vLocalAbsSave = pLocal->GetAbsOrigin();
+	// No unstick: the plan starts where the player really is. Nudging the
+	// simulated origin out of the foe's hull produced a path the real player,
+	// who is never moved, could not follow.
 	bool bOut = !bHullIn(mv.m_vecAbsOrigin, vFoePath[0]);
 	bool bOrbited = false;
 	int iTanSide = 0;
 
+	if (!TrickstabEngineBegin(pLocal, iSequence))
+		return false;
 	for (int i = 0; i < iTicks; i++)
 	{
 		if (tStorage.m_bFailed)
@@ -224,20 +470,22 @@ static bool SimWalkTick(CTFPlayer* pLocal, CTFPlayer* pFoe, int iSide, const Vec
 			}
 		}
 
+		// First pass: neutral-input, collision-free coast from this exact tick.
+		// Derive the wish from that resolved position, but do not advance the
+		// original state. The second pass below applies that exact world input
+		// to the original tick with real movement collision checks.
 		const Vec3 vCoastPos = TrickstabCoastProbe(tStorage);
 		Vec3 vDir = TrickstabSteerDir(vCoastPos, vDest, vFoeK, flClear, iSide, mv.m_vecVelocity.Length2D(), vLastDirOut, iTanSide);
-		if (vDir.Length2D() < 0.5f)
-			break;
-
-		const float flYaw = atan2f(vDir.y, vDir.x) * TRICKSTAB_RAD2DEG;
+		const bool bSteer = vDir.Length2D() >= 0.5f;
+		const float flYaw = bSteer ? atan2f(vDir.y, vDir.x) * TRICKSTAB_RAD2DEG : tStorage.m_flViewYaw;
 		tStorage.m_flViewYaw = flYaw;
 		mv.m_vecViewAngles = { 0.f, flYaw, 0.f };
-		mv.m_flForwardMove = TRICKSTAB_MOVE_SPEED;
+		mv.m_flForwardMove = bSteer ? TRICKSTAB_MOVE_SPEED : 0.f;
 		mv.m_flSideMove = 0.f;
 		mv.m_flUpMove = 0.f;
 
-		if (Vars::Misc::Movement::AutoStrafe.Value == Vars::Misc::Movement::AutoStrafeEnum::WASD
-			&& !tStorage.m_pPlayer->m_hGroundEntity() && mv.m_vecVelocity.Length2D() >= 1.f)
+		if (bSteer && Vars::Misc::Movement::AutoStrafe.Value == Vars::Misc::Movement::AutoStrafeEnum::WASD
+			&& !tStorage.m_bOnGround && mv.m_vecVelocity.Length2D() >= 1.f)
 		{
 			static auto sv_airaccelerate = H::ConVars.FindVar("sv_airaccelerate");
 			const float flSpeed = mv.m_vecVelocity.Length2D();
@@ -269,7 +517,30 @@ static bool SimWalkTick(CTFPlayer* pLocal, CTFPlayer* pFoe, int iSide, const Vec
 			}
 		}
 
-		F::MoveSim.RunTick(tStorage, true);
+		// Save the world vector before advancing, so final view-angle changes
+		// can be movement-corrected without changing the simulated path.
+		Vec3 vWorldMove = TrickstabWorldMove(flYaw, mv.m_flForwardMove, mv.m_flSideMove);
+		// Carry the per-step bhop jump in the unused z so the replay reproduces
+		// the exact jump the sim used (only when needed, never spam).
+		vWorldMove.z = TrickstabHopJump(tStorage) ? 1.f : 0.f;
+		vMovesOut.push_back(vWorldMove);
+		// The real command carries the AIM view angles (yaw and pitch toward the
+		// foe), not the steering yaw at pitch 0, and its forward/side are the
+		// world move reprojected onto that aim yaw. The engine's wish velocity
+		// depends on the view angles including pitch, so the tick must be fed
+		// those exact angles and that exact reprojected pair to match 1:1.
+		if (bPoseFoe)
+		{
+			const Vec3 vShoot = mv.m_vecAbsOrigin + pLocal->m_vecViewOffset();
+			const Vec3 vAimPos = vShoot.Clamp(vFoeK + vTMin, vFoeK + vTMax);
+			const Vec3 vAim = Math::CalcAngle(vShoot, vAimPos);
+			const auto vCmd = MeleeWorldToCommand(vAim.y, vWorldMove.x, vWorldMove.y);
+			mv.m_vecViewAngles = vAim;
+			mv.m_flForwardMove = vCmd[0];
+			mv.m_flSideMove = vCmd[1];
+		}
+		if (!TrickstabEngineStep(pLocal, tStorage, iSequence, i, true))
+			break;
 		if (bBreakHull)
 		{
 			if (bHullIn(mv.m_vecAbsOrigin, vFoeK))
@@ -282,26 +553,36 @@ static bool SimWalkTick(CTFPlayer* pLocal, CTFPlayer* pFoe, int iSide, const Vec
 		}
 	}
 
-	pLocal->SetAbsOrigin(pLocal->m_vecOrigin() = vLocalOrgSave);
+	TrickstabEngineEnd(pLocal);
+	pLocal->SetAbsOrigin(vLocalAbsSave);
+	pLocal->m_vecOrigin() = vLocalOrgSave;
 	if (bPoseFoe)
-		pFoe->SetAbsOrigin(pFoe->m_vecOrigin() = vFoeOrgSave);
+	{
+		pFoe->SetAbsOrigin(vFoeAbsSave);
+		pFoe->m_vecOrigin() = vFoeOrgSave;
+	}
 
 	vEndOut = mv.m_vecAbsOrigin;
 	vPathOut = tStorage.m_vPath;
-	return !tStorage.m_bFailed && int(vPathOut.size()) >= 2;
+	return !tStorage.m_bFailed && vPathOut.size() >= 2 && vMovesOut.size() + 1 == vPathOut.size();
 }
 
-static bool SimWalkGhost(CTFPlayer* pLocal, const Vec3& vGoal, int iTicks, std::vector<Vec3>& vPathOut, Vec3& vEndOut, Vec3& vLastDirOut)
+static bool SimWalkGhost(CTFPlayer* pLocal, const Vec3& vGoal, int iTicks, std::vector<Vec3>& vPathOut,
+	std::vector<Vec3>& vMovesOut, Vec3& vEndOut, Vec3& vLastDirOut)
 {
 	vPathOut.clear();
+	vMovesOut.clear();
 	vEndOut = {};
 	vLastDirOut = {};
 	if (!pLocal || iTicks <= 0)
 		return false;
 
 	MoveStorage tStorage = {};
-	if (!F::MoveSim.Initialize(pLocal, tStorage, false, false, false))
+	const int iSequence = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
+	if (!GetMeleePlanningState(pLocal, iSequence, tStorage)
+		&& !F::MoveSim.Initialize(pLocal, tStorage, false, false, false))
 		return false;
+	TrickstabSimHop(tStorage);
 
 	auto& mv = tStorage.m_MoveData;
 	Vec3 vHoldDir = { 1.f, 0.f, 0.f };
@@ -313,31 +594,51 @@ static bool SimWalkGhost(CTFPlayer* pLocal, const Vec3& vGoal, int iTicks, std::
 			vHoldDir = vInit * (1.f / flInitL);
 	}
 
+	if (!TrickstabEngineBegin(pLocal, iSequence))
+		return false;
 	for (int i = 0; i < iTicks; i++)
 	{
 		if (tStorage.m_bFailed)
 			break;
 
+		// Historical paths deliberately skip the extra RCS coast probe.
 		Vec3 vTo = vGoal - mv.m_vecAbsOrigin;
 		vTo.z = 0.f;
 		const float flL = vTo.Length2D();
-		const Vec3 vDir = (flL >= 1.f) ? (vTo * (1.f / flL)) : vHoldDir;
-		vHoldDir = vDir;
-		vLastDirOut = vDir;
+		const Vec3 vDir = (flL >= 1.f) ? (vTo * (1.f / flL)) : Vec3{};
+		if (flL >= 1.f)
+			vHoldDir = vDir;
+		vLastDirOut = vHoldDir;
 
-		const float flYaw = atan2f(vDir.y, vDir.x) * TRICKSTAB_RAD2DEG;
+		const float flYaw = flL >= 1.f ? atan2f(vDir.y, vDir.x) * TRICKSTAB_RAD2DEG : tStorage.m_flViewYaw;
 		tStorage.m_flViewYaw = flYaw;
 		mv.m_vecViewAngles = { 0.f, flYaw, 0.f };
-		mv.m_flForwardMove = TRICKSTAB_MOVE_SPEED;
+		mv.m_flForwardMove = flL >= 1.f ? TRICKSTAB_MOVE_SPEED : 0.f;
 		mv.m_flSideMove = 0.f;
 		mv.m_flUpMove = 0.f;
 
-		F::MoveSim.RunTick(tStorage, true);
+		Vec3 vWorldH = TrickstabWorldMove(flYaw, mv.m_flForwardMove, mv.m_flSideMove);
+		vWorldH.z = TrickstabHopJump(tStorage) ? 1.f : 0.f;
+		vMovesOut.push_back(vWorldH);
+		if (!TrickstabEngineStep(pLocal, tStorage, iSequence, i, true))
+			break;
 	}
 
+	TrickstabEngineEnd(pLocal);
 	vEndOut = mv.m_vecAbsOrigin;
 	vPathOut = tStorage.m_vPath;
-	return !tStorage.m_bFailed && int(vPathOut.size()) >= 2;
+	return !tStorage.m_bFailed && vPathOut.size() >= 2 && vMovesOut.size() + 1 == vPathOut.size();
+}
+
+// Minimum 2D speed along a per-tick path (HU/s), derived from position deltas.
+// Used to reject a stab side that kills momentum (sharp turn) in favour of one
+// that preserves velocity, without plumbing velocity through every sim function.
+static float TrickstabPathMinSpeed(const std::vector<Vec3>& vPath)
+{
+	float flMin = 1e9f;
+	for (size_t k = 1; k < vPath.size(); k++)
+		flMin = std::min(flMin, (vPath[k] - vPath[k - 1]).To2D().Length2D() / TICK_INTERVAL);
+	return (flMin >= 1e9f) ? 0.f : flMin;
 }
 
 bool CAutoTrickstab::SimDir(CTFPlayer* pLocal, float flYawDeg, int iTicks, const Vec3& vLeadPos, const Vec3& vOMin, const Vec3& vOMax, const Vec3& vTMin, const Vec3& vTMax, DirResult_t& tOut)
@@ -350,6 +651,7 @@ bool CAutoTrickstab::SimDir(CTFPlayer* pLocal, float flYawDeg, int iTicks, const
 	MoveStorage tStorage = {};
 	if (!F::MoveSim.Initialize(pLocal, tStorage, false, false, false))
 		return false;
+	TrickstabSimHop(tStorage);
 
 	auto& mv = tStorage.m_MoveData;
 	tStorage.m_flViewYaw = flYawDeg;
@@ -387,6 +689,7 @@ bool CAutoTrickstab::ResolveNeutral(CTFPlayer* pLocal, int iTicks, Vec3& vOut)
 	MoveStorage tStorage = {};
 	if (!F::MoveSim.Initialize(pLocal, tStorage, false, false, false))
 		return false;
+	TrickstabSimHop(tStorage);
 
 	auto& mv = tStorage.m_MoveData;
 	mv.m_flForwardMove = 0.f;
@@ -416,7 +719,7 @@ float CAutoTrickstab::Wishdir(const Vec3& vResolved, const Vec3& vMyPos, const V
 	return atan2f(vR.y, vR.x) * TRICKSTAB_RAD2DEG;
 }
 
-bool CAutoTrickstab::StabAt(const Vec3& vSimEye, const Vec3& vFoePos, float flFoeYaw, float flFoeDeltaYaw, float flRange, const Vec3& vSwingMins, const Vec3& vSwingMaxs, CTFPlayer* pLocal, CTFPlayer* pTarget)
+bool CAutoTrickstab::StabAt(const Vec3& vSimEye, const Vec3& vFoePos, float flFoeYaw, float flFoeDeltaYaw, float flRange, const Vec3& vSwingMins, const Vec3& vSwingMaxs, CTFPlayer* pLocal, CTFPlayer* pTarget, Vec3* pvAimOut)
 {
 	const Vec3 vLocalCenter = vSimEye - pLocal->m_vecViewOffset() + (pLocal->m_vecMins() + pLocal->m_vecMaxs()) * 0.5f;
 	const Vec3 vTargetCenter = vFoePos + (pTarget->m_vecMins() + pTarget->m_vecMaxs()) * 0.5f;
@@ -432,11 +735,12 @@ bool CAutoTrickstab::StabAt(const Vec3& vSimEye, const Vec3& vFoePos, float flFo
 	const Vec3 vBoxMaxs = vFoePos + pTarget->m_vecMaxs();
 	const Vec3 vEpsilon = { 0.03125f, 0.03125f, 0.03125f };
 	const Vec3 vClosestExp = vSimEye.Clamp(vBoxMins - vSwingMaxs + vEpsilon, vBoxMaxs - vSwingMins - vEpsilon);
-	if ((vSimEye - vClosestExp).Length() > flRange)
+	if ((vSimEye - vClosestExp).Length() >= (flRange - 2.f))
 		return false;
 
 	const Vec3 vClosestBody = vSimEye.Clamp(vBoxMins, vBoxMaxs);
-	const Vec3 vAimPoints[3] = { vTargetCenter, vClosestBody, vClosestExp };
+	const Vec3 vOriginalAbsOrigin = pTarget->GetAbsOrigin();
+	pTarget->SetAbsOrigin(vFoePos);
 
 	auto fTestAim = [&](const Vec3& vAimPos) -> bool
 	{
@@ -468,30 +772,22 @@ bool CAutoTrickstab::StabAt(const Vec3& vSimEye, const Vec3& vFoePos, float flFo
 				return false;
 		}
 
-		Vec3 vForward;
-		Math::AngleVectors(vAimAng, &vForward);
-		const Vec3 vTraceEnd = vSimEye + vForward * flRange;
-
-		CTraceFilterHitscan filter(pLocal);
-		CGameTrace trace = {};
-		SDK::TraceHull(vSimEye, vTraceEnd, {}, {}, MASK_SOLID, &filter, &trace);
-		if (trace.fraction < 1.f && trace.m_pEnt != pTarget)
-		{
-			SDK::TraceHull(vSimEye, vTraceEnd, vSwingMins, vSwingMaxs, MASK_SOLID, &filter, &trace);
-			if (trace.fraction < 1.f && trace.m_pEnt != pTarget)
-				return false;
-		}
-		return true;
+		// The game's own DoSwingTrace (vtable 460, per Rijin) on the posed sim
+		// player: 100% fidelity hit check at the closest AABB aim point.
+		const bool bHit = MeleeGameSwingTrace(H::Entities.GetWeapon(), pLocal, pTarget, vSimEye, vAimAng, flRange, false);
+		if (bHit && pvAimOut)
+			*pvAimOut = vAimAng;
+		return bHit;
 	};
 
-	const bool bCenterClose = (vSimEye - vClosestBody).Length() <= flRange;
-	if (bCenterClose && fTestAim(vAimPoints[0]))
-		return true;
-	if (vClosestBody != vTargetCenter && (vSimEye - vClosestBody).Length() <= flRange && fTestAim(vAimPoints[1]))
-		return true;
-	if (vClosestExp != vClosestBody && fTestAim(vAimPoints[2]))
-		return true;
-	return false;
+	// Strict < with a 2hu margin (matches the swing-trace distance check): a graze
+	// exactly at max range is a coin flip the server often rejects, so refuse it.
+	const float flRangeCut = flRange - 2.f;
+	// Aim EXCLUSIVELY at the closest point on the foe's absolute AABB (full x/y/z):
+	// the shortest, most reliable melee aim point. No center / expanded fallbacks.
+	const bool bHit = (vSimEye - vClosestBody).Length() < flRangeCut && fTestAim(vClosestBody);
+	pTarget->SetAbsOrigin(vOriginalAbsOrigin);
+	return bHit;
 }
 
 static bool TrickstabSegBlocked(const Vec3& vA, const Vec3& vB, const Vec3& vMin, const Vec3& vMax)
@@ -538,7 +834,8 @@ static float TrickstabBehind(const Vec3& vHitPos, const Vec3& vHitFoe, float flF
 
 float CAutoTrickstab::ScorePath(CTFPlayer* pLocal, CTFPlayer* pTarget, const std::vector<Vec3>& vPath, const std::vector<Vec3>& vFoePath,
 	const Vec3& vLeadPos, const Vec3& vLeadEye, float flFoeYaw, float flFoeDeltaYaw, float flRange, const Vec3& vSwingMins, const Vec3& vSwingMaxs,
-	Vec3& vHitPosOut, Vec3& vHitEyeOut, Vec3& vHitFoeOut, int& iHitTickOut, int& iHitCountOut, std::vector<char>& vHitsOut)
+	Vec3& vHitPosOut, Vec3& vHitEyeOut, Vec3& vHitFoeOut, int& iHitTickOut, int& iHitCountOut, std::vector<char>& vHitsOut,
+	const std::vector<float>* pvFoeYawPath, float* pflHitYawOut)
 {
 	float flBest = -1.f;
 	vHitPosOut = {};
@@ -549,26 +846,124 @@ float CAutoTrickstab::ScorePath(CTFPlayer* pLocal, CTFPlayer* pTarget, const std
 	vHitsOut.assign(vPath.size(), 0);
 	const Vec3 vLocalEye = pLocal->m_vecViewOffset();
 
-	for (size_t k = 0; k < vPath.size(); k++)
+	// Foe yaw at sim tick j: live paths carry a per-tick yaw walk (the bot keeps
+	// turning through the warp); ghost paths resolve at their record tick, so the
+	// yaw stays the record's. Beyond the path, extrapolate the last yaw step.
+	const auto fnYawAt = [&](size_t j) -> float {
+		if (pvFoeYawPath && !pvFoeYawPath->empty())
+		{
+			const auto& vY = *pvFoeYawPath;
+			if (j < vY.size())
+				return vY[j];
+			if (vY.size() >= 2)
+				return vY.back() + (vY.back() - vY[vY.size() - 2]) * float(j - (vY.size() - 1));
+			return vY.back();
+		}
+		return flFoeYaw;
+	};
+
+	// The press rides the command that plants step k, and the server runs
+	// ProcessMovement before ItemPostFrame on that command - so the knife
+	// traces from the POST-move eye path[k+1], never from path[k]. Verifying
+	// at path[k] made every arrival one tick (~4.8 HU at 320 HU/s) behind the
+	// trace, which is the whiff. The foe is taken at the same tick so the two
+	// stay in phase.
+	for (size_t k = 0; k + 1 < vPath.size(); k++)
 	{
-		const Vec3 vEye = vPath[k] + vLocalEye;
-		const Vec3 vFoe = (k < vFoePath.size()) ? vFoePath[k] : vPath[k];
-		if (!StabAt(vEye, vFoe, flFoeYaw, flFoeDeltaYaw, flRange, vSwingMins, vSwingMaxs, pLocal, pTarget))
+		const Vec3 vArr = vPath[k + 1];
+		const Vec3 vEye = vArr + vLocalEye;
+		const Vec3 vFoe = (k + 1 < vFoePath.size()) ? vFoePath[k + 1] : vArr;
+		const float flYawK = fnYawAt(k + 1);
+		if (!StabAt(vEye, vFoe, flYawK, flFoeDeltaYaw, flRange, vSwingMins, vSwingMaxs, pLocal, pTarget))
 			continue;
-		if (TrickstabBehind(vPath[k], vFoe, flFoeYaw) < 0.5f)
+		// Lua gate: every hittable tick must be solidly behind (>= MIN_BEHIND),
+		// not merely legal (>0) - graze ticks at the arc boundary are coin flips.
+		if (TrickstabBehind(vArr, vFoe, flYawK) < TRICKSTAB_MIN_BEHIND)
+			continue;
+		vHitsOut[k] = 1;
+	}
+
+	// Arrival is the end of the first run of TRICKSTAB_MIN_HITTABLE_TICKS
+	// consecutive hittable steps, so being a tick early or late still lands on
+	// a verified-hittable step instead of on a lone graze. The KNIFE backstab is
+	// INSTANT (CTFKnife::PrimaryAttack -> DoSwingTrace + Smack, m_flSmackTime=-1;
+	// Rijin skips swing prediction for knife). So the damage tick IS the arrival
+	// tick: no smack chase, 1:1 fidelity with what executes. Other melee keep their
+	// real smack delay (body hits). The 20-attempt unit-test variance is noise, not
+	// a reason to model a delay that does not exist for backstabs.
+	const auto pWeaponS = H::Entities.GetWeapon();
+	const bool bKnifeS = pWeaponS && pWeaponS->GetWeaponID() == TF_WEAPON_KNIFE;
+	const int iSmackTicks = bKnifeS ? 0 : (pWeaponS ? std::max(2, int(ceilf(pWeaponS->GetSmackDelay() / TICK_INTERVAL)) + 1) : 13);
+	const float flChaseStep = SDK::MaxSpeed(pLocal) * TICK_INTERVAL;
+	const float flHx = pLocal->m_vecMaxs().x + pTarget->m_vecMaxs().x;
+	auto fnFoeAt = [&](size_t iIdx) -> Vec3 {
+		if (iIdx < vFoePath.size())
+			return vFoePath[iIdx];
+		if (vFoePath.size() >= 2)
+		{
+			const Vec3 vD = vFoePath.back() - vFoePath[vFoePath.size() - 2];
+			return vFoePath.back() + vD * float(iIdx - (vFoePath.size() - 1));
+		}
+		return vFoePath.empty() ? Vec3{} : vFoePath.back();
+	};
+
+	int iRunStart = -1;
+	for (size_t k = 0; k + 1 < vPath.size(); k++)
+	{
+		if (!vHitsOut[k])
+		{
+			iRunStart = -1;
+			continue;
+		}
+		if (iRunStart < 0)
+			iRunStart = int(k);
+		if (int(k) - iRunStart + 1 < TRICKSTAB_MIN_HITTABLE_TICKS)
 			continue;
 
-		vHitsOut[k] = 1;
-		iHitCountOut = 1;
-		const float flSpyYaw = TrickstabYaw(vEye, vLeadEye);
-		const float flYawDiff = fabsf(TrickstabNorm(flSpyYaw - flFoeYaw));
+		const Vec3 vArr = vPath[k + 1];
+		const Vec3 vArrEye = vArr + vLocalEye;
+		const Vec3 vFoe = (k + 1 < vFoePath.size()) ? vFoePath[k + 1] : vArr;
+		const float flYawArr = fnYawAt(k + 1);
+		const float flYawSmack = fnYawAt(k + 1 + size_t(iSmackTicks));
+		const float flBackRad = (flYawSmack + 180.f) * TRICKSTAB_DEG2RAD;
+		const Vec3 vBackDir = { cosf(flBackRad), sinf(flBackRad), 0.f };
+
+		// Chase the foe's back through the smack delay (mirrors the bonus-window
+		// movement), then require the exact stab check to still pass there.
+		Vec3 vPlayerS = vArr;
+		for (int t = 1; t <= iSmackTicks; t++)
+		{
+			const Vec3 vBackPt = fnFoeAt(k + 1 + t) + vBackDir * flHx;
+			Vec3 vTo = (vBackPt - vPlayerS).To2D();
+			const float d = vTo.Normalize2D();
+			if (d > 0.001f)
+				vPlayerS += vTo * std::min(flChaseStep, d);
+		}
+		if (!StabAt(vPlayerS + vLocalEye, fnFoeAt(k + 1 + iSmackTicks), flYawSmack, flFoeDeltaYaw,
+			flRange, vSwingMins, vSwingMaxs, pLocal, pTarget))
+			continue; // the foe voids the stab during the smack; keep searching
+		// Require the behind margin at the DAMAGE tick too, not just arrival: the foe
+		// keeps moving through the smack delay, so a stab solid at arrival can rotate
+		// out of the back arc by the time the knife lands. 1:1 with when damage resolves.
+		if (TrickstabBehind(vPlayerS, fnFoeAt(k + 1 + iSmackTicks), flYawSmack) < TRICKSTAB_MIN_BEHIND)
+			continue;
+
+		const float flSpyYaw = TrickstabYaw(vArrEye, vLeadEye);
+		const float flYawDiff = fabsf(TrickstabNorm(flSpyYaw - flYawArr));
 		const float flYawComp = std::max(0.f, 1.f - flYawDiff / 90.f);
-		const float flDistComp = std::max(0.f, 1.f - (vPath[k] - vFoe).Length() / TRICKSTAB_SCORE_DIST);
+		const float flDistComp = std::max(0.f, 1.f - (vArr - vFoe).Length() / TRICKSTAB_SCORE_DIST);
 		flBest = TRICKSTAB_YAW_W * flYawComp + TRICKSTAB_DIST_W * flDistComp;
-		vHitPosOut = vPath[k];
-		vHitEyeOut = vEye;
+		vHitPosOut = vArr;
+		vHitEyeOut = vArrEye;
 		vHitFoeOut = vFoe;
+		// Minimal ticks: take the FIRST run that survives the full smack-time chase
+		// above (confidence guaranteed by that re-check + the behind/range margins).
+		// Runs that the moving foe voids during the smack are skipped via `continue`,
+		// so we only spend the extra ticks actually needed to guarantee the hit.
 		iHitTickOut = int(k);
+		iHitCountOut = int(k) - iRunStart + 1;
+		if (pflHitYawOut)
+			*pflHitYawOut = flYawArr;
 		break;
 	}
 	return flBest;
@@ -605,9 +1000,42 @@ void CAutoTrickstab::PlantStrafeOnly(CTFPlayer* pLocal, CUserCmd* pCmd, const Ve
 		F::Misc.AutoStrafe(pLocal, pCmd);
 }
 
+bool CAutoTrickstab::IsFacingAbort() const
+{
+	if (!m_bCommitting || m_iCommitTarget < 0)
+		return false;
+	auto pCliEnt = I::ClientEntityList ? I::ClientEntityList->GetClientEntity(m_iCommitTarget) : nullptr;
+	if (!pCliEnt)
+		return false;
+	auto pFoeLive = pCliEnt->As<CBaseEntity>();
+	if (!pFoeLive)
+		return false;
+	// Re-verify the ARRIVAL against live foe facing, not our transient
+	// position: mid-path cone crossings are planned transit through positions
+	// the server never observes (choked until release). Abort only if the foe
+	// actually turned, so the committed arrival itself stopped being a
+	// backstab. Checking live position instead kills every orbit plan, since
+	// every orbit curves through the frontal cone on its way behind.
+	const float flLiveYaw = H::Entities.GetEyeAngles(m_iCommitTarget).y;
+	Vec3 vFoeLiveF = {};
+	Math::AngleVectors({ 0.f, flLiveYaw, 0.f }, &vFoeLiveF);
+	vFoeLiveF.Normalize2D();
+	Vec3 vArrDir = m_vCommitDir - pFoeLive->m_vecOrigin();
+	vArrDir.z = 0.f;
+	const float flArrLen = vArrDir.Length2D();
+	if (flArrLen < 1.f)
+		return false;
+	const float flFaceDot = (vArrDir * (1.f / flArrLen)).Dot(vFoeLiveF);
+	const float flLim = m_bCommitOld ? 0.7f : 0.3f;
+	return flFaceDot > flLim;
+}
+
 void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 {
 	PERF_SCOPE("Melee.AutoTrickstab");
+	m_iPlanCommandSequence = 0;
+	const auto tPlanStart = std::chrono::steady_clock::now();
+	MeleePreview::Trickstab.clear();
 	m_bHasBest = false;
 	m_bBestHittable = false;
 	m_iTotalPoints = 0;
@@ -619,13 +1047,15 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 		|| F::AntiCheatCompatibility.Active())
 	{
 		m_bCommitting = false;
+		m_bWarpDirect = false;
+		m_iCommitTarget = -1;
 		m_iCommitLeft = 0;
 		m_iBonusLeft = 0;
 		return;
 	}
 
-	static int s_iCommitEnt = -1;
 	static std::vector<Vec3> s_vCommitPath;
+	static std::vector<Vec3> s_vCommitMoves;
 	static int s_iCommitLen = 0;
 	static bool s_bCommitOld = false;
 	static Vec3 s_vCommitFoe = {};
@@ -643,6 +1073,19 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 			continue;
 		vCands.push_back(pEnemy);
 	}
+	auto fnLogSearch = [&](const char* szReason)
+	{
+		static float flLastLog = -1.f;
+		const float flNow = I::GlobalVars->realtime;
+		if (flLastLog >= 0.f && flNow >= flLastLog && flNow - flLastLog < 1.f)
+			return;
+		flLastLog = flNow;
+		g_CombatTelemetry.LogEvent("TRICKSTAB_SEARCH", std::format(
+			"{{\"seq\":{},\"reason\":\"{}\",\"candidates\":{},\"points\":{},\"bestTicks\":{},\"bank\":{},\"choked\":{}}}",
+			I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1,
+			szReason, vCands.size(), m_iTotalPoints, m_iMinTicks,
+			F::Ticks.m_iShiftedTicks, I::ClientState->chokedcommands));
+	};
 
 	const Vec3 vMyPos0 = pLocal->m_vecOrigin();
 	std::sort(vCands.begin(), vCands.end(), [&](CTFPlayer* a, CTFPlayer* b)
@@ -654,36 +1097,143 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 	while (!vCands.empty() && vMyPos0.DistToSqr(vCands.back()->m_vecOrigin()) > TRICKSTAB_ACQUIRE_RANGE * TRICKSTAB_ACQUIRE_RANGE)
 		vCands.pop_back();
 
-	auto fnCancelCommit = [&]()
+	auto fnCancelCommit = [&](const char* szReason)
 	{
+		const bool bWasCommitting = m_bCommitting;
+		const int iAbortTarget = m_iCommitTarget;
+		g_CombatTelemetry.LogEvent("TRICKSTAB_ABORT", std::format(
+			"{{\"seq\":{},\"ent\":{},\"left\":{},\"reason\":\"{}\"}}",
+			I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1,
+			m_iCommitTarget, m_iCommitLeft, szReason));
 		m_bCommitting = false;
+		m_bWarpDirect = false;
 		m_bCommitOld = false;
+		m_iPlanCommandSequence = 0;
 		m_iCommitLeft = 0;
 		m_iBonusLeft = 0;
-		s_iCommitEnt = -1;
+		m_iCommitTarget = -1;
+		m_bCommitPressed = false;
 		s_vCommitPath.clear();
+		s_vCommitMoves.clear();
 		s_bCommitOld = false;
 		F::Ticks.m_bWarp = false;
+		F::Ticks.m_eWarpOwner = EWarpOwner::None;
 		F::Ticks.m_iShiftedGoal = F::Ticks.m_iShiftedTicks;
+		// A released commit holds recharge like any other warp release; a
+		// pre-claim cancel never banked anything, so it holds nothing.
+		// If our swing is still in flight, hold position through its smack
+		// instead of releasing to normal movement: an abort-tick press that
+		// drifts during the smack window resolves at air. No swing in
+		// flight means nothing to protect, so no hold.
+		if (bWasCommitting)
+		{
+			F::Ticks.HoldRecharge(7, m_iClaimTick);
+			// One side owns one commit. Remember where it died so the next
+			// claim for the same target can't flip sides inside the window.
+			m_iLastAbortTick = I::GlobalVars->tickcount;
+			m_iLastAbortTarget = iAbortTarget;
+			m_iLastAbortSide = m_iCommitSide;
+			if (pWeapon && pWeapon->m_flSmackTime() >= 0.f)
+				m_iBonusLeft = std::max(3, int(ceilf(pWeapon->GetSmackDelay() / TICK_INTERVAL)) + 1);
+		}
+		m_iDivergeTicks = 0;
+	};
+	auto fnPlantPlan = [&](int iStep)
+	{
+		// Tick-skip sync. If the pre-move origin (Createmove:170, before our
+		// own prediction touches this command) is already sitting on the NEXT
+		// plan point, a warp tick was skipped or double-stepped and the plan is
+		// one step behind reality. Advance so the press rides the command that
+		// actually reaches the verified arrival instead of firing a tick late.
+		if (I::GlobalVars && m_iPreMoveTick == I::GlobalVars->tickcount
+			&& iStep + 1 < int(s_vCommitPath.size()) && iStep >= 0)
+		{
+			const float d0 = (m_vPreMoveOrigin - s_vCommitPath[size_t(iStep)]).Length2D();
+			const float d1 = (m_vPreMoveOrigin - s_vCommitPath[size_t(iStep) + 1]).Length2D();
+			if (d1 < TRICKSTAB_SYNC_TOL && d1 < d0)
+			{
+				iStep += 1;
+				if (m_iCommitLeft > 0)
+					m_iCommitLeft--;
+			}
+		}
+
+		if (iStep < 0 || iStep >= int(s_vCommitMoves.size()))
+		{
+			pCmd->forwardmove = pCmd->sidemove = 0.f;
+			pCmd->buttons &= ~(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
+			if (g_CombatTelemetry.IsCapturing())
+				g_CombatTelemetry.LogEvent("TRICKSTAB_PLAN_EXHAUSTED", std::format(
+					"{{\"step\":{},\"size\":{}}}", iStep, s_vCommitMoves.size()));
+			return;
+		}
+
+		const Vec3& vMove = s_vCommitMoves[size_t(iStep)];
+		m_iPlanCommandSequence = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
+		m_vPlanCommandMove = vMove;
+		m_vPlanCommandBefore = size_t(iStep) < s_vCommitPath.size() ? s_vCommitPath[size_t(iStep)] : Vec3{};
+		m_vPlanCommandAfter = size_t(iStep + 1) < s_vCommitPath.size() ? s_vCommitPath[size_t(iStep + 1)] : m_vPlanCommandBefore;
+		const float flMoveLength = vMove.Length2D();
+		if (flMoveLength >= 1.f)
+			s_vLastDir = vMove * (1.f / flMoveLength);
+		TrickstabPlantRecorded(pCmd, vMove, vMove.z > 0.5f, m_bCommitDuck);
+		// Execution honesty: the replay must track the plan ~1:1 (median
+		// drift is ~0.3 HU). If the game stops following the sim (stairs the
+		// sim climbed but the game didn't, a wall the sim slipped), the
+		// arrival geometry is void - abort the swing instead of burning it
+		// at air. The counter needs two consecutive ticks: single-tick
+		// spikes happen on any healthy plan.
+		{
+			const Vec3 vNow = pLocal->m_vecOrigin();
+			const Vec3 vPlanned = size_t(iStep) < s_vCommitPath.size() ? s_vCommitPath[size_t(iStep)] : vNow;
+			if ((vNow - vPlanned).Length() > TRICKSTAB_DIVERGE_ABORT)
+			{
+				if (++m_iDivergeTicks >= 2)
+				{
+					fnCancelCommit("diverged");
+					return;
+				}
+			}
+			else
+				m_iDivergeTicks = 0;
+		}
+		if (g_CombatTelemetry.IsCapturing())
+		{
+			const Vec3 vNow = pLocal->m_vecOrigin();
+			const Vec3 vAbs = pLocal->GetAbsOrigin();
+			const Vec3 vPlanned = size_t(iStep) < s_vCommitPath.size() ? s_vCommitPath[size_t(iStep)] : vNow;
+			const Vec3 vPlannedAfter = size_t(iStep + 1) < s_vCommitPath.size() ? s_vCommitPath[size_t(iStep + 1)] : vPlanned;
+			const int iSequence = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
+			g_CombatTelemetry.LogEvent("TRICKSTAB_PLAN_STEP", std::format(
+				"{{\"seq\":{},\"step\":{},\"move\":[{:.2f},{:.2f}],\"planned\":[{:.2f},{:.2f},{:.2f}],\"plannedAfter\":[{:.2f},{:.2f},{:.2f}],\"actual\":[{:.2f},{:.2f},{:.2f}],\"abs\":[{:.2f},{:.2f},{:.2f}],\"eyeZ\":{:.2f},\"ducked\":{},\"ducking\":{},\"btn\":{},\"forward\":{:.2f},\"side\":{:.2f},\"yaw\":{:.2f}}}",
+				iSequence, iStep, vMove.x, vMove.y, vPlanned.x, vPlanned.y, vPlanned.z,
+				vPlannedAfter.x, vPlannedAfter.y, vPlannedAfter.z,
+				vNow.x, vNow.y, vNow.z, vAbs.x, vAbs.y, vAbs.z, pLocal->m_vecViewOffset().z,
+				pLocal->m_bDucked() ? 1 : 0, pLocal->m_bDucking() ? 1 : 0, pCmd->buttons,
+				pCmd->forwardmove, pCmd->sidemove, pCmd->viewangles.y));
+		}
 	};
 
 	CTFPlayer* pExec = nullptr;
-	if ((m_bCommitting || m_iBonusLeft > 0) && s_iCommitEnt >= 0)
+	if ((m_bCommitting || m_iBonusLeft > 0) && m_iCommitTarget >= 0)
 	{
-		if (auto pE = I::ClientEntityList->GetClientEntity(s_iCommitEnt))
+		if (auto pE = I::ClientEntityList->GetClientEntity(m_iCommitTarget))
 		{
 			if (auto pC = pE->As<CTFPlayer>(); pC && !pC->IsDormant() && pC->IsAlive())
 				pExec = pC;
 		}
 		if (!pExec)
-			fnCancelCommit();
+			fnCancelCommit("target_lost");
 	}
 	if (!pExec && !vCands.empty())
 		pExec = vCands.front();
 	if (!pExec)
 	{
-		s_iCommitEnt = -1;
+		if (!m_bCommitting)
+			fnLogSearch("no_target");
+		m_iCommitTarget = -1;
 		s_vCommitPath.clear();
+		s_vCommitMoves.clear();
 		s_bCommitOld = false;
 		return;
 	}
@@ -705,7 +1255,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 	if (fnHasRazorback(pExec))
 	{
 		if (m_bCommitting)
-			fnCancelCommit();
+			fnCancelCommit("razorback");
 		return;
 	}
 
@@ -713,21 +1263,33 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 	Vec3 vLeadEyeX = vLeadX + pExec->m_vecViewOffset();
 	Vec3 vFoeVelX = pExec->m_vecVelocity();
 	float flFoeYawX = H::Entities.GetEyeAngles(pExec->entindex()).y;
+	float flFoeDeltaX = H::Entities.GetDeltaAngles(pExec->entindex()).y;
+	float flLeadTX = 0.f;
 	if (auto* pRecX = F::Backtrack.GetFirstValidRecord(pExec); pRecX && !pRecX->m_bInvalid)
 	{
 		vLeadX = pRecX->m_vOrigin;
 		vLeadEyeX = pRecX->m_bHasAngles ? pRecX->m_vEyePos : (pRecX->m_vOrigin + pExec->m_vecViewOffset());
 		vFoeVelX = pRecX->m_vVelocity;
 		if (pRecX->m_bHasAngles)
+		{
 			flFoeYawX = pRecX->m_vEyeAngles.y;
+			flFoeDeltaX = pRecX->m_vDeltaAngles.y;
+		}
+		// Lead to the EXACT command tick: the gap covers latency + interp + choke.
+		// Latency alone is ~0 on a local server and left the foe a full interp
+		// behind where the server resolves the attack. During our warp the foe
+		// stays at its natural position: freeze at the claim tick.
+		const int iFoeTickX = (m_bCommitting && m_iClaimCmdTick > 0) ? std::min(pCmd->tick_count, m_iClaimCmdTick) : pCmd->tick_count;
+		flLeadTX = std::clamp(TICKS_TO_TIME(iFoeTickX - pRecX->m_nTick), 0.f, 0.25f);
 	}
-	if (auto pNetChanX = I::EngineClient->GetNetChannelInfo())
+	else if (auto pNetChanX = I::EngineClient->GetNetChannelInfo())
 	{
-		const float flLeadTX = (std::max(pNetChanX->GetLatency(FLOW_OUTGOING), 0.f) + std::max(pNetChanX->GetLatency(FLOW_INCOMING), 0.f)) * 0.5f
+		flLeadTX = (std::max(pNetChanX->GetLatency(FLOW_OUTGOING), 0.f) + std::max(pNetChanX->GetLatency(FLOW_INCOMING), 0.f)) * 0.5f
 			+ H::Entities.GetChoke(pExec->entindex()) * TICK_INTERVAL;
-		vLeadX = vLeadX + vFoeVelX * flLeadTX;
-		vLeadEyeX = vLeadEyeX + vFoeVelX * flLeadTX;
 	}
+	vLeadX = vLeadX + vFoeVelX * flLeadTX;
+	vLeadEyeX = vLeadEyeX + vFoeVelX * flLeadTX;
+	flFoeYawX += flFoeDeltaX * (flLeadTX / TICK_INTERVAL);
 
 	const int iBank = F::Ticks.m_iShiftedTicks;
 	const int iDrain = std::max(I::ClientState->chokedcommands - F::Ticks.m_iShiftedTicks, 0);
@@ -752,9 +1314,24 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 		m_iCommitAge++;
 		if (!F::Ticks.m_bWarp || m_iCommitAge > 90)
 		{
+			g_CombatTelemetry.LogEvent("TRICKSTAB_COMMIT_END", std::format(
+				"{{\"seq\":{},\"ent\":{},\"left\":{},\"age\":{},\"warp\":{}}}",
+				I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1,
+				m_iCommitTarget, m_iCommitLeft, m_iCommitAge, F::Ticks.m_bWarp ? 1 : 0));
 			m_bCommitting = false;
+			m_bWarpDirect = false;
 			m_iCommitLeft = 0;
-			m_iBonusLeft = 3;
+			// Hold through the smack resolution, not just 3 ticks: the swing
+			// lands ~0.4s after the press and any drift before it resolves
+			// voids a graze exactly like moving mid-plan would.
+			m_iBonusLeft = std::max(3, pWeapon ? std::max(int(ceilf(pWeapon->GetSmackDelay() / TICK_INTERVAL)), 1) + 1 : 3);
+			F::Ticks.HoldRecharge(7, m_iClaimTick);
+			// Same side ownership as an abort: the next claim for this
+			// target may continue the side, not flip it.
+			m_iLastAbortTick = I::GlobalVars->tickcount;
+			m_iLastAbortTarget = m_iCommitTarget;
+			m_iLastAbortSide = m_iCommitSide;
+			m_iDivergeTicks = 0;
 		}
 		else if (m_iCommitLeft > 0)
 			m_iCommitLeft--;
@@ -769,8 +1346,22 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 		vBack.z = 0.f;
 		if (vBack.Length2D() >= 1.f)
 			s_vLastDir = vBack * (1.f / vBack.Length2D());
-		PlantMoves(pLocal, pCmd, s_vLastDir);
+		const auto vMove = MeleeWorldToCommand(pCmd->viewangles.y, s_vLastDir.x * TRICKSTAB_MOVE_SPEED, s_vLastDir.y * TRICKSTAB_MOVE_SPEED);
+		// Movement only: AutoJump owns the bhop jump through the hold window, so
+		// momentum carries through the smack without us clobbering the edge.
+		SetCommandMovementOnly(pCmd, { vMove[0], vMove[1] });
+		// Hold window replays the latched duck stance: a duck flip here changes
+		// speed and eye height while the swing resolves.
+		if (m_bCommitDuck)
+			pCmd->buttons |= IN_DUCK;
+		else
+			pCmd->buttons &= ~IN_DUCK;
 		m_iBonusLeft--;
+		// The commit spends one swing; the latch holds through this window so
+		// no redundant impulse fires once the plan has ended, then clears so the
+		// next commit starts clean.
+		if (m_iBonusLeft <= 0)
+			m_bCommitPressed = false;
 	}
 
 	const int iTicks = std::max(iBank, TRICKSTAB_PLAN_FLOOR);
@@ -780,25 +1371,30 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 	int iBestTickG = INT_MAX;
 	bool bMargG = false;
 	bool bOldG = false;
+	bool bStraightG = false;
+	// Winning side this tick: orbit left -1 / center 0 / orbit right +1, straight
+	// warp buckets as forward 0. Latched at claim; aborts remember it.
+	int iSideG = 0;
 	Vec3 vBestHitPosG = {}, vBestHitEyeG = {}, vBestHitFoeG = {}, vBestDestG = {};
 	std::vector<Vec3> vAssistPathL, vAssistPathR;
 	float flAssistAngL = -2.f, flAssistAngR = -2.f;
+	// Optimal point (the verified stab position) per side: left / right.
+	Vec3 vAssistHitL = {}, vAssistHitR = {};
+	bool bAssistHitL = false, bAssistHitR = false;
 	Vec3 vLeadB = {}, vLeadEyeB = {};
 	Vec3 vCornersB[4] = {};
 	float flFoeYawB = 0.f;
 	float flFoeDeltaB = 0.f;
 	int iBestMinTG = -1;
 	std::vector<Vec3> vBestPathG;
+	std::vector<Vec3> vBestMovesG;
 
 	if (m_bCommitting)
 	{
 		if (Vars::Aimbot::Melee::TrickstabDraw.Value && s_vCommitPath.size() >= 2)
 		{
-			const float flUntilTC = I::GlobalVars->curtime + TICK_INTERVAL;
-			for (size_t k = 0; k + 1 < s_vCommitPath.size(); k++)
-				G::LineStorage.emplace_back(std::pair<Vec3, Vec3>(s_vCommitPath[k], s_vCommitPath[k + 1]), flUntilTC, Color_t(0, 255, 0), true);
-			const Vec3 vMarkC = s_vCommitPath.back();
-			G::LineStorage.emplace_back(std::pair<Vec3, Vec3>(vMarkC, vMarkC + Vec3(0, 0, 8)), flUntilTC, Color_t(0, 255, 0), true);
+			MeleePreview::AddPath(MeleePreview::Trickstab, s_vCommitPath,
+				I::GlobalVars->realtime + TICK_INTERVAL, Vars::Aimbot::Melee::TrickstabPathColor.Value);
 		}
 	}
 	else
@@ -832,6 +1428,12 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 					}
 				}
 			}
+			// NO prediction: the attack rewinds tick_count to this record's tick
+			// (backtrack), so the server resolves the foe at EXACTLY this record
+			// state - the same one the sim and the game swing trace verify against.
+			// Leading/extrapolating here would desync the verified geometry from
+			// the rewound resolution (the old whiffs). The foe stays frozen at the
+			// record through the warp; only our commands shift ticks.
 
 			const Vec3 vEyeInit = vMyPos + pLocal->m_vecViewOffset();
 			const Vec3 vLeadExpClosest = vEyeInit.Clamp(vLead + pTarget->m_vecMins() - vSwingMaxs, vLead + pTarget->m_vecMaxs() - vSwingMins);
@@ -871,6 +1473,93 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 				{ -flHx, flHy, 0.f }, { flHx, flHy, 0.f },
 				{ -flHx, -flHy, 0.f }, { flHx, -flHy, 0.f }
 			};
+
+			// Straight warp: already behind the live target, walk straight at
+			// them. No orbit, no flank - one yaw, full forward, same movement
+			// correction on replay. Verifies with the same StabAt the claim
+			// uses, margin-gated so a side graze never takes this path.
+			bool bStraightHit = false;
+			int iStraightLen = 0;
+			int iStraightHits = 0;
+			std::vector<Vec3> vStraightPath, vStraightMoves;
+			Vec3 vStraightHitEye = {};
+			Vec3 vStraightHitFoe = {};
+			float flStraightHitYaw = 0.f;
+			if (TrickstabBehind(vMyPos, vLead, flFoeYaw) >= 0.5f)
+			{
+				const int iHorS = iBestTickG < INT_MAX ? std::min(iTicks, iBestTickG + 1) : iTicks;
+				const int iSeqS = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
+				MoveStorage tLS = {};
+				// Start from the same pre-move planning capture the orbit path uses.
+				// Initializing from the live player here starts one tick ahead, because
+				// the player has already been moved this tick, and shifts the whole
+				// straight path by one tick of travel.
+				if (GetMeleePlanningState(pLocal, iSeqS, tLS) || F::MoveSim.Initialize(pLocal, tLS, false, false, false))
+				{
+					TrickstabSimHop(tLS);
+					Vec3 vSim = tLS.m_MoveData.m_vecAbsOrigin;
+					vStraightPath.push_back(vSim);
+					auto& tM = tLS.m_MoveData;
+					if (TrickstabEngineBegin(pLocal, iSeqS))
+					{
+					for (int t = 1; t <= iHorS; t++)
+					{
+						// Foe stays at its led current-tick position: the warp shifts
+						// only our commands, the foe advances at natural server ticks.
+						const Vec3 vFoeS = vLead;
+						const float flYawS = flFoeYaw;
+						Vec3 vTo = vFoeS - vSim;
+						vTo.z = 0.f;
+						if (vTo.Length2D() < 1.f)
+							break;
+						const float flYawS2 = atan2f(vTo.y, vTo.x) * TRICKSTAB_RAD2DEG;
+						Vec3 vWorldS = TrickstabWorldMove(flYawS2, TRICKSTAB_MOVE_SPEED, 0.f);
+						// Feed the engine the same aim angles and reprojected move the
+						// real command will carry, exactly as the orbit path does.
+						const Vec3 vShootS = tM.m_vecAbsOrigin + pLocal->m_vecViewOffset();
+						const Vec3 vAimPosS = vShootS.Clamp(vFoeS + vTMin, vFoeS + vTMax);
+						const Vec3 vAimS = Math::CalcAngle(vShootS, vAimPosS);
+						const auto vCmdS = MeleeWorldToCommand(vAimS.y, vWorldS.x, vWorldS.y);
+						tLS.m_flViewYaw = vAimS.y;
+						tM.m_vecViewAngles = vAimS;
+						tM.m_flForwardMove = vCmdS[0];
+						tM.m_flSideMove = vCmdS[1];
+						tM.m_flUpMove = 0.f;
+						vWorldS.z = TrickstabHopJump(tLS) ? 1.f : 0.f;
+						const Vec3 vPrev = vSim;
+						if (!TrickstabEngineStep(pLocal, tLS, iSeqS, t - 1, false))
+							break;
+						vSim = tM.m_vecAbsOrigin;
+						vStraightPath.push_back(vSim);
+						vStraightMoves.push_back(vWorldS);
+						if ((vSim - vPrev).Length2D() < 0.5f)
+							break; // walled: straight cannot arrive, orbit may flank
+						const Vec3 vSEye = vSim + pLocal->m_vecViewOffset();
+						// vSim is already the POST-move position of the command
+						// that produced it, so this is the same post-move
+						// verification the orbit scorer does. Same slack rule.
+						if (TrickstabBehind(vSim, vFoeS, flYawS) >= 0.5f
+							&& StabAt(vSEye, vFoeS, flYawS, flFoeDeltaYaw, flRange, vSwingMins, vSwingMaxs, pLocal, pTarget))
+						{
+							vStraightHitEye = vSEye;
+							vStraightHitFoe = vFoeS;
+							flStraightHitYaw = flYawS;
+							if (++iStraightHits >= TRICKSTAB_MIN_HITTABLE_TICKS)
+							{
+								bStraightHit = true;
+								break;
+							}
+						}
+						else
+							iStraightHits = 0;
+					}
+					TrickstabEngineEnd(pLocal);
+					}
+				}
+				iStraightLen = bStraightHit ? int(vStraightMoves.size()) : 0;
+				if (iStraightLen < 2)
+					bStraightHit = false;
+			}
 
 			for (int iRW = 0; iRW < nRW; iRW++)
 			{
@@ -954,6 +1643,10 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 				const bool bStairstab = fabsf(vMyPos.z - vLead.z) >= TRICKSTAB_STAIRSTAB_H;
 
 				std::vector<Vec3> vFoePath(size_t(iTicks) + 1, vLead);
+				// The warp shifts only OUR commands: the foe advances at natural
+				// server ticks, not our injected ones, so it stays at its led
+				// current-tick position for the whole warp. Ghost walks stay frozen
+				// at their record tick - the backtrack attack resolves there.
 				struct SimTarget_t { bool bCenter; int iCorner; int iSide; };
 				SimTarget_t aTargets[3] = {};
 				int iTargets = 0;
@@ -970,10 +1663,16 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 				}
 
 				DirResult_t aRes[3] = {};
+				float aHitYaw[3] = {};
+				std::vector<Vec3> aMoves[3];
+				int iDirSide[3] = {};
+				bool aVelOk[3] = { true, true, true };
+				const float flWalkSpd = std::max(1.f, pLocal->m_flMaxspeed());
 				int iDirs = 0;
 				float flBestScore = -1.f;
 				int iBestTick = INT_MAX;
 				int iBest = -1;
+				bool bBestVelOk = false;
 				Vec3 vBestDest = {};
 				int iHor = iBestTickG < INT_MAX ? std::min(iTicks, iBestTickG + 1) : iTicks;
 
@@ -986,12 +1685,12 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 					DirResult_t& r = aRes[iDirs];
 
 					const bool bWalkOk = bHist
-						? SimWalkGhost(pLocal, vLead + vBackOff, iHor, r.vPath, r.vEnd, r.vDir)
-						: SimWalkTick(pLocal, pTarget, iSide, vBackOff, vFarC, iHor, vFoePath, flWalkYaw, flFoeYawLive, true, false, vOMin, vOMax, vTMin, vTMax, r.vPath, r.vEnd, r.vDir);
+						? SimWalkGhost(pLocal, vLead + vBackOff, iHor, r.vPath, aMoves[iDirs], r.vEnd, r.vDir)
+						: SimWalkTick(pLocal, pTarget, iSide, vBackOff, vFarC, iHor, vFoePath, flWalkYaw, flFoeYawLive, true, false, vOMin, vOMax, vTMin, vTMax, r.vPath, aMoves[iDirs], r.vEnd, r.vDir);
 					if (!bWalkOk || r.vPath.empty())
 						continue;
 
-					r.flScore = ScorePath(pLocal, pTarget, r.vPath, vFoePath, vLead, vLeadEye, flWalkYaw, flWalkDelta, flRange, vSwingMins, vSwingMaxs, r.vHitPos, r.vHitEye, r.vHitFoe, r.iHitTick, r.iHitCount, r.vHits);
+					r.flScore = ScorePath(pLocal, pTarget, r.vPath, vFoePath, vLead, vLeadEye, flWalkYaw, flWalkDelta, flRange, vSwingMins, vSwingMaxs, r.vHitPos, r.vHitEye, r.vHitFoe, r.iHitTick, r.iHitCount, r.vHits, nullptr, &aHitYaw[iDirs]);
 					r.bHittable = r.flScore >= 0.f;
 					r.bValid = true;
 
@@ -1021,7 +1720,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 							{
 								std::vector<Vec3> vPT(r.vPath.begin() + nExit, r.vPath.end());
 								std::vector<Vec3> vFT(vFoePath.begin() + nExit, vFoePath.end());
-								r.flScore = ScorePath(pLocal, pTarget, vPT, vFT, vLead, vLeadEye, flWalkYaw, flWalkDelta, flRange, vSwingMins, vSwingMaxs, r.vHitPos, r.vHitEye, r.vHitFoe, r.iHitTick, r.iHitCount, r.vHits);
+								r.flScore = ScorePath(pLocal, pTarget, vPT, vFT, vLead, vLeadEye, flWalkYaw, flWalkDelta, flRange, vSwingMins, vSwingMaxs, r.vHitPos, r.vHitEye, r.vHitFoe, r.iHitTick, r.iHitCount, r.vHits, nullptr, &aHitYaw[iDirs]);
 								r.bHittable = r.flScore >= 0.f;
 								if (r.bHittable)
 									r.iHitTick += int(nExit);
@@ -1044,7 +1743,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 								{
 									std::vector<Vec3> vPT(r.vPath.begin(), r.vPath.begin() + iEntry);
 									std::vector<Vec3> vFT(vFoePath.begin(), vFoePath.begin() + std::min(size_t(iEntry), vFoePath.size()));
-									r.flScore = ScorePath(pLocal, pTarget, vPT, vFT, vLead, vLeadEye, flWalkYaw, flWalkDelta, flRange, vSwingMins, vSwingMaxs, r.vHitPos, r.vHitEye, r.vHitFoe, r.iHitTick, r.iHitCount, r.vHits);
+									r.flScore = ScorePath(pLocal, pTarget, vPT, vFT, vLead, vLeadEye, flWalkYaw, flWalkDelta, flRange, vSwingMins, vSwingMaxs, r.vHitPos, r.vHitEye, r.vHitFoe, r.iHitTick, r.iHitCount, r.vHits, nullptr, &aHitYaw[iDirs]);
 									r.bHittable = r.flScore >= 0.f;
 								}
 							}
@@ -1053,22 +1752,39 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 
 					m_iTotalPoints += r.iHitCount;
 					const int iIdx = iDirs++;
-					if (r.bValid && r.bHittable && (r.iHitTick < iBestTick || (r.iHitTick == iBestTick && r.flScore > flBestScore + 1e-6f)))
+					iDirSide[iIdx] = iSide;
+					// Velocity preservation: a side whose sim speed drops below 75% of
+					// walk speed is killing momentum; prefer a hittable side that keeps it.
+					aVelOk[iIdx] = TrickstabPathMinSpeed(r.vPath) >= 0.75f * flWalkSpd;
+					if (r.bValid && r.bHittable)
 					{
-						flBestScore = r.flScore;
-						iBestTick = r.iHitTick;
-						iBest = iIdx;
-						vBestDest = r.vHitPos;
+						bool bTake;
+						if (iBest < 0)
+							bTake = true;
+						else if (aVelOk[iIdx] != bBestVelOk)
+							bTake = aVelOk[iIdx]; // velocity-preserving side wins outright
+						else
+							bTake = (r.iHitTick < iBestTick || (r.iHitTick == iBestTick && r.flScore > flBestScore + 1e-6f));
+						if (bTake)
+						{
+							flBestScore = r.flScore;
+							iBestTick = r.iHitTick;
+							iBest = iIdx;
+							bBestVelOk = aVelOk[iIdx];
+							vBestDest = r.vHitPos;
+						}
 					}
 				}
 
 				if (iBest >= 0)
 				{
-					const bool bMargT = TrickstabBehind(aRes[iBest].vHitPos, aRes[iBest].vHitFoe, flWalkYaw) >= 0.5f;
+					const bool bMargT = TrickstabBehind(aRes[iBest].vHitPos, aRes[iBest].vHitFoe, aHitYaw[iBest]) >= 0.5f;
 					if ((bMargT && !bMargG) || (bMargT == bMargG && (iBestTick < iBestTickG || (iBestTick == iBestTickG && flBestScore > flBestScoreG + 1e-6f))))
 					{
 						bMargG = bMargT;
 						bOldG = bHist;
+						bStraightG = false;
+						iSideG = iDirSide[iBest];
 						flBestScoreG = flBestScore;
 						iBestTickG = iBestTick;
 						pBestEnt = pTarget;
@@ -1078,9 +1794,11 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 						vBestDestG = vBestDest;
 						iBestMinTG = aRes[iBest].iHitTick + 1;
 						vBestPathG = aRes[iBest].vPath;
+						vBestMovesG = aMoves[iBest];
 						vAssistPathL.clear();
 						vAssistPathR.clear();
 						flAssistAngL = flAssistAngR = -2.f;
+						bAssistHitL = bAssistHitR = false;
 
 						const float flYawCap = bHist ? flWalkYaw : flFoeYaw;
 						const Vec3 vFoeLiveCap = bHist ? vLead : pTarget->m_vecOrigin();
@@ -1096,22 +1814,62 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 								if (flD > flAngK)
 									flAngK = flD;
 							}
-							if (iSk < 0) { vAssistPathL = aRes[k].vPath; flAssistAngL = flAngK; }
-							else { vAssistPathR = aRes[k].vPath; flAssistAngR = flAngK; }
+							if (iSk < 0) { vAssistPathL = aRes[k].vPath; flAssistAngL = flAngK; if (aRes[k].bHittable && aRes[k].iHitTick >= 0) { vAssistHitL = aRes[k].vHitPos; bAssistHitL = true; } }
+							else { vAssistPathR = aRes[k].vPath; flAssistAngR = flAngK; if (aRes[k].bHittable && aRes[k].iHitTick >= 0) { vAssistHitR = aRes[k].vHitPos; bAssistHitR = true; } }
 						}
 
 						vLeadB = vLead;
 						vLeadEyeB = vLeadEye;
 						for (int i = 0; i < 4; i++)
 							vCornersB[i] = vCorners[i];
-						flFoeYawB = flWalkYaw;
+						flFoeYawB = aHitYaw[iBest];
 						flFoeDeltaB = flWalkDelta;
+					}
+				}
+
+				if (bStraightHit)
+				{
+					const int iStraightTick = iStraightLen - 1;
+					// Straight is margin-true by construction; score above any
+					// orbit path so the tie-break prefers the simpler walk.
+					if (!bMargG || (iStraightTick < iBestTickG || (iStraightTick == iBestTickG && 2.0f > flBestScoreG + 1e-6f)))
+					{
+						bMargG = true;
+						bOldG = false;
+						bStraightG = true;
+						iSideG = 0;
+						flBestScoreG = 2.0f;
+						iBestTickG = iStraightTick;
+						pBestEnt = pTarget;
+						vBestHitPosG = vStraightPath.back();
+						vBestHitEyeG = vStraightHitEye;
+						vBestHitFoeG = vStraightHitFoe;
+						vBestDestG = vStraightPath.back();
+						iBestMinTG = iStraightLen;
+						vBestPathG = vStraightPath;
+						vBestMovesG = vStraightMoves;
+						vAssistPathL.clear();
+						vAssistPathR.clear();
+						flAssistAngL = flAssistAngR = -2.f;
+						bAssistHitL = bAssistHitR = false;
+						vLeadB = vLead;
+						vLeadEyeB = vLeadEye;
+						for (int i = 0; i < 4; i++)
+							vCornersB[i] = vCorners[i];
+						flFoeYawB = flStraightHitYaw;
+						flFoeDeltaB = flFoeDeltaYaw;
+						if (Vars::Aimbot::Melee::TrickstabDraw.Value)
+						{
+							MeleePreview::AddPath(MeleePreview::Trickstab,
+								std::span<const Vec3>(vStraightPath).first(std::min(vStraightPath.size(), size_t(iStraightTick) + 2)),
+								I::GlobalVars->realtime + TICK_INTERVAL, Vars::Aimbot::Melee::TrickstabPathColor.Value);
+						}
 					}
 				}
 
 				if (Vars::Aimbot::Melee::TrickstabDraw.Value)
 				{
-					const float flUntilT = I::GlobalVars->curtime + TICK_INTERVAL;
+					const float flUntilT = I::GlobalVars->realtime + TICK_INTERVAL;
 					for (int i = 0; i < iDirs; i++)
 					{
 						if (aRes[i].vPath.empty())
@@ -1119,12 +1877,11 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 						size_t nDraw = aRes[i].vPath.size();
 						if (aRes[i].bHittable && aRes[i].iHitTick >= 0)
 							nDraw = std::min(nDraw, size_t(aRes[i].iHitTick) + 2);
-						Color_t tColT = !aRes[i].bValid ? Color_t(255, 255, 255, 55)
-							: aRes[i].bHittable ? Color_t(0, 255, 0) : Color_t(255, 70, 70);
-						for (size_t k = 0; k + 1 < nDraw; k++)
-							G::LineStorage.emplace_back(std::pair<Vec3, Vec3>(aRes[i].vPath[k], aRes[i].vPath[k + 1]), flUntilT, tColT, true);
-						const Vec3 vMarkT = aRes[i].bHittable ? aRes[i].vHitPos : aRes[i].vEnd;
-						G::LineStorage.emplace_back(std::pair<Vec3, Vec3>(vMarkT, vMarkT + Vec3(0, 0, 8)), flUntilT, tColT, true);
+						Color_t tColT = Vars::Aimbot::Melee::TrickstabPathColor.Value;
+						if (!aRes[i].bHittable)
+							tColT.a /= aRes[i].bValid ? 2 : 4;
+						MeleePreview::AddPath(MeleePreview::Trickstab,
+							std::span<const Vec3>(aRes[i].vPath).first(nDraw), flUntilT, tColT);
 					}
 				}
 
@@ -1152,157 +1909,188 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 		}
 	}
 
+	// Foe-motion allowance. The plan froze the foe at claim, but the server
+	// kept ticking him while our burst was choked. Re-verify the arrival
+	// against the LIVE foe from the planned post-move eye - the position the
+	// knife actually traces from, since the server runs ProcessMovement before
+	// ItemPostFrame - and abort rather than swing at a stale geometry. Stateless:
+	// a failed check ends the commit and the next claim re-verifies from truth.
+	auto fnArrivalLive = [&](int iStep) -> bool
+	{
+		if (m_bCommitOld || !pExec || s_vCommitPath.empty())
+			return true; // ghost commit rewinds onto the record, not live state
+		const size_t iArr = std::min(size_t(std::max(iStep, 0)) + 1, s_vCommitPath.size() - 1);
+		const Vec3 vArr = s_vCommitPath[iArr];
+		const Vec3 vEye = vArr + pLocal->m_vecViewOffset();
+		const Vec3 vFoe = pExec->m_vecOrigin();
+		const float flYaw = H::Entities.GetEyeAngles(pExec->entindex()).y;
+		const float flDelta = H::Entities.GetDeltaAngles(pExec->entindex()).y;
+		if (!TrickstabBehindLegal(TrickstabBehind(vArr, vFoe, flYaw)))
+			return false;
+		return StabAt(vEye, vFoe, flYaw, flDelta, flRange, vSwingMins, vSwingMaxs, pLocal, pExec);
+	};
+
 	const bool bAssist = Vars::Aimbot::Melee::TrickstabAssist.Value;
+	m_iAssistTarget = (bAssist && !m_bCommitting && pBestEnt) ? pBestEnt->entindex() : -1;
 	if (m_bCommitting)
 	{
-		const Vec3 vAimEye = s_bCommitOld ? (s_vCommitFoe + pExec->m_vecViewOffset()) : vLeadEyeX;
-		const Vec3 vAim = Math::CalcAngle(pLocal->GetShootPos(), vAimEye);
+		// Track the live target's closest AABB point every tick: movement is a
+		// frozen validated replay (frozen time), so the aim is free to follow
+		// the nearest surface instead of a fixed eye point. Ghost commits keep
+		// aiming at the ghost (the swing is rewound there). The verified
+		// commit aim still takes the swing tick itself in AimbotMelee.
+		Vec3 vAimPos;
+		if (s_bCommitOld && pExec)
+			vAimPos = s_vCommitFoe + pExec->m_vecViewOffset();
+		else if (pExec)
+		{
+			const Vec3 vFMin = pExec->m_vecOrigin() + pExec->m_vecMins();
+			const Vec3 vFMax = pExec->m_vecOrigin() + pExec->m_vecMaxs();
+			vAimPos = pLocal->GetShootPos().Clamp(vFMin, vFMax);
+		}
+		else
+			vAimPos = vLeadEyeX;
+		const Vec3 vAim = Math::CalcAngle(pLocal->GetShootPos(), vAimPos);
 		pCmd->viewangles.x = vAim.x;
 		pCmd->viewangles.y = vAim.y;
 
-		bool bAbortFace = false;
-		if (auto pCliEnt = I::ClientEntityList->GetClientEntity(s_iCommitEnt))
-		{
-			if (auto pFoeLive = pCliEnt->As<CBaseEntity>())
-			{
-				const float flLiveYaw = H::Entities.GetEyeAngles(s_iCommitEnt).y;
-				Vec3 vFoeLiveF = {};
-				Math::AngleVectors({ 0.f, flLiveYaw, 0.f }, &vFoeLiveF);
-				vFoeLiveF.Normalize2D();
-				Vec3 vFoeToMe = vMyPos - pFoeLive->m_vecOrigin();
-				vFoeToMe.z = 0.f;
-				const float flToMeL = vFoeToMe.Length2D();
-				if (flToMeL >= 1.f && flToMeL < 120.f)
-				{
-					const float flFaceDot = (vFoeToMe * (1.f / flToMeL)).Dot(vFoeLiveF);
-					const float flLim = s_bCommitOld ? 0.7f : 0.3f;
-					bAbortFace = flFaceDot > flLim;
-				}
-			}
-		}
+		const bool bAbortFace = IsFacingAbort();
+		const int iStepNow = TrickstabPlanIndex(s_iCommitLen, m_iCommitLeft);
 
 		if (bAbortFace)
-			fnCancelCommit();
+			fnCancelCommit("target_facing");
+		else if (m_iCommitLeft <= 1 && !fnArrivalLive(iStepNow))
+			fnCancelCommit("foe_moved");
 		else if (m_iCommitLeft == 0 && (m_vCommitDir - vMyPos).Length2D() < 16.f)
 		{
-			// Final stopped-time stab tick at arrival: hold position cleanly so ProcessMovement doesn't overshoot.
-			pCmd->forwardmove = 0.f;
-			pCmd->sidemove = 0.f;
-			pCmd->buttons &= ~(IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
+			// Final stopped-time stab tick at arrival. Same single writer as
+			// every other commit tick, so stance and jump stay latched here too.
+			// The recorded move is zeroed as well: FinalizePlannedMovement runs
+			// after this and re-plants the recorded move, so a stale last step
+			// would walk straight through the hold.
+			m_vPlanCommandMove = {};
+			m_vPlanCommandBefore = pLocal->m_vecOrigin();
+			m_vPlanCommandAfter = pLocal->m_vecOrigin();
+			SetCommandMovement(pCmd, { 0.f, 0.f }, m_bCommitJump && (pLocal->m_fFlags() & FL_ONGROUND));
+			if (m_bCommitDuck)
+				pCmd->buttons |= IN_DUCK;
+			else
+				pCmd->buttons &= ~IN_DUCK;
 		}
 		else
 		{
-			if (s_vCommitPath.size() >= 2)
-			{
-				const int iWp = std::clamp(s_iCommitLen - m_iCommitLeft + 1, 1, int(s_vCommitPath.size()) - 1);
-				Vec3 vWp = s_vCommitPath[size_t(iWp)] - vMyPos;
-				vWp.z = 0.f;
-				if (vWp.Length2D() >= 1.f)
-					s_vLastDir = vWp * (1.f / vWp.Length2D());
-			}
-			PlantMoves(pLocal, pCmd, s_vLastDir);
+			fnPlantPlan(iStepNow);
 		}
 	}
 	else if (bAssist && !bBonusTick)
 	{
-		const bool bAsInRange = pBestEnt
-			? ((vMyPos - vBestHitPosG).Length2D() <= flMaxReach)
-			: (pExec && (vMyPos - vLeadX).Length2D() <= flMaxReach);
-		if (bAsInRange)
+		// Assist rule: take the optimal stab point on the left and on the right,
+		// pick one, and aim the movement at it with the same steering and
+		// correction the simulation uses (TrickstabSteerDir). The steering is
+		// derived from where this tick's coast ends, not from the current
+		// origin, so it does not oscillate. Manual input picks the side.
+		//
+		// Assist only writes forwardmove/sidemove. It never touches the view,
+		// jump or duck, and it gives control back the instant the user's input
+		// points 90+ degrees away from the optimal direction.
+		CBaseEntity* pFoeA = pBestEnt ? pBestEnt : pExec;
+		// Reach gate, pure math (no sim): only assist when a stab is physically
+		// reachable with the current warp bank. Steering from mile away is
+		// reserved for the unit test, not live play.
+		if (pFoeA && (pFoeA->m_vecOrigin() - vMyPos).Length2D() <= flMaxReach)
 		{
-			Vec3 vAsDest = vBestDestG;
 			const float flSM = G::OriginalCmd.sidemove;
-			const bool bMan = Vars::Aimbot::Melee::TrickstabSide.Value == Vars::Aimbot::Melee::TrickstabSideEnum::Manual
-				&& fabsf(flSM) >= TRICKSTAB_MANUAL_THRESH;
+			const float flFM = G::OriginalCmd.forwardmove;
+			const bool bManual = Vars::Aimbot::Melee::TrickstabSide.Value == Vars::Aimbot::Melee::TrickstabSideEnum::Manual;
+			int iSide = 0;
+			if (bManual)
+				iSide = (flSM <= -TRICKSTAB_MANUAL_THRESH) ? -1 : (flSM >= TRICKSTAB_MANUAL_THRESH ? 1 : 0);
+			else
+				iSide = (iSideG < 0) ? -1 : 1; // planner's winning side
 
-			if (pBestEnt)
+			Vec3 vDest = {};
+			bool bHaveDest = false;
+			if (iSide < 0 && bAssistHitL) { vDest = vAssistHitL; bHaveDest = true; }
+			else if (iSide > 0 && bAssistHitR) { vDest = vAssistHitR; bHaveDest = true; }
+			else if (!bManual)
 			{
-				const std::vector<Vec3>* pFol = nullptr;
-				bool bRotDone = false;
-				if (bMan && flSM < -TRICKSTAB_MANUAL_THRESH && !vAssistPathL.empty())
-					pFol = &vAssistPathL;
-				else if (bMan && flSM > TRICKSTAB_MANUAL_THRESH && !vAssistPathR.empty())
-					pFol = &vAssistPathR;
-				else
+				// Planner's side has no point yet: take whichever side has one.
+				if (bAssistHitL) { vDest = vAssistHitL; iSide = -1; bHaveDest = true; }
+				else if (bAssistHitR) { vDest = vAssistHitR; iSide = 1; bHaveDest = true; }
+			}
+
+			// Coast: where neutral input ends this tick. Steering from the current
+			// origin would chase a position we are already leaving.
+			Vec3 vCoast = vMyPos;
+			if (I::ClientState)
+			{
+				MoveStorage tObserved = {};
+				const int iSeq = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
+				if (GetMeleePlanningState(pLocal, iSeq, tObserved))
+					vCoast = TrickstabCoastProbe(tObserved);
+			}
+
+			if (vDest.Length2D() < 1.f)
+			{
+				// No optimal point: head for the enemy, stopping short of them.
+				vDest = pFoeA->m_vecOrigin();
+				bHaveDest = true;
+			}
+
+			if (bHaveDest)
+			{
+				const float flClear = (pLocal->m_vecMaxs().x - pLocal->m_vecMins().x) + TRICKSTAB_MINK_PAD;
+				static int iTanSideA = 0;
+				const float flSpeedA = pLocal->m_vecVelocity().Length2D();
+				Vec3 vDir = TrickstabSteerDir(vCoast, vDest, pFoeA->m_vecOrigin(), flClear, iSide,
+					flSpeedA, s_vLastDir, iTanSideA);
+				// Anti-backpedal: at bhop speed the coast anchor runs ahead of us, so
+				// coast->dest steering can point backwards relative to where we actually
+				// are and pin us on a corner of the foe's AABB. If steering from the
+				// current origin disagrees by >90 degrees, follow that instead so we
+				// never walk back / backpedal away from the optimal point.
 				{
-					const Vec3 vFoeR = bOldG ? vLeadB : pBestEnt->m_vecOrigin();
-					const float flYawR = bOldG ? flFoeYawB : H::Entities.GetEyeAngles(pBestEnt->entindex()).y;
-					Vec3 vOffR = vMyPos - vFoeR; vOffR.z = 0.f;
-					const float flRR = vOffR.Length2D();
-					if (flRR >= 1.f)
+					Vec3 vLastNow = s_vLastDir;
+					int iTanNow = iTanSideA;
+					const Vec3 vDirNow = TrickstabSteerDir(vMyPos, vDest, pFoeA->m_vecOrigin(), flClear, iSide,
+						flSpeedA, vLastNow, iTanNow);
+					if (vDir.Length2D() >= 0.5f && vDirNow.Length2D() >= 0.5f && vDir.Dot(vDirNow) < 0.f)
+						vDir = vDirNow;
+				}
+				if (vDir.Length2D() >= 0.5f)
+				{
+					// If the user is actively pushing 90+ degrees away from the
+					// optimal direction, stop assisting instantly and hand control
+					// back. In manual mode the left/right input already chose the
+					// closest side they mean; a hard counter-push still releases.
+					bool bRelease = false;
+					const float flInMag = std::hypot(flFM, flSM);
+					if (flInMag > TRICKSTAB_MANUAL_THRESH)
 					{
-						const float flDR = TrickstabNorm((flYawR + 180.f) - TrickstabYaw(vFoeR, vMyPos));
-						const float flStepR = std::clamp(flDR, -25.f, 25.f) * TRICKSTAB_DEG2RAD;
-						const float flCR = cosf(flStepR), flSR = sinf(flStepR);
-						Vec3 vRotR = { vOffR.x * flCR - vOffR.y * flSR, vOffR.x * flSR + vOffR.y * flCR, 0.f };
-						const float flRTgt = std::min(flRR, std::max(55.f, flRR - 25.f));
-						if (vRotR.Length2D() >= 1.f)
+						const float flRad = pCmd->viewangles.y * TRICKSTAB_DEG2RAD;
+						const auto vUserW = TrickstabMoveWorld(cosf(flRad), sinf(flRad), flFM, flSM);
+						const float flUL = std::hypot(vUserW[0], vUserW[1]);
+						if (flUL > 1.f)
 						{
-							vAsDest = vFoeR + vRotR * (flRTgt / vRotR.Length2D());
-							bRotDone = true;
+							const float flDot = (vUserW[0] * vDir.x + vUserW[1] * vDir.y) / (flUL * vDir.Length2D());
+							if (flDot <= 0.f)
+								bRelease = true; // 90 degrees or more off
 						}
 					}
-				}
-
-				if (pFol && pFol->size() >= 2)
-				{
-					size_t iWp = 0;
-					float flBestD = 1e30f;
-					for (size_t w = 0; w < pFol->size(); w++)
+					if (!bRelease)
 					{
-						const float flD = ((*pFol)[w] - vMyPos).Length2D();
-						if (flD < flBestD) { flBestD = flD; iWp = w; }
-					}
-					const size_t iTgt = (iWp + 1 < pFol->size()) ? iWp + 1 : pFol->size() - 1;
-					vAsDest = (*pFol)[iTgt];
-				}
-				else if (!bRotDone)
-				{
-					Vec3 vAsApp = vLeadB - vMyPos; vAsApp.z = 0.f;
-					const float flAsL = vAsApp.Length2D();
-					const Vec3 vAsN = (flAsL >= 1.f) ? vAsApp * (1.f / flAsL) : Vec3(1.f, 0.f, 0.f);
-					const Vec3 vAsR = Vec3(vAsN.y, -vAsN.x, 0.f);
-					const Vec3 vAsD = vMyPos - vLeadB;
-					auto fnIdx = [&](const Vec3& vDir) -> int
-					{
-						const int sx = (vDir.x > 0.001f) ? 1 : ((vDir.x < -0.001f) ? -1 : ((vAsD.x >= 0.f) ? 1 : -1));
-						const int sy = (vDir.y > 0.001f) ? 1 : ((vDir.y < -0.001f) ? -1 : ((vAsD.y >= 0.f) ? 1 : -1));
-						return (sx > 0 ? 1 : 0) + (sy > 0 ? 0 : 2);
-					};
-					const int iAsL = fnIdx(Vec3(-vAsR.x, -vAsR.y, 0.f)), iAsR = fnIdx(vAsR);
-					const bool bLeftAs = bMan ? (flSM < 0.f) : ((vLeadB + vCornersB[iAsL] - vMyPos).Length2D() < (vLeadB + vCornersB[iAsR] - vMyPos).Length2D());
-					vAsDest = vLeadB + vCornersB[bLeftAs ? iAsL : iAsR];
-				}
-			}
-
-			Vec3 vDir = vAsDest - vMyPos;
-			vDir.z = 0.f;
-			const float flLen = vDir.Length2D();
-			bool bContactHold = false;
-			const int iHoldEnt = pBestEnt ? pBestEnt->entindex() : pExec->entindex();
-			if (iHoldEnt > 0 && flLen >= 1.f)
-			{
-				if (auto pHoldCli = I::ClientEntityList->GetClientEntity(iHoldEnt))
-				{
-					if (auto pHoldFoe = pHoldCli->As<CBaseEntity>())
-					{
-						Vec3 vToFoeH = pHoldFoe->m_vecOrigin() - vMyPos;
-						vToFoeH.z = 0.f;
-						const float flToFoeHL = vToFoeH.Length2D();
-						if (flToFoeHL >= 1.f && flToFoeHL < 55.f
-							&& (vDir * (1.f / flLen)).Dot(vToFoeH * (1.f / flToFoeHL)) > 0.7f)
-							bContactHold = true;
+						s_vLastDir = vDir;
+						const auto vMove = MeleeWorldToCommand(pCmd->viewangles.y,
+							s_vLastDir.x * TRICKSTAB_MOVE_SPEED, s_vLastDir.y * TRICKSTAB_MOVE_SPEED);
+						// Forward/side only. Jump, duck and view are left exactly
+						// as AutoJump/the user set them - assist must never clobber
+						// the bhop edge (that is what stopped bhop after a miss).
+						SetCommandMovementOnly(pCmd, { vMove[0], vMove[1] });
 					}
 				}
-			}
-
-			if (!bContactHold)
-			{
-				if (flLen >= 1.f)
-					s_vLastDir = vDir * (1.f / flLen);
-				PlantMoves(pLocal, pCmd, s_vLastDir);
 			}
 		}
+		// Nothing reachable / nothing to steer toward: leave the user's movement untouched.
 	}
 
 	const int iMaxPacket = std::max(std::min({
@@ -1313,39 +2101,458 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 	if (!m_bCommitting && m_bBestHittable && m_iMinTicks >= 2 && iBestTickG >= 1 && pBestEnt
 		&& G::CanPrimaryAttack && pWeapon->m_flSmackTime() < 0.f
 		&& !F::Ticks.m_bWarp && !F::Ticks.m_bDoubletap
-		&& m_iTotalPoints >= 1 && iMaxPacket >= m_iMinTicks)
+		&& m_iTotalPoints >= 1 && iMaxPacket >= m_iMinTicks
+		// Never claim while the previous commit's hold window is still running.
+		// The plan had ended and the swing was already spent; a fresh claim in
+		// that window is what took over mid-sequence and wrecked both.
+		&& m_iBonusLeft <= 0)
 	{
+		// One side owns one commit. After an abort or a natural end, the same
+		// target may continue the latched side but may not flip to a
+		// different one inside the window - that flip is what reads as
+		// random side-switching air swings. Straight warp buckets as
+		// forward, same as an orbit-center path.
+		const int iClaimSide = bStraightG ? 0 : iSideG;
+		const bool bSideBlocked = m_iLastAbortTarget >= 0
+			&& pBestEnt->entindex() == m_iLastAbortTarget
+			&& iClaimSide != m_iLastAbortSide
+			&& I::GlobalVars->tickcount - m_iLastAbortTick < TRICKSTAB_SIDE_HYSTERESIS;
+		if (bSideBlocked)
+		{
+			fnLogSearch("side_hysteresis");
+			return;
+		}
 		const float flBehind = TrickstabBehind(vBestHitPosG, vBestHitFoeG, flFoeYawB);
-		if (flBehind >= 0.5f && StabAt(vBestHitEyeG, vBestHitFoeG, flFoeYawB, flFoeDeltaB, flRange, vSwingMins, vSwingMaxs, pLocal, pBestEnt))
+		Vec3 vSolvedAim = {};
+		// A graze-legal claim is a coin flip once the foe moves during our
+		// stopped time, so the margin is required, not merely legal.
+		if (flBehind >= TRICKSTAB_MIN_BEHIND && StabAt(vBestHitEyeG, vBestHitFoeG, flFoeYawB, flFoeDeltaB, flRange, vSwingMins, vSwingMaxs, pLocal, pBestEnt, &vSolvedAim))
 		{
 			m_bCommitting = true;
+			m_bWarpDirect = bStraightG;
 			m_bCommitOld = bOldG;
+			m_iCommitSide = iClaimSide;
+			m_vCommitAim = vSolvedAim;
+			m_bHasCommitAim = true;
+			m_bCommitPressed = false;
+			// Latch the stance the plan was simulated against. Everything from
+			// here replays it; nothing else owns duck or jump until the commit
+			// and its hold window end.
+			m_bCommitDuck = pLocal->IsDucking() || (G::OriginalCmd.buttons & IN_DUCK) != 0;
+			m_bCommitJump = (G::OriginalCmd.buttons & IN_JUMP) != 0;
 			m_vCommitDir = vBestDestG;
 			m_iClaimTick = I::GlobalVars->tickcount;
+			m_iClaimCmdTick = pCmd->tick_count;
 			m_iCommitLeft = m_iMinTicks;
 			s_iCommitLen = m_iMinTicks;
 			m_iCommitAge = 0;
-			s_iCommitEnt = pBestEnt->entindex();
+			m_iCommitTarget = pBestEnt->entindex();
+			m_iDivergeTicks = 0;
 			s_vCommitPath = vBestPathG;
+			s_vCommitMoves = vBestMovesG;
 			s_bCommitOld = bOldG;
 			s_vCommitFoe = vBestHitFoeG;
 
 			F::Ticks.m_bWarp = true;
-			F::Ticks.m_iShiftedGoal = std::max(F::Ticks.m_iShiftedTicks - m_iMinTicks + 1, 0);
+			F::Ticks.m_eWarpOwner = EWarpOwner::Trickstab;
+			F::Ticks.m_iShiftedGoal = F::Ticks.ReleaseGoal(m_iMinTicks - 1);
 
+			const int iSequence = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
+			MoveStorage tCapture = {};
+			const bool bPreCapture = GetMeleePlanningState(pLocal, iSequence, tCapture);
 			g_CombatTelemetry.Trigger("TRICKSTAB_CLAIM", std::format(
-				"{{\"ent\":{},\"old\":{},\"bestTick\":{},\"minT\":{},\"bank\":{},\"behind\":{:.3f},\"yaw\":{:.2f},\"dest\":[{:.1f},{:.1f},{:.1f}],\"foe\":[{:.1f},{:.1f},{:.1f}]}}",
-				s_iCommitEnt, bOldG ? 1 : 0, iBestTickG, m_iMinTicks, iBank, flBehind, flFoeYawB,
+				"{{\"seq\":{},\"cmd\":{},\"ent\":{},\"old\":{},\"direct\":{},\"side\":{},\"bestTick\":{},\"minT\":{},\"bank\":{},\"choked\":{},\"packetCap\":{},\"preCapture\":{},\"behind\":{:.3f},\"yaw\":{:.2f},\"planMs\":{:.3f},\"dest\":[{:.1f},{:.1f},{:.1f}],\"foe\":[{:.1f},{:.1f},{:.1f}]}}",
+				iSequence, pCmd->command_number, m_iCommitTarget, bOldG ? 1 : 0, bStraightG ? 1 : 0, iClaimSide, iBestTickG, m_iMinTicks, iBank,
+				I::ClientState->chokedcommands, iMaxPacket, bPreCapture ? 1 : 0, flBehind, flFoeYawB,
+				std::chrono::duration<float, std::milli>(std::chrono::steady_clock::now() - tPlanStart).count(),
 				vBestDestG.x, vBestDestG.y, vBestDestG.z, vBestHitFoeG.x, vBestHitFoeG.y, vBestHitFoeG.z
 			));
 
-			// Claim tick immediately steers toward the first step so tick 0 isn't unsteered.
-			const Vec3 vClaimTarget = s_vCommitPath.size() >= 2 ? s_vCommitPath[1] : vBestDestG;
-			Vec3 vClaimDir = vClaimTarget - vMyPos;
-			vClaimDir.z = 0.f;
-			if (vClaimDir.Length2D() >= 1.f)
-				s_vLastDir = vClaimDir * (1.f / vClaimDir.Length2D());
-			PlantMoves(pLocal, pCmd, s_vLastDir);
+			// The claim tick is the first simulated movement, not a direction
+			// reconstructed from the position that movement produced.
+			fnPlantPlan(0);
+		}
+	}
+	else if (!m_bCommitting)
+		fnLogSearch(m_bBestHittable ? "not_ready_or_packet_budget" : "no_valid_path");
+}
+
+
+#ifdef TRICKSTAB_UNIT_TEST
+#include "../../../Core/Core.h"
+// ---------------------------------------------------------------------------
+// In-game self test. Load the DLL with -UnitTest: it switches to
+// tr_walkway_rc2 and alternates two approaches per attempt: a fixed ambush
+// spot (the ONLY setpos ever used), and walking straight at a bot with plain
+// forward input while the assist does the rest. Lets the trickstab work the
+// walking bots, teleports back to the spot after spot-mode commits and unloads
+// the DLL after TRICKSTAB_TEST_ATTEMPTS commits. Telemetry is already written
+// per commit by the normal capture path (output\combat_telemetry.jsonl).
+// ---------------------------------------------------------------------------
+namespace
+{
+	constexpr int TRICKSTAB_TEST_ATTEMPTS = 20;
+	constexpr int AUTOWARP_TEST_ATTEMPTS = 12;	// 4 each: plain / charge-early / charge-late
+	constexpr int DT_TEST_ATTEMPTS = 12;			// melee doubletap + antiwarp instant hits
+	constexpr float TRICKSTAB_TEST_POS[3] = { -9.851298f, 2196.169434f, -329.945496f };
+	constexpr float TRICKSTAB_TEST_ANG[3] = { 6.133539f, 89.509827f, 0.f };
+
+	int g_iTestStage = 0;			// 0 idle, 1 map requested, 2 running, 3 done
+	int g_iTestAttempts = 0;
+	float g_flTestNext = 0.f;		// earliest curtime for the next console action
+	float g_flTestReturnAt = 0.f;	// when to teleport back to the spot
+	bool g_bTestWasCommitting = false;
+	float g_flTestStart = 0.f;
+	float g_flTestDiagAt = 0.f;
+	int g_iTestActionCount = 0;
+	int g_iTestMode = 0;			// phase 0: 0 spot, 1 walk. phase 1: 0 plain, 1 charge-early, 2 charge-late
+	int g_iTestPhase = 0;			// 0 trickstab (spy), 1 autowarp (demoman, keeps its charge shield)
+	bool g_bTestPhaseReady = false;	// class + melee weapon confirmed, spot teleport queued
+	float g_flTestClassAt = 0.f;	// rate limit for joinclass re-issue
+	float g_flTestPhaseStart = 0.f;	// phase start curtime (timeout safety)
+
+	bool TrickstabTestCommand(const char* sCommand, CTFPlayer* pLocal)
+	{
+		if (I::GlobalVars->curtime < g_flTestNext)
+			return false;
+		I::EngineClient->ClientCmd_Unrestricted(sCommand);
+		// Console commands are rate limited by the engine; space them out.
+		g_flTestNext = I::GlobalVars->curtime + 0.25f;
+		++g_iTestActionCount;
+		return true;
+	}
+
+	// Teleport to the spot. Cheats are re-enabled with every attempt because a
+	// map change resets sv_cheats, and setpos silently does nothing without it.
+	bool TrickstabTestTeleport(CTFPlayer* pLocal)
+	{
+		// One command string: two separate calls would trip the rate limit and
+		// the setpos would never be sent.
+		return TrickstabTestCommand(std::format("sv_cheats 1; setpos {:.6f} {:.6f} {:.6f}; setang {:.6f} {:.6f} {:.6f}",
+			TRICKSTAB_TEST_POS[0], TRICKSTAB_TEST_POS[1], TRICKSTAB_TEST_POS[2],
+			TRICKSTAB_TEST_ANG[0], TRICKSTAB_TEST_ANG[1], TRICKSTAB_TEST_ANG[2]).c_str(), pLocal);
+	}
+
+	bool TrickstabTestAtSpot(CTFPlayer* pLocal)
+	{
+		const Vec3 vPos = { TRICKSTAB_TEST_POS[0], TRICKSTAB_TEST_POS[1], TRICKSTAB_TEST_POS[2] };
+		// Check z too: a charge can carry us off/below the platform while x/y stay near the spot,
+		// leaving the bots vertically out of reach. A 2D-only check would call that "at the spot".
+		const Vec3 vDiff = pLocal->m_vecOrigin() - vPos;
+		return vDiff.Length2D() < 24.f && fabsf(vDiff.z) < 48.f;
+	}
+
+	// Walk mode: pure user-style input - face the nearest living enemy bot and
+	// hold forward in a straight line. No teleports; the assist/claim does the
+	// rest once the target is hittable.
+	void TrickstabTestWalk(CTFPlayer* pLocal, CUserCmd* pCmd)
+	{
+		CTFPlayer* pBest = nullptr;
+		float flBestD2 = 1e30f;
+		for (int i = 1; i <= I::EngineClient->GetMaxClients(); i++)
+		{
+			auto pE = I::ClientEntityList->GetClientEntity(i);
+			if (!pE || pE->IsDormant())
+				continue;
+			auto pFoe = pE->As<CTFPlayer>();
+			if (!pFoe || !pFoe->IsAlive() || pFoe == pLocal || pFoe->m_iTeamNum() == pLocal->m_iTeamNum())
+				continue;
+			const float flD2 = pLocal->m_vecOrigin().DistToSqr(pFoe->m_vecOrigin());
+			if (flD2 < flBestD2) { flBestD2 = flD2; pBest = pFoe; }
+		}
+		if (!pBest)
+		{
+			SetCommandMovement(pCmd, { 0.f, 0.f });
+			return;
+		}
+		pCmd->viewangles = { 0.f, Math::CalcAngle(pLocal->GetShootPos(), pBest->GetCenter()).y, 0.f };
+		SetCommandMovement(pCmd, { 450.f, 0.f });
+	}
+
+	// Force the config the phase needs, regardless of the loaded config.
+	void TrickstabTestApplyVars()
+	{
+		if (g_iTestPhase == 0)
+		{
+			Vars::Aimbot::Melee::AutoTrickstab.Value = true;
+			Vars::Aimbot::Melee::TrickstabAssist.Value = true;
+			Vars::Aimbot::Melee::AutoWarp.Value = false;
+			return;
+		}
+		// Non-knife melee as demoman (keeps its charge-shield loadout; never unequip).
+		Vars::Aimbot::Melee::AutoTrickstab.Value = false;
+		Vars::Aimbot::Melee::TrickstabAssist.Value = false;
+		// Insta-kill crits so targets die on hit and bots respawn (diverse targets).
+		Vars::CritHack::ForceCrits.Value = true;
+		Vars::CritHack::AlwaysMeleeCrit.Value = true;
+		Vars::CritHack::MeleeRefillEnabled.Value = true;
+		Vars::CritHack::MeleeRefillTarget.Value = 4;
+		// Recharge bank.
+		Vars::Doubletap::PassiveRecharge.Value = 67;
+		Vars::Doubletap::RechargeLimit.Value = 22;
+		if (g_iTestPhase == 1)
+		{
+			// AutoWarp. Cycle plain / charge-early / charge-late per attempt; "plain"
+			// just disables ChargeReach so the warp is a normal melee warp.
+			Vars::Aimbot::Melee::AutoWarp.Value = true;
+			Vars::Aimbot::Melee::ChargeReach.Value = g_iTestMode != 0;
+			Vars::Aimbot::Melee::ChargeTiming.Value = (g_iTestMode == 1)
+				? Vars::Aimbot::Melee::ChargeTimingEnum::Early
+				: Vars::Aimbot::Melee::ChargeTimingEnum::Late;
+			Vars::Doubletap::Warp.Value = true;
+			Vars::Doubletap::Doubletap.Value = true;	// DT always on; cooperates (guarded off mid-warp)
+			Vars::Doubletap::AntiWarp.Value = false;
+			return;
+		}
+		// Phase 2: melee doubletap + antiwarp. Hug the target, don't shift, warp away
+		// the smack delay for an instant hit. Swing prediction covers only the deficit
+		// (smack delay - charged ticks); the rest is warped by the doubletap.
+		Vars::Aimbot::Melee::AutoWarp.Value = false;
+		Vars::Aimbot::Melee::ChargeReach.Value = false;
+		Vars::Aimbot::Melee::SwingPrediction.Value = true;
+		Vars::Aimbot::General::AutoShoot.Value = true;
+		Vars::Aimbot::General::AimType.Value = Vars::Aimbot::General::AimTypeEnum::Silent;
+		Vars::Doubletap::Doubletap.Value = true;
+		Vars::Doubletap::AntiWarp.Value = true;
+		Vars::Doubletap::Warp.Value = false;
+	}
+
+	// Ensure the right class + melee weapon. joinclass uses the EXISTING loadout
+	// (demoman keeps its charge shield); slot3 selects melee. Local player only -
+	// bots are never touched. Returns true once ready to run attempts.
+	bool TrickstabTestSetupPhase(CTFPlayer* pLocal)
+	{
+		const int iWantClass = (g_iTestPhase == 0) ? TF_CLASS_SPY : TF_CLASS_DEMOMAN;
+		auto pWep = H::Entities.GetWeapon();
+		const bool bMeleeOk = pWep && SDK::GetWeaponType(pWep) == EWeaponType::MELEE
+			&& (g_iTestPhase == 0 ? pWep->GetWeaponID() == TF_WEAPON_KNIFE
+				: pWep->GetWeaponID() != TF_WEAPON_KNIFE);
+		if (pLocal->IsAlive() && pLocal->m_iClass() == iWantClass)
+		{
+			if (bMeleeOk)
+				return true;
+			TrickstabTestCommand("slot3", pLocal);
+			return false;
+		}
+		// Class not active yet: request it (desired class latches, respawn follows). Also re-issue
+		// when dead even if the desired class already matches - the finish `kill` leaves the player
+		// dead with the same desired class, and without a fresh joinclass there is no respawn.
+		const float flNow = I::GlobalVars->curtime;
+		if ((pLocal->m_iDesiredPlayerClass() != iWantClass || !pLocal->IsAlive()) && flNow >= g_flTestClassAt)
+		{
+			TrickstabTestCommand(g_iTestPhase == 0 ? "joinclass spy" : "joinclass demoman", pLocal);
+			g_flTestClassAt = flNow + 1.f;
+		}
+		return false;
+	}
+
+	void TrickstabTestFinish(CTFPlayer* pLocal)
+	{
+		g_iTestStage = 3;
+		std::ofstream file;
+		file.open("C:/gitProjects/amalgam-unibox/output/trickstab_unit_test.txt", std::ios_base::app);
+		file << std::format("Trickstab unit test finished: {} {} attempt(s), map {}, {:.0f} s, built " __DATE__ " " __TIME__ "\n",
+			g_iTestAttempts, (g_iTestPhase == 0 ? "stab" : (g_iTestPhase == 1 ? "warp" : "dt")), SDK::GetLevelName(), g_flTestStart > 0.f ? I::GlobalVars->curtime - g_flTestStart : 0.f);
+		file.close();
+		SDK::Output("trickstab_test", std::format("Unit test finished: {} {} attempt(s); unloading.", g_iTestAttempts, (g_iTestPhase == 0 ? "stab" : (g_iTestPhase == 1 ? "warp" : "dt"))).c_str(),
+			SUCCESS_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST | OUTPUT_MENU | OUTPUT_DEBUG, ICON_MD_INFO);
+		// End of test: kill the player so the next run starts from spawn.
+		I::EngineClient->ClientCmd_Unrestricted("kill");
+		U::Core.m_bUnload = true;
+	}
+}
+
+void CAutoTrickstab::RunUnitTest(CTFPlayer* pLocal, CUserCmd* pCmd)
+{
+	if (!pLocal || !I::EngineClient || !I::GlobalVars || !pCmd)
+		return;
+	if (g_iTestStage == 3)
+	{
+		SetCommandMovement(pCmd, { 0.f, 0.f });
+		return;
+	}
+
+	// The test needs these on regardless of what the loaded config says.
+	TrickstabTestApplyVars();
+
+	// Diagnostic: why is the setup not producing attempts? Log the gate state every 2s.
+	{
+		static float s_flDiagAt = 0.f;
+		if (I::GlobalVars->curtime >= s_flDiagAt)
+		{
+			s_flDiagAt = I::GlobalVars->curtime + 2.f;
+			auto pW = H::Entities.GetWeapon();
+			const Vec3 vP = pLocal->m_vecOrigin();
+			std::ofstream dbg("C:/gitProjects/amalgam-unibox/output/test_setup_diag.txt", std::ios_base::app);
+			dbg << std::format("ct={:.1f} inGame={} alive={} class={} desired={} wpn={} melee={} focus={} menu={} con={} pos=[{:.0f},{:.0f},{:.0f}] stage={} ready={}\n",
+				I::GlobalVars->curtime, I::EngineClient->IsInGame() ? 1 : 0, pLocal->IsAlive() ? 1 : 0,
+				pLocal->m_iClass(), pLocal->m_iDesiredPlayerClass(), pW ? pW->GetWeaponID() : -1,
+				(pW && SDK::GetWeaponType(pW) == EWeaponType::MELEE) ? 1 : 0,
+				SDK::IsGameWindowInFocus() ? 1 : 0,
+				I::EngineVGui->IsGameUIVisible() ? 1 : 0, I::EngineClient->Con_IsVisible() ? 1 : 0,
+				vP.x, vP.y, vP.z, g_iTestStage, g_bTestPhaseReady ? 1 : 0);
+		}
+	}
+
+	if (!I::EngineClient->IsInGame() || SDK::GetLevelName().find("tr_walkway_rc2") == std::string::npos)
+	{
+		if (g_iTestStage == 0)
+			SDK::Output("trickstab_test", "Unit test: loading tr_walkway_rc2", INFO_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST | OUTPUT_MENU | OUTPUT_DEBUG);
+		g_iTestStage = 1;
+		TrickstabTestCommand("changelevel tr_walkway_rc2", pLocal);
+		return;
+	}
+
+	if (g_iTestStage != 2)
+	{
+		g_iTestStage = 2;
+		g_flTestStart = I::GlobalVars->curtime;
+		g_flTestPhaseStart = I::GlobalVars->curtime;
+		// One feature per load: output\unittest_mode.txt selects "stab" (default),
+		// "warp" (AutoWarp) or "dt" (melee doubletap + antiwarp), tested in isolation.
+		std::ifstream tModeFile("C:/gitProjects/amalgam-unibox/output/unittest_mode.txt");
+		if (tModeFile)
+		{
+			std::string sMode;
+			tModeFile >> sMode;
+			if (sMode == "warp")
+				g_iTestPhase = 1;
+			else if (sMode == "dt")
+				g_iTestPhase = 2;
+		}
+	}
+
+	// Recovery: if stuck dead / without a class for too long (map or player state corrupted by a
+	// charge carrying us out of bounds), force a fresh map load. Cooldown avoids a reload loop.
+	{
+		static float s_flNoClassSince = 0.f;
+		static float s_flLastRecover = -100.f;
+		const float flNowR = I::GlobalVars->curtime;
+		if (!pLocal->IsAlive() || pLocal->m_iClass() == 0)
+		{
+			if (s_flNoClassSince == 0.f) s_flNoClassSince = flNowR;
+			if (flNowR - s_flNoClassSince > 12.f && flNowR - s_flLastRecover > 25.f)
+			{
+				s_flLastRecover = flNowR;
+				s_flNoClassSince = 0.f;
+				TrickstabTestCommand("changelevel tr_walkway_rc2", pLocal);
+				return;
+			}
+		}
+		else s_flNoClassSince = 0.f;
+	}
+
+	// Ensure the right class + melee weapon (joinclass uses the existing loadout;
+	// the demoman keeps its charge shield - we never unequip it).
+	if (!TrickstabTestSetupPhase(pLocal))
+		return;
+	if (!pLocal->IsAlive())
+		return;
+
+	if (!g_bTestPhaseReady)
+	{
+		g_bTestPhaseReady = true;
+		g_flTestReturnAt = I::GlobalVars->curtime + 0.5f; // one teleport when the phase starts
+	}
+
+	const float flNow = I::GlobalVars->curtime;
+	const int iLimit = (g_iTestPhase == 0) ? TRICKSTAB_TEST_ATTEMPTS
+		: (g_iTestPhase == 1) ? AUTOWARP_TEST_ATTEMPTS : DT_TEST_ATTEMPTS;
+
+	// Safety: never hang the run - finish after a generous timeout.
+	if (flNow - g_flTestPhaseStart > 150.f)
+	{
+		TrickstabTestFinish(pLocal);
+		return;
+	}
+
+	const bool bCommitting = (g_iTestPhase == 0) ? IsCommitting()
+		: (g_iTestPhase == 1) ? F::AimbotMelee.IsWarpActive() : F::Ticks.m_bDoubletap;
+	if (bCommitting)
+	{
+		if (!g_bTestWasCommitting)
+		{
+			++g_iTestAttempts;
+			const char* sMode = g_iTestPhase == 0
+				? (g_iTestMode == 0 ? "spot" : "walk")
+				: g_iTestPhase == 1
+					? (g_iTestMode == 0 ? "plain" : (g_iTestMode == 1 ? "charge-early" : "charge-late"))
+					: "dt-antiwarp";
+			const char* sPhase = g_iTestPhase == 0 ? "stab" : (g_iTestPhase == 1 ? "warp" : "dt");
+			SDK::Output("trickstab_test", std::format("Unit test: {} attempt {} of {} ({})", sPhase, g_iTestAttempts, iLimit, sMode).c_str(),
+				INFO_COLOR, OUTPUT_CONSOLE | OUTPUT_MENU | OUTPUT_DEBUG);
+			{
+				std::ofstream dbg("C:/gitProjects/amalgam-unibox/output/test_attempts.txt", std::ios_base::app);
+				dbg << std::format("phase={} mode={} attempt={} chargeReach={} timing={}\n",
+					g_iTestPhase, g_iTestMode, g_iTestAttempts,
+					Vars::Aimbot::Melee::ChargeReach.Value ? 1 : 0, int(Vars::Aimbot::Melee::ChargeTiming.Value));
+			}
+		}
+		g_bTestWasCommitting = true;
+		return; // never touch movement or position during a commit
+	}
+	if (g_bTestWasCommitting)
+	{
+		// The commit just ended (hit or miss). Phase 0 alternates spot/walk;
+		// phase 1 cycles plain/charge-early/charge-late. Only the one fixed spot
+		// is ever teleported to.
+		g_bTestWasCommitting = false;
+		if (g_iTestPhase == 0)
+		{
+			g_iTestMode = 1 - g_iTestMode;
+			if (g_iTestMode == 0)
+				g_flTestReturnAt = flNow + 1.f;
+		}
+		else if (g_iTestPhase == 1)
+		{
+			g_iTestMode = (g_iTestMode + 1) % 3;
+			g_flTestReturnAt = flNow + 1.f;
+		}
+		// Phase 2 (dt) keeps walking at bots; no teleport, no mode cycle.
+		if (g_iTestAttempts >= iLimit)
+		{
+			TrickstabTestFinish(pLocal);
+			return;
+		}
+	}
+
+	if ((g_iTestPhase == 0 && g_iTestMode == 1) || g_iTestPhase == 2)
+	{
+		// dt starts from spawn after the class respawn; the bots are dormant from there. Teleport to
+		// the middle spot first so the walk-at-bot input has live targets, then walk.
+		if (g_iTestPhase == 2 && g_flTestReturnAt > 0.f && flNow >= g_flTestReturnAt)
+		{
+			if (TrickstabTestAtSpot(pLocal))
+				g_flTestReturnAt = 0.f;
+			else
+				TrickstabTestTeleport(pLocal);
+		}
+		TrickstabTestWalk(pLocal, pCmd);
+		return;
+	}
+	// Recover if we drifted/fell off the spot between commits (a charge can carry us below the
+	// platform): re-arm the teleport so we always return to the middle spot, not just after a commit.
+	if (g_flTestReturnAt <= 0.f && !TrickstabTestAtSpot(pLocal))
+		g_flTestReturnAt = flNow;
+	const bool bReturnDue = g_flTestReturnAt > 0.f && flNow >= g_flTestReturnAt;
+	// Always end up back on the middle spot: right after load, and after every
+	// commit (hit or miss). Retry until ACTUALLY at the spot - setpos silently does
+	// nothing while dead/respawning (e.g. right after joinclass), so a single send
+	// can leave us at spawn. Same reliable positioning as the trickstab test.
+	if (bReturnDue)
+	{
+		if (TrickstabTestAtSpot(pLocal))
+			g_flTestReturnAt = 0.f;
+		else
+			TrickstabTestTeleport(pLocal);
+		// Diagnostic: if the spot is never reached, the commands are being refused.
+		if (flNow >= g_flTestDiagAt)
+		{
+			g_flTestDiagAt = flNow + 3.f;
+			const Vec3 vSpot = { TRICKSTAB_TEST_POS[0], TRICKSTAB_TEST_POS[1], TRICKSTAB_TEST_POS[2] };
+			SDK::Output("trickstab_test", std::format("Unit test: waiting for teleport, {:.0f} units from the spot, cheats {}", (pLocal->m_vecOrigin() - vSpot).Length2D(), H::ConVars.FindVar("sv_cheats") ? H::ConVars.FindVar("sv_cheats")->GetString() : "?").c_str(),
+				INFO_COLOR, OUTPUT_CONSOLE | OUTPUT_DEBUG);
 		}
 	}
 }
+#endif

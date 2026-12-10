@@ -3,11 +3,14 @@
 #ifndef TEXTMODE
 
 #include "Components.h"
+#include "../../CritHack/CritRefillSettings.h"
+#include "../../Aimbot/AimbotMelee/MeleePreview.h"
 #include "../../AntiCheatCompatibility/AntiCheatCompatibility.h"
 #include "../../Configs/Configs.h"
 #include "../../Binds/Binds.h"
 #include "../../Players/PlayerUtils.h"
 #include "../../Misc/AutoQueue/MvmQueue.h"
+#include "../../Misc/SmartAvoid.h"
 #include "../../Misc/Radio/Radio.h"
 #include "../../Simulation/ProjectileSimulation/ProjectileSimulation.h"
 #include "../../../Utils/Log/Log.h"
@@ -165,6 +168,11 @@ static void AimbotGeneral()
 			FToggle(Vars::CritHack::ForceCrits);
 			FToggle(Vars::CritHack::AvoidRandomCrits);
 			FToggle(Vars::CritHack::AlwaysMeleeCrit);
+			FToggle(Vars::CritHack::MeleeRefillEnabled);
+			PushTransparent(!Vars::CritHack::MeleeRefillEnabled.Value);
+			FSlider(Vars::CritHack::MeleeRefillTarget);
+			FTooltip("Maintain this many available melee crits by swinging at air when no target can be reached before the swing and cooldown finish. 0 disables.");
+			PopTransparent();
 			FToggle(Vars::CritHack::CritEffects);
 		}
 		PopDisabled();
@@ -244,6 +252,9 @@ static void AimbotWeapons()
 		FToggle(Vars::Aimbot::Melee::AutoTrickstab);
 		PushTransparent(!Vars::Aimbot::Melee::AutoTrickstab.Value);
 		{
+			FToggle(Vars::Aimbot::Melee::TrickstabDraw);
+			FTooltip("Shows the current simulated stab paths, with one marker per simulated tick.");
+			FColorPicker(Vars::Aimbot::Melee::TrickstabPathColor);
 			FToggle(Vars::Aimbot::Melee::TrickstabAssist);
 			PushTransparent(!Vars::Aimbot::Melee::TrickstabAssist.Value);
 			{
@@ -255,7 +266,10 @@ static void AimbotWeapons()
 		FToggle(Vars::Aimbot::Melee::AutoWarp);
 		PushTransparent(!Vars::Aimbot::Melee::AutoWarp.Value);
 		{
-			FDropdown(Vars::Aimbot::Melee::AutoWarpMode);
+			FToggle(Vars::Aimbot::Melee::WarpDraw);
+			FTooltip("Tick marks show the simulated foot path to impact. The white cross marks your live position. Green/red shows whether the simulation passed the melee check.");
+			FColorPicker(Vars::Aimbot::Melee::WarpInRangeColor);
+			FColorPicker(Vars::Aimbot::Melee::WarpOutOfRangeColor);
 		}
 		PopTransparent();
 		FToggle(Vars::Aimbot::Melee::ChargeReach);
@@ -369,7 +383,6 @@ static void AimbotWeapons()
 				FToggle(Vars::Aimbot::Melee::SwingAccountPing);
 				FDropdown(Vars::Aimbot::Melee::SwingValidateMode);
 				FDropdown(Vars::Aimbot::Melee::BackstabFlags);
-				FToggle(Vars::Aimbot::Melee::TrickstabDraw);
 
 				EndPopup();
 			}
@@ -993,12 +1006,6 @@ static void HvHTicks()
 		{
 			FToggle(Vars::AutoPeek::Warp);
 			FToggle(Vars::AutoPeek::FakePeek);
-			PushTransparent(!Vars::AutoPeek::FakePeek.Value);
-			{
-				FSlider(Vars::AutoPeek::FakePeekWindow);
-				FToggle(Vars::AutoPeek::WarpBack);
-			}
-			PopTransparent();
 		}
 		PopDisabled();
 	} EndSection();
@@ -1141,6 +1148,7 @@ static void MiscMain()
 
 		Subheader("Jumping");
 		FToggle(Bunnyhop);
+		FToggle(SmartAvoid);
 		FToggle(EdgeJump);
 		FToggle(AutoJumpbug);
 		FToggle(BreakJump);

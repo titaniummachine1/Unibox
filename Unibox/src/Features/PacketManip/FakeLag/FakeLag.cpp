@@ -2,6 +2,7 @@
 
 #include "../../Ticks/Ticks.h"
 #include "../../Aimbot/AutoRocketJump/AutoRocketJump.h"
+#include "../../Aimbot/AimbotMelee/CombatTelemetry.h"
 #include "../PacketBuffer/PacketBuffer.h"
 
 bool CFakeLag::IsAllowed(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
@@ -93,6 +94,20 @@ void CFakeLag::Prediction(CTFPlayer* pLocal, CUserCmd* pCmd)
 
 void CFakeLag::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 {
+	// The tick shifter alone owns packet timing during a burst. In particular,
+	// blast-jump preservation must not bypass the normal FakeLag guards.
+	if (F::Ticks.m_bWarp || F::Ticks.m_bDoubletap)
+	{
+		if (g_CombatTelemetry.IsCapturing())
+			g_CombatTelemetry.LogEvent("SHIFT_FAKELAG_SUPPRESSED", std::format(
+				"{{\"cmd\":{},\"warp\":{},\"doubletap\":{},\"choke\":{}}}",
+				pCmd->command_number, F::Ticks.m_bWarp ? 1 : 0, F::Ticks.m_bDoubletap ? 1 : 0,
+				I::ClientState->chokedcommands));
+		m_iGoal = 0;
+		m_bUnducking = m_bPreservingBlast = false;
+		m_vLastPosition = pLocal->m_vecOrigin();
+		return;
+	}
 	if (!m_iGoal)
 	{
 		switch (Vars::Fakelag::Fakelag.Value)

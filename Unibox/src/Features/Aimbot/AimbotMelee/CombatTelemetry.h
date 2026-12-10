@@ -15,6 +15,7 @@ public:
 		int m_iTickCount = 0;
 		float m_flCurTime = 0.f;
 		int m_iCmdNum = 0;
+		int m_iSequenceNum = 0;
 		int m_iCmdTickCount = 0;
 		int m_iTickBase = 0;
 		int m_iShiftedTicks = 0;
@@ -71,8 +72,8 @@ private:
 	static std::string FormatSnap(int iSession, const TickSnap_t& t)
 	{
 		return std::format(
-			"{{\"sid\":{},\"kind\":\"tick\",\"tc\":{},\"ct\":{:.4f},\"cmd\":{},\"ctc\":{},\"tb\":{},\"shift\":{},\"goal\":{},\"choke\":{},\"warp\":{},\"send\":{},\"psil\":{},\"atk\":{},\"btn\":{},\"pos\":[{:.2f},{:.2f},{:.2f}],\"vel\":[{:.1f},{:.1f},{:.1f}],\"cang\":[{:.2f},{:.2f}],\"eang\":[{:.2f},{:.2f}],\"chg\":{},\"meter\":{:.1f},\"smack\":{:.4f},\"cst\":{},\"wcom\":{},\"wstep\":{},\"tcom\":{},\"tleft\":{},\"tbon\":{},\"tent\":{},\"tpos\":[{:.2f},{:.2f},{:.2f}],\"tyaw\":{:.2f},\"tdist\":{:.2f}}}",
-			iSession, t.m_iTickCount, t.m_flCurTime, t.m_iCmdNum, t.m_iCmdTickCount,
+			"{{\"sid\":{},\"kind\":\"tick\",\"tc\":{},\"ct\":{:.4f},\"cmd\":{},\"seq\":{},\"ctc\":{},\"tb\":{},\"shift\":{},\"goal\":{},\"choke\":{},\"warp\":{},\"send\":{},\"psil\":{},\"atk\":{},\"btn\":{},\"pos\":[{:.2f},{:.2f},{:.2f}],\"vel\":[{:.1f},{:.1f},{:.1f}],\"cang\":[{:.2f},{:.2f}],\"eang\":[{:.2f},{:.2f}],\"chg\":{},\"meter\":{:.1f},\"smack\":{:.4f},\"cst\":{},\"wcom\":{},\"wstep\":{},\"tcom\":{},\"tleft\":{},\"tbon\":{},\"tent\":{},\"tpos\":[{:.2f},{:.2f},{:.2f}],\"tyaw\":{:.2f},\"tdist\":{:.2f}}}",
+			iSession, t.m_iTickCount, t.m_flCurTime, t.m_iCmdNum, t.m_iSequenceNum, t.m_iCmdTickCount,
 			t.m_iTickBase, t.m_iShiftedTicks, t.m_iShiftedGoal, t.m_iChoked,
 			t.m_bWarp ? 1 : 0, t.m_bSendPacket ? 1 : 0, t.m_bPSilent ? 1 : 0, t.m_iAttacking, t.m_iButtons,
 			t.m_vLocalPos.x, t.m_vLocalPos.y, t.m_vLocalPos.z,
@@ -107,6 +108,8 @@ private:
 	}
 
 public:
+	bool IsCapturing() const { return m_bCapturing; }
+
 	void Trigger(const char* szTag, const std::string& sDetail)
 	{
 		if (!m_bCapturing)

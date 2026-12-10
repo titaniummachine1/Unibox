@@ -120,7 +120,7 @@ static bool ModulesLoaded()
 			return false;
 
 		if (!uRandomStream)
-			uRandomStream = U::Memory.FindSignature("client.dll", "48 8B 0D ? ? ? ? F3 0F 59 CA 44 8D 42");
+			uRandomStream = U::Memory.FindSignature("client.dll", "48 8B 0D ? ? ? ? 33 D2 F3 44 0F 59 C6");
 		if (!uRandomStream || !*reinterpret_cast<void**>(U::Memory.RelToAbs(uRandomStream)))
 			return false;
 	}

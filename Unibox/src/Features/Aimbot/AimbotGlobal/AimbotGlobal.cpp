@@ -66,9 +66,14 @@ CrosshairRecord_t CAimbotGlobal::GetCrosshairRecord(CTFPlayer* pLocal, CBaseEnti
 std::vector<Target_t> CAimbotGlobal::ManageTargets(std::vector<Target_t>(*GetTargets)(CTFPlayer* pLocal, CTFWeaponBase* pWeapon), CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
 	int iMethod, int iMaxTargets)
 {
+	return ManageTargets(GetTargets(pLocal, pWeapon), pWeapon, iMethod, iMaxTargets);
+}
+
+std::vector<Target_t> CAimbotGlobal::ManageTargets(std::vector<Target_t> vTargets, CTFWeaponBase* pWeapon,
+	int iMethod, int iMaxTargets)
+{
 	PROJ_ZONE(TargetSelect);
 
-	auto vTargets = GetTargets(pLocal, pWeapon);
 	SortTargetsPre(vTargets, iMethod);
 
 	int iPriorityIdx = GetPriorityIdx(pWeapon);

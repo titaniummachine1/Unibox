@@ -1,8 +1,16 @@
 #include "CritHack.h"
+#include "CritRefillSettings.h"
 
 #include "../Ticks/Ticks.h"
+#include "../Aimbot/AimbotMelee/AimbotMelee.h"
+#include "../Aimbot/AimbotMelee/AutoTrickstab.h"
+#include "../Aimbot/AimbotMelee/CombatTelemetry.h"
+#include "../PacketManip/PacketBuffer/PacketBuffer.h"
 #include "../AntiCheatCompatibility/AntiCheatCompatibility.h"
 #include "../ImGui/IndicatorPanel.h"
+#ifndef TEXTMODE
+#include "../ImGui/Menu/Menu.h"
+#endif
 
 #define WEAPON_RANDOM_RANGE				10000
 #define TF_DAMAGE_CRIT_MULTIPLIER		3.0f
@@ -570,6 +578,150 @@ void CCritHack::Reset()
 
 
 
+static constexpr float MeleeRefillReadyWindow(float flSwing, float flFireDelay)
+{
+	return std::max(2.f * flSwing, flFireDelay);
+}
+static_assert(MeleeRefillReadyWindow(0.2f, 0.8f) >= 0.8f);
+static_assert(MeleeRefillReadyWindow(0.3f, 0.1f) >= 0.6f);
+
+static constexpr float MeleeRefillSafetyRadius(float flRange, float flHullRadius, float flTargetRadius,
+	float flLocalSpeed, float flTargetSpeed, float flWindow)
+{
+	return flRange + flHullRadius + flTargetRadius + (flLocalSpeed + flTargetSpeed) * flWindow;
+}
+static_assert(MeleeRefillSafetyRadius(48.f, 0.f, 0.f, 300.f, 300.f, 1.f) == 648.f);
+
+// Only refill when the current swing is clear and no known target could be
+// reached before the weapon is ready to begin its next swing.
+struct MeleeRefillCheck_t
+{
+	const char* m_szReason = "ready";
+	int m_iEntity = -1;
+	float m_flDistance = 0.f;
+	float m_flReach = 0.f;
+	float m_flWindow = 0.f;
+};
+
+static bool IsMeleeRefillSafe(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd, MeleeRefillCheck_t& tCheck)
+{
+	const float flSwing = pWeapon->GetSmackDelay();
+	const float flFireDelay = pWeapon->GetFireRate();
+	if (!std::isfinite(flSwing) || !std::isfinite(flFireDelay) || flSwing <= 0.f || flFireDelay <= 0.f)
+	{
+		tCheck.m_szReason = "invalid_weapon_timing";
+		return false;
+	}
+
+	float flLatency = 0.f;
+	if (auto pNetChan = I::EngineClient->GetNetChannelInfo())
+		flLatency = std::max(pNetChan->GetLatency(FLOW_OUTGOING), 0.f) + std::max(pNetChan->GetLatency(FLOW_INCOMING), 0.f);
+	if (!std::isfinite(flLatency))
+	{
+		tCheck.m_szReason = "invalid_latency";
+		return false;
+	}
+	tCheck.m_flWindow = MeleeRefillReadyWindow(flSwing, flFireDelay)
+		+ std::clamp(flLatency, 0.f, 1.f)
+		+ TICKS_TO_TIME(std::max(I::ClientState->chokedcommands, 0));
+
+	float flRange = SDK::AttribHookValue(float(pWeapon->GetSwingRange()), "melee_range_multiplier", pWeapon);
+	float flHull = SDK::AttribHookValue(18.f, "melee_bounds_multiplier", pWeapon);
+	const float flScale = std::max(pLocal->m_flModelScale(), 1.f);
+	flRange *= flScale;
+	flHull *= flScale;
+	const float flLocalSpeed = std::max(pLocal->CalculateMaxSpeed(), pLocal->m_vecVelocity().Length2D());
+	if (!std::isfinite(flRange) || !std::isfinite(flHull) || !std::isfinite(flLocalSpeed)
+		|| flRange <= 0.f || flHull < 0.f || flLocalSpeed < 0.f)
+	{
+		tCheck.m_szReason = "invalid_movement";
+		return false;
+	}
+
+	const Vec3 vEye = pLocal->GetShootPos();
+	constexpr float kSqrt2 = 1.414214f;
+	for (const auto eGroup : { EntityEnum::PlayerEnemy, EntityEnum::BuildingEnemy, EntityEnum::WorldNPC })
+	{
+		for (auto pTarget : H::Entities.GetGroup(eGroup))
+		{
+			if (!pTarget || pTarget == pLocal || pTarget->IsDormant())
+				continue;
+			if (pTarget->IsPlayer())
+			{
+				auto pPlayer = pTarget->As<CTFPlayer>();
+				if (!pPlayer->IsAlive() || pPlayer->IsAGhost())
+					continue;
+			}
+
+			const Vec3 vOffset = pTarget->m_vecOrigin() - vEye;
+			const Vec3 vTargetVelocity = pTarget->GetAbsVelocity();
+			const Vec3 vMins = pTarget->m_vecMins(), vMaxs = pTarget->m_vecMaxs();
+			const float flRadius = kSqrt2 * std::max({ fabsf(vMins.x), fabsf(vMins.y), fabsf(vMaxs.x), fabsf(vMaxs.y) });
+			if (!std::isfinite(vTargetVelocity.x) || !std::isfinite(vTargetVelocity.y) || !std::isfinite(flRadius)
+				|| !std::isfinite(vOffset.x) || !std::isfinite(vOffset.y))
+			{
+				tCheck.m_szReason = "invalid_target";
+				return false;
+			}
+			const float flDistance = vOffset.Length2D();
+			if (!std::isfinite(flDistance))
+			{
+				tCheck.m_szReason = "invalid_target";
+				return false;
+			}
+			const float flApproachSpeed = flDistance > 0.f
+				? std::max(-(vOffset.x * vTargetVelocity.x + vOffset.y * vTargetVelocity.y) / flDistance, 0.f) : 0.f;
+			const float flReach = MeleeRefillSafetyRadius(flRange, kSqrt2 * flHull, flRadius,
+				std::max(flLocalSpeed, 0.f), flApproachSpeed, tCheck.m_flWindow);
+			if (vOffset.Length2DSqr() <= flReach * flReach)
+			{
+				tCheck.m_szReason = "target_near";
+				tCheck.m_iEntity = pTarget->entindex();
+				tCheck.m_flDistance = flDistance;
+				tCheck.m_flReach = flReach;
+				return false;
+			}
+		}
+	}
+
+	Vec3 vForward;
+	Math::AngleVectors(pCmd->viewangles, &vForward);
+	const Vec3 vEnd = vEye + vForward * flRange;
+	CTraceFilterCollideable tFilter(pLocal);
+	tFilter.m_iPlayer = PLAYER_ALL;
+	tFilter.m_bMisc = true;
+	CGameTrace tTrace = {};
+	SDK::TraceHull(vEye, vEnd, {}, {}, MASK_SOLID, &tFilter, &tTrace);
+	if (tTrace.fraction < 1.f || tTrace.startsolid || tTrace.allsolid)
+	{
+		tCheck.m_szReason = "line_blocked";
+		return false;
+	}
+	SDK::TraceHull(vEye, vEnd, { -flHull, -flHull, -flHull }, { flHull, flHull, flHull }, MASK_SOLID, &tFilter, &tTrace);
+	if (tTrace.fraction < 1.f || tTrace.startsolid || tTrace.allsolid)
+	{
+		tCheck.m_szReason = "hull_blocked";
+		return false;
+	}
+	return true;
+}
+
+static void LogMeleeRefillStatus(CTFWeaponBase* pWeapon, int iAvailable, int iTarget, int iPotential,
+	const MeleeRefillCheck_t& tCheck)
+{
+	static float flLastStatus = -1.f;
+	const float flNow = I::GlobalVars->realtime;
+	if (flNow < flLastStatus)
+		flLastStatus = -1.f;
+	if (flLastStatus >= 0.f && flNow - flLastStatus < 1.f)
+		return;
+	flLastStatus = flNow;
+	g_CombatTelemetry.LogEvent("CRIT_REFILL_STATUS", std::format(
+		"{{\"reason\":\"{}\",\"available\":{},\"target\":{},\"potential\":{},\"bucket\":{:.1f},\"entity\":{},\"distance\":{:.1f},\"reach\":{:.1f},\"window\":{:.3f}}}",
+		tCheck.m_szReason, iAvailable, iTarget, iPotential, pWeapon->m_flCritTokenBucket(),
+		tCheck.m_iEntity, tCheck.m_flDistance, tCheck.m_flReach, tCheck.m_flWindow));
+}
+
 int CCritHack::GetCritRequest(CUserCmd* pCmd, CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 {
 	bool bCanCrit = m_iAvailableCrits > 0 && !m_bCritBanned;
@@ -596,8 +748,88 @@ void CCritHack::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 		return;
 
 	UpdateInfo(pLocal, pWeapon);
-	if (pLocal->IsCritBoosted() || pWeapon->m_flCritTime() > I::GlobalVars->curtime || !WeaponCanCrit(pWeapon))
+	const bool bCritBoosted = pLocal->IsCritBoosted();
+	const bool bCritWindow = pWeapon->m_flCritTime() > I::GlobalVars->curtime;
+	const bool bCanCrit = WeaponCanCrit(pWeapon);
+	const bool bKnife = pWeapon->GetWeaponID() == TF_WEAPON_KNIFE;
+	// Spy knife never banks melee crits: a refill swing only burns cloak time
+	// and reveals position for zero payoff, so it stays off unconditionally.
+	const bool bRefillEnabled = m_bMelee && !bKnife && Vars::CritHack::MeleeRefillEnabled.Value;
+	const int iRequestedTarget = std::clamp(Vars::CritHack::MeleeRefillTarget.Value, 0, 20);
+	if (bCritBoosted || bCritWindow || !bCanCrit)
+	{
+		if (bRefillEnabled)
+		{
+			MeleeRefillCheck_t tCheck;
+			tCheck.m_szReason = bCritBoosted ? "crit_boosted" : bCritWindow ? "crit_window" : "weapon_cannot_crit";
+			LogMeleeRefillStatus(pWeapon, m_iAvailableCrits, iRequestedTarget, m_iPotentialCrits, tCheck);
+		}
 		return;
+	}
+
+	bool bMenuOpen = false;
+#ifndef TEXTMODE
+	bMenuOpen = F::Menu.m_bIsOpen;
+#endif
+	static auto tf_weapon_criticals_melee = H::ConVars.FindVar("tf_weapon_criticals_melee");
+	if (!tf_weapon_criticals_melee)
+		tf_weapon_criticals_melee = H::ConVars.FindVar("tf_weapon_criticals_melee");
+	static float flLastRefillTime = -1.f, flNextRefillTime = 0.f;
+	const float flRealTime = I::GlobalVars->realtime;
+	if (flLastRefillTime >= 0.f && flRealTime < flLastRefillTime)
+		flLastRefillTime = -1.f, flNextRefillTime = 0.f;
+	const int iRefillTarget = std::min(iRequestedTarget, m_iPotentialCrits);
+	if (m_bMelee && bKnife && Vars::CritHack::MeleeRefillEnabled.Value)
+	{
+		MeleeRefillCheck_t tCheck;
+		tCheck.m_szReason = "spy_knife";
+		LogMeleeRefillStatus(pWeapon, m_iAvailableCrits, iRequestedTarget, m_iPotentialCrits, tCheck);
+	}
+	if (bRefillEnabled)
+	{
+		MeleeRefillCheck_t tCheck;
+		if (!iRequestedTarget) tCheck.m_szReason = "target_zero";
+		else if (iRefillTarget <= 0) tCheck.m_szReason = "no_potential";
+		else if (m_iAvailableCrits >= iRefillTarget) tCheck.m_szReason = "target_reached";
+		else if (bMenuOpen || I::EngineVGui->IsGameUIVisible() || I::EngineClient->Con_IsVisible() || !SDK::IsGameWindowInFocus())
+			tCheck.m_szReason = "menu_or_focus";
+		else if (!tf_weapon_criticals_melee || tf_weapon_criticals_melee->GetInt() == 0)
+			tCheck.m_szReason = "melee_crits_disabled";
+		else if (pLocal->m_iNextMeleeCrit() != 0) tCheck.m_szReason = "charge_crit_reserved";
+		else if (flRealTime < flNextRefillTime) tCheck.m_szReason = "refill_cooldown";
+		else if (F::AntiCheatCompatibility.Active()) tCheck.m_szReason = "compatibility_mode";
+		else if (F::Ticks.m_bWarp || F::Ticks.m_bDoubletap || F::Ticks.m_bRecharge
+			|| F::AimbotMelee.IsWarpActive() || F::AimbotMelee.IsChargeBusy() || F::AutoTrickstab.IsCommitting())
+			tCheck.m_szReason = "shift_or_charge";
+		else if (F::AimbotMelee.m_bFiringSolution || F::PacketBuffer.HasPendingMeleeSwing()
+			|| pLocal->InCond(TF_COND_SHIELD_CHARGE) || (pCmd->buttons & (IN_ATTACK | IN_ATTACK2)) || pCmd->weaponselect)
+			tCheck.m_szReason = "combat_or_input";
+		else if (!pLocal->CanAttack() || !G::CanPrimaryAttack || !pWeapon->CanPrimaryAttack()
+			|| pWeapon->m_flSmackTime() >= 0.f)
+			tCheck.m_szReason = "weapon_cooldown";
+		else if (pWeapon->GetDamage() <= 0.f || SDK::AttribHookValue(0, "hit_self_on_miss", pWeapon) > 0)
+			tCheck.m_szReason = "unsafe_weapon";
+		else if (IsMeleeRefillSafe(pLocal, pWeapon, pCmd, tCheck))
+		{
+			// Refill must never spend the crit it is trying to bank.
+			const int iNonCrit = GetCritCommand(pWeapon, pCmd->command_number, false);
+			if (iNonCrit)
+			{
+				pCmd->buttons |= IN_ATTACK;
+				pCmd->command_number = iNonCrit;
+				pCmd->random_seed = MD5_PseudoRandom(iNonCrit) & std::numeric_limits<int>::max();
+				flLastRefillTime = flRealTime;
+				flNextRefillTime = flRealTime + std::max(pWeapon->GetFireRate(), pWeapon->GetSmackDelay()) + TICK_INTERVAL;
+				g_CombatTelemetry.LogEvent("CRIT_REFILL_SWING", std::format(
+					"{{\"cmd\":{},\"available\":{},\"target\":{},\"potential\":{},\"bucket\":{:.1f},\"window\":{:.3f}}}",
+					iNonCrit, m_iAvailableCrits, iRefillTarget, m_iPotentialCrits,
+					pWeapon->m_flCritTokenBucket(), tCheck.m_flWindow));
+				return;
+			}
+			tCheck.m_szReason = "no_noncrit_seed";
+		}
+		LogMeleeRefillStatus(pWeapon, m_iAvailableCrits, iRequestedTarget, m_iPotentialCrits, tCheck);
+	}
 
 	if (pWeapon->GetWeaponID() == TF_WEAPON_MINIGUN && pCmd->buttons & IN_ATTACK)
 		pCmd->buttons &= ~IN_ATTACK2;

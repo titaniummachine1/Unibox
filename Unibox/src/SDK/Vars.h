@@ -521,7 +521,7 @@ NAMESPACE_BEGIN(Vars)
 				Early, Late);
 			CVar(ChargeBot, "Charge bot", false);
 			CVar(ChargeBotFOV, "Charge bot FOV", 30.f, SLIDER_CLAMP | SLIDER_PRECISION, 5.f, 90.f);
-			CVar(TrickstabDraw, "Trickstab draw", false, NOSAVE | DEBUGVAR);
+			CVar(TrickstabDraw, "Trickstab draw", false, DEBUGVAR);
 
 			CVar(SwingTicks, "Swing ticks", 13, NOSAVE | DEBUGVAR | SLIDER_MIN, 0, 14);
 			CVar(SwingPredictLag, "Swing predict lag", true, NOSAVE | DEBUGVAR);

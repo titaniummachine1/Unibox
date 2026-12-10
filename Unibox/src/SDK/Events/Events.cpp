@@ -11,6 +11,7 @@
 #include "../../Features/PacketManip/AntiAim/AntiAim.h"
 #include "../../Features/Output/Output.h"
 #include "../../Features/Resolver/Resolver.h"
+#include "../../Features/Ticks/Ticks.h"
 #include "../../Features/Simulation/NeuralPrediction/NeuralPrediction.h"
 #include "../../Features/Visuals/Visuals.h"
 #include "../../Features/Visuals/Hitmarker/Hitmarker.h"
@@ -127,6 +128,7 @@ void CEventListener::FireGameEvent(IGameEvent* pEvent)
 	case FNV1A::Hash32Const("player_hurt"):
 	{
 		F::Resolver.PlayerHurt(pEvent);
+		F::Ticks.OnEnemyDamage(pEvent);
 		const int iVictim = I::EngineClient->GetPlayerForUserID(pEvent->GetInt("userid"));
 		const int iAttacker = I::EngineClient->GetPlayerForUserID(pEvent->GetInt("attacker"));
 		if (pLocal && iAttacker == pLocal->entindex())
@@ -143,6 +145,7 @@ void CEventListener::FireGameEvent(IGameEvent* pEvent)
 	}
 	case FNV1A::Hash32Const("player_death"):
 	{
+		F::Ticks.OnEnemyKill(pEvent);
 		const int iVictim = I::EngineClient->GetPlayerForUserID(pEvent->GetInt("userid"));
 		const int iAttacker = I::EngineClient->GetPlayerForUserID(pEvent->GetInt("attacker"));
 		if (pLocal && iAttacker == pLocal->entindex())

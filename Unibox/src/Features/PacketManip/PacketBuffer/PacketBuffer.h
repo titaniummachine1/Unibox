@@ -1,5 +1,6 @@
 #pragma once
 #include "../../../SDK/SDK.h"
+#include "FakePeekRollingState.h"
 
 struct BufferedCmd_t
 {
@@ -16,13 +17,34 @@ struct BufferedCmd_t
 class CPacketBuffer
 {
 private:
+	using FakePeekWindow_t = FakePeekRollingState<CUserCmd, MAX_NEW_COMMANDS>;
+	using FakePeekBatch_t = FakePeekWindow_t::Batch;
 	BufferedCmd_t m_tCmds[MULTIPLAYER_BACKUP] = {};
+	FakePeekWindow_t m_tRollingWindow = {};
+	FakePeekBatch_t m_tRollingBatch = {};
+	std::array<CUserCmd, MAX_NEW_COMMANDS> m_aRollingOriginals = {};
+	std::array<FakePeekWindow_t::Edit, MAX_NEW_COMMANDS> m_aRollingShifted = {};
+	std::size_t m_iRollingPatchedCount = 0;
+	int m_iRollingDepth = 0;
+	bool m_bRollingSendPrepared = false;
+	bool m_bRollingCommitPending = false;
+	bool m_bRollingDrainPending = false;
+	bool m_bSuppressBackupAfterCommit = false;
+	bool m_bPeekBudgetExhausted = false;
+	// "The peek owns this command's movement". Decided by PrePrediction when a
+	// roll starts and by RunPeek when the peek owns the tick; applied once, by
+	// FinalizePeekCommand, so position in CreateMove decides the winner.
+	bool m_bPeekOwnsMovement = false;
+	int m_iPeekMovementTicks = 0;
 	int m_iChokedRun = 0;
 	int m_iRunStart = 0;
 	int m_iPendingSwingCmd = 0;
 
-	void DropChokedRun(int iRunStart, int iCommandNumber);
+	bool DropChokedRun(int iRunStart, int iCommandNumber);
 	void ApplyPendingMeleeSwing(int iReleaseCommandNumber);
+	bool CanStartRolling(CTFPlayer* pLocal) const;
+	void StartRolling(CTFPlayer* pLocal);
+	void CancelRollingSend();
 
 public:
 	bool m_bPeekPlaced = false;
@@ -38,8 +60,21 @@ public:
 	bool CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, int& iSwingOffset) const;
 	void RequestMeleeSwing(int iInjectCommandNumber);
 	bool HasPendingMeleeSwing() const { return m_iPendingSwingCmd > 0; }
-	bool ShouldWarpBack() const { return m_bPeekCommitted && Vars::AutoPeek::FakePeek.Value && Vars::AutoPeek::WarpBack.Value; }
+	bool ShouldWarpBack() const { return m_bPeekCommitted && Vars::AutoPeek::FakePeek.Value; }
 	int GetChokedRun() const { return m_iChokedRun; }
+	bool IsRollingActive() const { return m_tRollingWindow.Active(); }
+	bool RollingShouldSend() const;
+	int RollingDepth() const { return m_iRollingDepth; }
+	void PrePrediction(CTFPlayer* pLocal, CUserCmd* pCmd);
+	void FinalizePeekCommand(CUserCmd* pCmd);
+	bool PrepareRollingSend();
+	void ConfirmRollingSend();
+	bool SuppressBackupForNextMove() const { return m_bSuppressBackupAfterCommit; }
+	void ConfirmPostCommitMove() { m_bSuppressBackupAfterCommit = false; }
+	void CancelPreparedRollingSend() { CancelRollingSend(); }
+	void AbortRollingForWarp();
+	int RollingSendCount() const { return m_bRollingSendPrepared ? static_cast<int>(m_tRollingBatch.count) : 0; }
+	int RollingPendingCount() const { return static_cast<int>(m_tRollingWindow.Size()); }
 
 	void Snapshot(CUserCmd* pCmd, bool bSendPacket);
 	void RunPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket);

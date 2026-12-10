@@ -4,6 +4,7 @@
 #include "../Simulation/ProjectileSimulation/ProjectileSimulation.h"
 #include "../Aimbot/AimbotProjectile/AimbotProjectile.h"
 #include "../Aimbot/Aimbot.h"
+#include "../Aimbot/AimbotMelee/MeleePreview.h"
 #include "CameraWindow/CameraWindow.h"
 #include "Groups/Groups.h"
 #include "Materials/Materials.h"
@@ -861,6 +862,33 @@ void CVisuals::DrawEffects()
 
 		H::Draw.RenderLine(tLine.m_paOrigin.first, tLine.m_paOrigin.second, tLine.m_tColor, tLine.m_bZBuffer);
 	}
+	const auto fDrawMeleePreview = [&](const std::vector<DrawLine_t>& vLines)
+	{
+		for (const auto& tLine : vLines)
+		{
+			const auto& [vStart, vEnd] = tLine.m_paOrigin;
+			if (tLine.m_flTime >= I::GlobalVars->realtime && tLine.m_tColor.a
+				&& is_finite_vec3(vStart) && is_finite_vec3(vEnd))
+				H::Draw.RenderLine(vStart, vEnd, tLine.m_tColor, tLine.m_bZBuffer);
+		}
+	};
+	if (Vars::Aimbot::Melee::AutoTrickstab.Value && Vars::Aimbot::Melee::TrickstabDraw.Value)
+		fDrawMeleePreview(MeleePreview::Trickstab);
+	if (Vars::Aimbot::Melee::AutoWarp.Value && Vars::Aimbot::Melee::WarpDraw.Value)
+	{
+		fDrawMeleePreview(MeleePreview::Warp);
+		if (auto pLocal = H::Entities.GetLocal(); pLocal && pLocal->IsAlive()
+			&& (F::Ticks.m_bWarp || pLocal->InCond(TF_COND_SHIELD_CHARGE)
+				|| (!MeleePreview::Warp.empty() && MeleePreview::Warp.back().m_flTime >= I::GlobalVars->realtime)))
+		{
+			const Vec3 vPos = pLocal->GetAbsOrigin() + Vec3(0, 0, 4);
+			if (is_finite_vec3(vPos))
+			{
+				H::Draw.RenderLine(vPos - Vec3(9, 0, 0), vPos + Vec3(9, 0, 0), Color_t(255, 255, 255), true);
+				H::Draw.RenderLine(vPos - Vec3(0, 9, 0), vPos + Vec3(0, 9, 0), Color_t(255, 255, 255), true);
+			}
+		}
+	}
 	for (auto& tPath : G::PathStorage)
 	{
 		bool bTimed = tPath.m_flTime < 0.f;
@@ -1224,7 +1252,7 @@ void CVisuals::FOV(CTFPlayer* pLocal, CViewSetup* pView)
 	}
 }
 
-void CVisuals::ThirdPerson(CTFPlayer* pLocal, CViewSetup* pView)
+void CVisuals::ThirdPerson(CTFPlayer* pLocal, CViewSetup* pView, const Vec3& vEyeOrigin)
 {
 	if (!pLocal->IsAlive() || F::Spectate.HasTarget())
 	{
@@ -1255,9 +1283,8 @@ void CVisuals::ThirdPerson(CTFPlayer* pLocal, CViewSetup* pView)
 		vOffset += vUp * Vars::Visuals::Thirdperson::Up.Value * flScale;
 		vOffset -= vForward * Vars::Visuals::Thirdperson::Distance.Value * flScale;
 
-		Vec3 vOrigin = pLocal->GetEyePosition(); //pView->origin
-		Vec3 vStart = vOrigin;
-		Vec3 vEnd = vOrigin + vOffset;
+		const Vec3 vStart = bForce ? pLocal->GetEyePosition() : vEyeOrigin;
+		Vec3 vEnd = vStart + vOffset;
 
 		if (Vars::Visuals::Thirdperson::Collision.Value)
 		{

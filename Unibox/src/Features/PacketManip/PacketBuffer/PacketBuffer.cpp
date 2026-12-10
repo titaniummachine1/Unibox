@@ -1,7 +1,295 @@
 #include "PacketBuffer.h"
 
 #include "../../Ticks/Ticks.h"
+#include "../../Aimbot/AimbotMelee/AutoTrickstab.h"
 #include "../../AntiCheatCompatibility/AntiCheatCompatibility.h"
+#include "../../Aimbot/AimbotMelee/CombatTelemetry.h"
+#include "../../Aimbot/AimbotHitscan/AimbotHitscan.h"
+#include "../../Simulation/MovementSimulation/MovementSimulation.h"
+#include "../../Createmove/CommandMovement.h"
+#include "../../../Utils/Profiler/Profiler.h"
+#include "FakePeekCapture.h"
+#include "FakePeekPlan.h"
+#include "FakePeekSteering.h"
+#include "FakePeekWall.h"
+
+static constexpr int NewCommandChokeLimitFor(int iServerLimit)
+{
+	return std::max(std::min(iServerLimit, MAX_NEW_COMMANDS) - 1, 0);
+}
+static_assert(NewCommandChokeLimitFor(24) == 14);
+static_assert(NewCommandChokeLimitFor(8) == 7);
+static_assert(NewCommandChokeLimitFor(1) == 0);
+
+static constexpr bool BufferedSwingFitsFor(int iServerLimit, int iChoked, int iRun, int iOffset)
+{
+	const int iCap = NewCommandChokeLimitFor(iServerLimit);
+	return iOffset > 0 && iChoked >= iOffset && iRun >= iOffset
+		&& iChoked <= iCap && iRun <= iCap;
+}
+static_assert(BufferedSwingFitsFor(24, 13, 13, 13));
+static_assert(BufferedSwingFitsFor(24, 14, 14, 14));
+static_assert(!BufferedSwingFitsFor(24, 15, 15, 13));
+static_assert(!BufferedSwingFitsFor(8, 8, 8, 7));
+
+static int FakePeekChokeLimit()
+{
+	// Backup commands are replayed only for packet loss, not as normal new
+	// movement. Leave room for the current command in the 15-command packet.
+	return NewCommandChokeLimitFor(F::Ticks.m_iMaxUsrCmdProcessTicks);
+}
+
+namespace
+{
+	struct FakePeekCaptureSlot_t
+	{
+		int m_iSequence = 0;
+		MoveStorage m_tMove = {};
+	};
+	std::array<FakePeekCaptureSlot_t, MULTIPLAYER_BACKUP> s_aFakePeekCaptures = {};
+}
+
+void FakePeekCaptureBeforePrediction(CTFPlayer* pLocal, int iSequence)
+{
+	if (iSequence <= 0)
+		return;
+	auto& tSlot = s_aFakePeekCaptures[iSequence % MULTIPLAYER_BACKUP];
+	tSlot.m_iSequence = 0;
+	if (!Vars::AutoPeek::Enabled.Value || !Vars::AutoPeek::FakePeek.Value
+		|| !pLocal || !pLocal->IsAlive() || !pLocal->m_hGroundEntity()
+		|| pLocal->m_vecVelocity().Length2D() > 5.f
+		|| F::Ticks.m_bWarp || F::Ticks.m_bDoubletap)
+		return;
+	PERF_SCOPE("FakePeek.Capture");
+	MoveStorage tMove = {};
+	if (!F::MoveSim.Initialize(pLocal, tMove, false, false, false) || tMove.m_bFailed)
+		return;
+	tSlot.m_tMove = std::move(tMove);
+	tSlot.m_iSequence = iSequence;
+}
+
+bool FakePeekGetCapture(int iSequence, MoveStorage& tMove)
+{
+	if (iSequence <= 0)
+		return false;
+	const auto& tSlot = s_aFakePeekCaptures[iSequence % MULTIPLAYER_BACKUP];
+	if (tSlot.m_iSequence != iSequence)
+		return false;
+	tMove = tSlot.m_tMove;
+	return true;
+}
+
+// Build a candidate for one side, beginning at the caller's saved pre-command
+// state. This is geometry only: it does not schedule scope, shoot, modify
+// buffered commands or prove that the server will accept or reproduce it.
+bool FakePeekBuildGeometryPlan(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
+	const CUserCmd* pCmd, const MoveStorage& tAnchor, const Vec3& vEyeOffset,
+	int iSide, int iMaxTicks, FakePeekGeometryPlan_t& tPlan)
+{
+	PERF_SCOPE("FakePeek.PlanSide");
+	tPlan = {};
+	if (!pLocal || !pWeapon || !pCmd || tAnchor.m_pPlayer != pLocal || tAnchor.m_bFailed
+		|| !tAnchor.m_bOnGround || tAnchor.m_bCharging || tAnchor.m_iWaterLevel > 1
+		|| (iSide != -1 && iSide != 1))
+		return false;
+	iMaxTicks = std::clamp(iMaxTicks, 0, MAX_NEW_COMMANDS);
+
+	Vec3 vForward, vRight;
+	Math::AngleVectors({ 0.f, pCmd->viewangles.y, 0.f }, &vForward, &vRight);
+	Vec3 vWish = vRight * float(iSide);
+	vWish.z = 0.f;
+	if (vWish.Length2D() < 1e-5f)
+		return false;
+	vWish /= vWish.Length2D();
+
+	// The Lua restarts when a glancing wall changes the direction; keep this
+	// bounded and use the real movement simulator instead of its fixed speed.
+	for (int iAttempt = 0; iAttempt < 3; ++iAttempt)
+	{
+		MoveStorage tMove = tAnchor;
+		tMove.m_iCacheSlot = -1;
+		tMove.m_tGround = tMove.m_tAir = { MoveModelEnum::Input };
+		tMove.m_iHopTicks = -1;
+		tMove.m_bBunnyHop = false;
+		tMove.m_vPath.clear();
+		auto& mv = tMove.m_MoveData;
+		mv.m_vecViewAngles = { 0.f, pCmd->viewangles.y, 0.f };
+		tMove.m_flViewYaw = pCmd->viewangles.y;
+		tPlan = {};
+		bool bRestart = false;
+
+		for (int i = 0; i < iMaxTicks; ++i)
+		{
+			// Probe above step height, as in the Lua, so climbable edges are
+			// left to the movement simulator rather than treated as walls.
+			const Vec3 vFrom = mv.m_vecAbsOrigin + Vec3(0.f, 0.f, tMove.m_tPhysics.m_flStepSize);
+			const float flProbe = std::max(mv.m_flMaxSpeed, 0.f) * TICK_INTERVAL;
+			CGameTrace tTrace = {};
+			CTraceFilterWorldAndPropsOnly tFilter(pLocal);
+			SDK::TraceHull(vFrom, vFrom + vWish * flProbe, tMove.m_vMins, tMove.m_vMaxs,
+				MASK_PLAYERSOLID, &tFilter, &tTrace);
+			if (tTrace.startsolid || tTrace.allsolid)
+				return false;
+			if (tTrace.fraction < 1.f && std::fabs(tTrace.plane.normal.z) < 0.7f)
+			{
+				FakePeekDirection2D tAligned = {};
+				if (!FakePeekAlignWall({ vWish.x, vWish.y },
+					{ tTrace.plane.normal.x, tTrace.plane.normal.y }, tAligned))
+					return false;
+				const Vec3 vAligned(tAligned.x, tAligned.y, 0.f);
+				if ((vAligned - vWish).Length2D() > 1e-4f)
+				{
+					vWish = vAligned;
+					bRestart = true;
+					break;
+				}
+			}
+
+			mv.m_flForwardMove = vWish.Dot(vForward) * 450.f;
+			mv.m_flSideMove = vWish.Dot(vRight) * 450.f;
+			mv.m_flUpMove = 0.f;
+			const Vec3 vBefore = mv.m_vecAbsOrigin;
+			F::MoveSim.RunTick(tMove, false);
+			if (tMove.m_bFailed || !tMove.m_bOnGround || mv.m_vecAbsOrigin.DistTo2D(vBefore) < 1e-4f)
+				return false;
+			if (mv.m_vecAbsOrigin.DistTo2D(tAnchor.m_MoveData.m_vecAbsOrigin) > Vars::AutoPeek::FakePeekWindow.Value)
+				return false;
+			tPlan.m_aSteps[tPlan.m_iSteps++] = {
+				mv.m_vecAbsOrigin, mv.m_flForwardMove, mv.m_flSideMove,
+				vForward * mv.m_flForwardMove + vRight * mv.m_flSideMove
+			};
+
+			Target_t tTarget = {};
+			bool bHit = false;
+			{
+				PERF_SCOPE("FakePeek.TargetQuery");
+				bHit = F::AimbotHitscan.FindTargetFrom(pLocal, pWeapon, pCmd, mv.m_vecAbsOrigin + vEyeOffset, tTarget);
+			}
+			if (bHit)
+			{
+				tPlan.m_iTarget = tTarget.m_pEntity->entindex();
+				tPlan.m_iHitbox = tTarget.m_nAimedHitbox;
+				tPlan.m_vAim = tTarget.m_vAngleTo;
+				tPlan.m_bBacktrack = tTarget.m_bBacktrack && tTarget.m_pRecord;
+				if (tPlan.m_bBacktrack)
+					tPlan.m_flTargetSimTime = tTarget.m_pRecord->m_flSimTime;
+				return true;
+			}
+		}
+		if (!bRestart)
+			break;
+	}
+	return false;
+}
+
+bool FakePeekApplyPlanStep(CUserCmd* pCmd, const FakePeekPlanStep_t& tStep)
+{
+	if (!pCmd)
+		return false;
+	float flForward, flSide;
+	if (!FakePeekProjectMovement(pCmd->viewangles.y, tStep.m_vWorldMove.x, tStep.m_vWorldMove.y, flForward, flSide))
+		return false;
+	pCmd->forwardmove = flForward;
+	pCmd->sidemove = flSide;
+	pCmd->upmove = 0.f;
+	pCmd->buttons &= ~(IN_JUMP | IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
+	if (pCmd->forwardmove > 1.f) pCmd->buttons |= IN_FORWARD;
+	else if (pCmd->forwardmove < -1.f) pCmd->buttons |= IN_BACK;
+	if (pCmd->sidemove > 1.f) pCmd->buttons |= IN_MOVERIGHT;
+	else if (pCmd->sidemove < -1.f) pCmd->buttons |= IN_MOVELEFT;
+	return true;
+}
+
+// Preview remains separate from committing a shot: this is the state before
+// the current command, not yet the state before the oldest unsent command.
+static void PreviewFakePeek(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, const CUserCmd* pCmd)
+{
+	if (!pLocal || !pLocal->IsAlive() || !pWeapon || !pCmd
+		|| G::PrimaryWeaponType != EWeaponType::HITSCAN
+		|| !pLocal->m_hGroundEntity() || pLocal->m_vecVelocity().Length2D() > 5.f
+		|| F::Ticks.m_bWarp || F::Ticks.m_bDoubletap)
+		return;
+
+	const int iSequence = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
+	// This throttle affects the visual preview only, not shot validation.
+	// Large mouse movements refresh sooner, but still cap the work rate.
+	static int iLastSequence = 0;
+	static Vec3 vLastView = {};
+	const Vec3 vView = G::OriginalCmd.viewangles;
+	const bool bViewChanged = std::fabs(std::remainder(vView.y - vLastView.y, 360.f)) >= 4.f
+		|| std::fabs(vView.x - vLastView.x) >= 4.f;
+	const int iPreviewInterval = bViewChanged ? 2 : 3;
+	if (iLastSequence > 0 && iSequence >= iLastSequence && iSequence - iLastSequence < iPreviewInterval)
+		return;
+	iLastSequence = iSequence;
+	vLastView = vView;
+
+	PERF_SCOPE("FakePeek.Preview");
+	MoveStorage tAnchor = {};
+	if (!FakePeekGetCapture(iSequence, tAnchor) || tAnchor.m_pPlayer != pLocal || tAnchor.m_bFailed)
+		return;
+
+	// OriginalCmd is captured before aimbot/anti-aim changes. Mouse yaw
+	// therefore rotates the search without rotating the real player's body.
+	CUserCmd tView = *pCmd;
+	tView.viewangles = vView;
+	const Vec3 vEyeOffset = tAnchor.m_vViewOffset;
+	const int iTicks = std::min(FakePeekChokeLimit(), MAX_NEW_COMMANDS);
+	if (iTicks <= 0)
+		return;
+
+	static int iSide = 1;
+	FakePeekGeometryPlan_t tPlan = {};
+	bool bTarget = FakePeekBuildGeometryPlan(pLocal, pWeapon, &tView, tAnchor, vEyeOffset, iSide, iTicks, tPlan);
+	if (!bTarget)
+	{
+		FakePeekGeometryPlan_t tOther = {};
+		const bool bOtherTarget = FakePeekBuildGeometryPlan(pLocal, pWeapon, &tView, tAnchor, vEyeOffset, -iSide, iTicks, tOther);
+		if (bOtherTarget || tOther.m_iSteps > tPlan.m_iSteps)
+		{
+			tPlan = tOther;
+			iSide = -iSide;
+		}
+	}
+	if (!tPlan.m_iSteps)
+		return;
+
+	static float flLastParticle = -1.f;
+	const float flNow = I::GlobalVars->realtime;
+	if (flNow < flLastParticle || flLastParticle < 0.f || flNow - flLastParticle >= 0.35f)
+	{
+		flLastParticle = flNow;
+		H::Particles.DispatchParticleEffect("ping_circle", tPlan.m_aSteps[tPlan.m_iSteps - 1].m_vFeet, {});
+	}
+}
+
+// Input slots are indexed by sequence, not by command_number: CritHack may
+// deliberately alter command_number without changing its input-ring slot.
+static std::array<int, MULTIPLAYER_BACKUP> s_aBufferedCommandNumbers = {};
+
+static CRC32_t BufferedCommandChecksum(const CUserCmd& tCmd)
+{
+	// Match CUserCmd::GetChecksum in TF2. The vtable, padding and predicted
+	// flag are not part of the checksum.
+	CRC32_t uCRC;
+	CRC32_Init(&uCRC);
+	auto fAdd = [&](const auto& tField) { CRC32_ProcessBuffer(&uCRC, &tField, int(sizeof(tField))); };
+	fAdd(tCmd.command_number);
+	fAdd(tCmd.tick_count);
+	fAdd(tCmd.viewangles);
+	fAdd(tCmd.forwardmove);
+	fAdd(tCmd.sidemove);
+	fAdd(tCmd.upmove);
+	fAdd(tCmd.buttons);
+	fAdd(tCmd.impulse);
+	fAdd(tCmd.weaponselect);
+	fAdd(tCmd.weaponsubtype);
+	fAdd(tCmd.random_seed);
+	fAdd(tCmd.mousedx);
+	fAdd(tCmd.mousedy);
+	CRC32_Final(&uCRC);
+	return uCRC;
+}
 
 static bool CanWalkStraight(CTFPlayer* pLocal, const Vec3& vFrom, const Vec3& vTo)
 {
@@ -21,19 +309,320 @@ static bool CanWalkStraight(CTFPlayer* pLocal, const Vec3& vFrom, const Vec3& vT
 	return trace.fraction >= 1.f && !trace.startsolid && !trace.allsolid;
 }
 
-template <typename Fn>
-static bool PatchVerifiedCmd(int iCommandNumber, Fn&& fnEdit)
+static bool CanPatchBufferedCmd(int iSequence)
 {
-	const int iSlot = iCommandNumber % MULTIPLAYER_BACKUP;
+	if (iSequence <= 0 || !I::Input || !I::Input->m_pCommands
+		|| !I::Input->m_pVerifiedCommands || !I::ClientState)
+		return false;
+	const int iSlot = iSequence % MULTIPLAYER_BACKUP;
+	CUserCmd* pEngine = &I::Input->m_pCommands[iSlot];
+	const auto* pSnapshot = F::PacketBuffer.Get(iSequence);
+	return pEngine && I::Input->m_pVerifiedCommands && pSnapshot && pSnapshot->m_bChoked
+		&& iSequence > I::ClientState->lastoutgoingcommand
+		&& iSequence <= I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands
+		&& pEngine->command_number == s_aBufferedCommandNumbers[iSlot]
+		&& pEngine->tick_count == pSnapshot->iTickCount;
+}
+
+template <typename Fn>
+static bool PatchVerifiedCmd(int iSequence, Fn&& fnEdit)
+{
+	if (iSequence <= 0)
+		return false;
+	const int iSlot = iSequence % MULTIPLAYER_BACKUP;
+	if (!CanPatchBufferedCmd(iSequence))
+	{
+		if (g_CombatTelemetry.IsCapturing())
+			g_CombatTelemetry.LogEvent("BUFFERED_CMD_PATCH_FAILED", std::format(
+				"{{\"seq\":{},\"expectedCommand\":{}}}", iSequence, s_aBufferedCommandNumbers[iSlot]));
+		return false;
+	}
+
 	CUserCmd* pEngine = &I::Input->m_pCommands[iSlot];
 	CVerifiedUserCmd* pVer = &I::Input->m_pVerifiedCommands[iSlot];
-	if (!pEngine || !pVer || pEngine->command_number != iCommandNumber || pVer->m_cmd.command_number != iCommandNumber)
+	const int iOldButtons = pEngine->buttons;
+	fnEdit(pEngine);
+	pVer->m_cmd = *pEngine;
+	pVer->m_crc = BufferedCommandChecksum(pVer->m_cmd);
+	// A choked command was changed after client prediction. Force the engine to
+	// replay unacknowledged commands instead of restoring the old prediction.
+	if (I::Prediction)
+		I::Prediction->m_nCommandsPredicted = 0;
+	if (g_CombatTelemetry.IsCapturing())
+		g_CombatTelemetry.LogEvent("BUFFERED_CMD_REPREDICT", std::format(
+			"{{\"seq\":{},\"cmd\":{},\"oldButtons\":{},\"newButtons\":{}}}",
+			iSequence, pEngine->command_number, iOldButtons, pEngine->buttons));
+	return true;
+}
+
+bool CPacketBuffer::CanStartRolling(CTFPlayer* pLocal) const
+{
+	auto pNetChan = I::ClientState ? I::ClientState->m_NetChannel : nullptr;
+	const int iLimit = std::min(F::Ticks.m_iMaxUsrCmdProcessTicks, MAX_NEW_COMMANDS);
+	return Vars::AutoPeek::Enabled.Value && Vars::AutoPeek::FakePeek.Value && m_bPeekPlaced
+		&& pLocal && pLocal->IsAlive() && pLocal->m_hGroundEntity()
+		&& !m_bPeekCommitted && !m_bPeekReturning
+		&& pLocal->m_vecVelocity().Length2D() <= 5.f
+		&& pLocal->m_vecOrigin().DistTo2D(m_vPeekPivot) < 8.f
+		&& G::PrimaryWeaponType == EWeaponType::HITSCAN
+		&& iLimit >= 2 && I::ClientState && I::ClientState->chokedcommands == 0
+		&& m_iChokedRun == 0 && !m_iPendingSwingCmd && !F::Ticks.m_bWarp && !F::Ticks.m_bDoubletap
+		&& !F::Ticks.m_bRecharge && F::Ticks.m_iShiftedTicks == F::Ticks.m_iShiftedGoal
+		&& pNetChan && pNetChan->m_nChokedPackets == 0
+		&& pNetChan->m_nOutSequenceNr == I::ClientState->lastoutgoingcommand + 1;
+}
+
+void CPacketBuffer::StartRolling(CTFPlayer* pLocal)
+{
+	if (m_tRollingWindow.Active() || !CanStartRolling(pLocal))
+		return;
+	const int iBase = I::ClientState->lastoutgoingcommand;
+	const std::size_t iDepth = static_cast<std::size_t>(
+		NewCommandChokeLimitFor(F::Ticks.m_iMaxUsrCmdProcessTicks));
+	if (!iDepth || !m_tRollingWindow.Begin(iBase, iDepth))
+		return;
+	m_iRollingDepth = static_cast<int>(iDepth);
+	m_bRollingSendPrepared = m_bRollingCommitPending = m_bRollingDrainPending = false;
+	m_bPeekBudgetExhausted = false;
+	m_iPeekMovementTicks = 0;
+}
+
+// One place writes the peek's frozen movement, so the peek can never win a
+// tick by having written earlier: it wins only if nothing better runs later.
+static void FreezePeekMovement(CUserCmd* pCmd)
+{
+	SetCommandMovement(pCmd, {});
+}
+
+void CPacketBuffer::AbortRollingForWarp()
+{
+	if (!m_tRollingWindow.Active())
+		return;
+	// Called by the sender when a warp takes ownership of the stream: a roll
+	// rewrites the ring's release order, so the two cannot coexist. Restore
+	// anything already staged before dropping the window, otherwise the game
+	// would send commands we no longer track.
+	CancelRollingSend();
+	m_tRollingWindow = {};
+	m_iRollingDepth = 0;
+	m_bRollingSendPrepared = m_bRollingCommitPending = m_bRollingDrainPending = false;
+	m_bPeekBudgetExhausted = false;
+	m_bPeekOwnsMovement = false;
+	m_iPeekMovementTicks = 0;
+	// The warp replays the path and rewinds it, so a pending peek commit or
+	// return has nothing left to do.
+	m_bPeekCommitted = false;
+	m_bPeekReturning = false;
+	m_bPeekRun = false;
+	m_iPeekTicks = 0;
+	g_CombatTelemetry.LogEvent("FAKEPEEK_YIELD_WARP", std::format(
+		"{{\"seq\":{},\"choked\":{},\"pending\":{}}}",
+		I::ClientState ? I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1 : 0,
+		I::ClientState ? I::ClientState->chokedcommands : 0,
+		RollingPendingCount()));
+}
+
+void CPacketBuffer::PrePrediction(CTFPlayer* pLocal, CUserCmd* pCmd)
+{
+	// Decide only. Writing the command here would make the peek win a tick by
+	// being early, which is exactly what CreateMove's writer order must decide.
+	m_bPeekOwnsMovement = false;
+	if (!pLocal || !pCmd)
+		return;
+	const bool bEnabled = Vars::AutoPeek::Enabled.Value && Vars::AutoPeek::FakePeek.Value && m_bPeekPlaced;
+	const bool bMoving = fabsf(pCmd->forwardmove) > 1.f || fabsf(pCmd->sidemove) > 1.f
+		|| (pCmd->buttons & IN_JUMP);
+	const bool bWasActive = m_tRollingWindow.Active();
+	if (bEnabled && !m_tRollingWindow.Active() && !m_bPeekCommitted && !m_bPeekReturning
+		&& bMoving && !(pCmd->buttons & IN_ATTACK))
+		StartRolling(pLocal);
+	// Only freeze on the tick a roll really started. The old mirror of the
+	// pre-start predicate also fired when StartRolling had refused (wrong
+	// weapon, channel busy), freezing movement that no roll owned.
+	const bool bStartedNow = !bWasActive && m_tRollingWindow.Active();
+	m_bPeekOwnsMovement = bStartedNow
+		|| (m_tRollingWindow.Active() && (!bEnabled || m_bPeekBudgetExhausted));
+}
+
+void CPacketBuffer::FinalizePeekCommand(CUserCmd* pCmd)
+{
+	// Lowest-priority movement writer, and the only place the peek touches the
+	// command. Anything that must win (a committed melee plan) runs after this
+	// call and takes the whole movement domain from SetCommandMovement.
+	if (pCmd && m_bPeekOwnsMovement)
+		FreezePeekMovement(pCmd);
+}
+
+bool CPacketBuffer::RollingShouldSend() const
+{
+	if (!m_tRollingWindow.Active())
+		return false;
+	return m_bRollingCommitPending || m_bRollingDrainPending
+		|| m_tRollingWindow.Size() >= static_cast<std::size_t>(m_iRollingDepth);
+}
+
+void CPacketBuffer::CancelRollingSend()
+{
+	if (!m_bRollingSendPrepared)
+		return;
+	for (std::size_t i = 0; i < m_iRollingPatchedCount; ++i)
+	{
+		const int iSequence = m_tRollingBatch.firstSequence + static_cast<int>(i);
+		const CUserCmd tOriginal = m_aRollingOriginals[i];
+		PatchVerifiedCmd(iSequence, [&](CUserCmd* pCmd) { *pCmd = tOriginal; });
+	}
+	m_tRollingWindow.CancelPrepared();
+	m_bRollingSendPrepared = false;
+	m_iRollingPatchedCount = 0;
+	m_tRollingBatch = {};
+}
+
+bool CPacketBuffer::PrepareRollingSend()
+{
+	if (!m_tRollingWindow.Active() || m_bRollingSendPrepared)
+		return false;
+	auto pNetChan = I::ClientState ? I::ClientState->m_NetChannel : nullptr;
+	if (!pNetChan || !I::ClientState
+		|| pNetChan->m_nOutSequenceNr != I::ClientState->lastoutgoingcommand + 1
+		|| pNetChan->m_nChokedPackets != 0)
 		return false;
 
-	fnEdit(pEngine);
-	fnEdit(&pVer->m_cmd);
-	pVer->m_crc = CRC32_ProcessSingleBuffer(&pVer->m_cmd, sizeof(CUserCmd));
+	bool bPrepared = false;
+	if (m_bRollingCommitPending)
+	{
+		std::array<FakePeekWindow_t::Edit, MAX_NEW_COMMANDS> aEdits = {};
+		const std::size_t iCount = m_tRollingWindow.Size();
+		if (!iCount || iCount > aEdits.size())
+			return false;
+		for (std::size_t i = 0; i < iCount; ++i)
+			aEdits[i] = { m_tRollingWindow.At(i)->sequence, m_tRollingWindow.At(i)->original };
+		bPrepared = m_tRollingWindow.PrepareCommit(aEdits.data(), iCount, m_tRollingBatch);
+	}
+	else if (m_bRollingDrainPending)
+		bPrepared = m_tRollingWindow.PrepareDrain(m_tRollingBatch);
+	else
+		bPrepared = m_tRollingWindow.PrepareAged(m_tRollingBatch);
+	if (!bPrepared)
+		return false;
+
+	const bool bShiftPath = !m_tRollingBatch.commit && !m_tRollingBatch.endSession;
+	const std::size_t iPatchCount = bShiftPath ? m_tRollingWindow.Size() : m_tRollingBatch.count;
+	if (iPatchCount > m_aRollingOriginals.size()
+		|| m_tRollingBatch.lastSequence - m_tRollingBatch.firstSequence + 1
+			!= static_cast<int>(m_tRollingBatch.count))
+	{
+		m_tRollingWindow.CancelPrepared();
+		m_tRollingBatch = {};
+		return false;
+	}
+
+	for (std::size_t i = 0; i < iPatchCount; ++i)
+	{
+		const auto* pEntry = m_tRollingWindow.At(i);
+		const int iSequence = m_tRollingBatch.firstSequence + static_cast<int>(i);
+		if (!pEntry || pEntry->sequence != iSequence || !CanPatchBufferedCmd(iSequence))
+		{
+			m_tRollingWindow.CancelPrepared();
+			m_tRollingBatch = {};
+			return false;
+		}
+		m_aRollingOriginals[i] = pEntry->original;
+	}
+
+	// Prepare a full shifted path before touching the input ring. Commands
+	// retain their own identity, tick and weapon data. Copy the original
+	// movement and view angles together: repeatedly rotating/clamping a
+	// diagonal path would otherwise shorten it as the player looks around.
+	if (bShiftPath)
+	{
+		if (!m_tRollingWindow.BuildShifted(m_aRollingShifted.data(), iPatchCount - 1,
+			[](const CUserCmd& tFrom, CUserCmd& tTo)
+		{
+			constexpr int iMovementButtons = IN_JUMP | IN_DUCK | IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT;
+			FakePeekCopyMovement(tFrom, tTo, iMovementButtons);
+			return true;
+		}))
+		{
+			m_tRollingWindow.CancelPrepared();
+			m_tRollingBatch = {};
+			return false;
+		}
+	}
+
+	m_iRollingPatchedCount = iPatchCount;
+	for (std::size_t i = 0; i < iPatchCount; ++i)
+	{
+		const int iSequence = m_tRollingBatch.firstSequence + static_cast<int>(i);
+		const CUserCmd tStaged = bShiftPath && i ? m_aRollingShifted[i - 1].command : m_tRollingBatch.commands[i];
+		if (!PatchVerifiedCmd(iSequence, [&](CUserCmd* pCmd) { *pCmd = tStaged; }))
+		{
+			// The whole range was validated above. Restore every original if
+			// a ring entry changed between validation and application.
+			m_bRollingSendPrepared = true;
+			CancelRollingSend();
+			return false;
+		}
+	}
+
+	if (!m_tRollingBatch.commit)
+	{
+		// Aged speculative input, and every command in a drain, are converted
+		// to neutral anchor commands at the last safe moment. Preserve aim,
+		// duck, weapon and other buttons.
+		const std::size_t iNeutralCount = m_tRollingBatch.endSession ? m_tRollingBatch.count : 1;
+		for (std::size_t i = 0; i < iNeutralCount; ++i)
+		{
+			const int iSequence = m_tRollingBatch.firstSequence + static_cast<int>(i);
+			if (!PatchVerifiedCmd(iSequence, [](CUserCmd* pCmd)
+			{
+				SetCommandMovement(pCmd, {});
+				pCmd->buttons &= ~IN_ATTACK;
+			}))
+			{
+				m_bRollingSendPrepared = true;
+				CancelRollingSend();
+				return false;
+			}
+		}
+	}
+
+	m_bRollingSendPrepared = true;
 	return true;
+}
+
+void CPacketBuffer::ConfirmRollingSend()
+{
+	if (!m_bRollingSendPrepared)
+		return;
+	const bool bCommit = m_tRollingBatch.commit;
+	const bool bEndSession = m_tRollingBatch.endSession;
+	const bool bShiftPath = !bCommit && !bEndSession;
+	const std::size_t iShiftedCount = bShiftPath ? m_iRollingPatchedCount - 1 : 0;
+	if (!m_tRollingWindow.ConfirmSent(m_tRollingBatch))
+	{
+		CancelRollingSend();
+		m_bRollingDrainPending = true;
+		return;
+	}
+	if (bShiftPath && !m_tRollingWindow.ReplaceUnsent(m_aRollingShifted.data(), iShiftedCount))
+	{
+		g_CombatTelemetry.LogEvent("FAKEPEEK_ROLLING_SHIFT_FAILED", "{}");
+		m_bRollingDrainPending = true;
+	}
+	m_bRollingSendPrepared = false;
+	m_iRollingPatchedCount = 0;
+	m_tRollingBatch = {};
+	m_iChokedRun = static_cast<int>(m_tRollingWindow.Size());
+	if (bCommit)
+	{
+		m_bPeekCommitted = true;
+		m_bSuppressBackupAfterCommit = true;
+	}
+	if (bEndSession || bCommit)
+	{
+		m_bRollingCommitPending = m_bRollingDrainPending = false;
+		m_iRollingDepth = 0;
+	}
 }
 
 void CPacketBuffer::Snapshot(CUserCmd* pCmd, bool bSendPacket)
@@ -41,8 +630,13 @@ void CPacketBuffer::Snapshot(CUserCmd* pCmd, bool bSendPacket)
 	if (!pCmd || pCmd->command_number <= 0)
 		return;
 
-	auto& t = m_tCmds[pCmd->command_number % MULTIPLAYER_BACKUP];
-	t.iCommandNumber = pCmd->command_number;
+	const int iSequence = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
+	if (iSequence <= 0)
+		return;
+	const int iSlot = iSequence % MULTIPLAYER_BACKUP;
+	auto& t = m_tCmds[iSlot];
+	t.iCommandNumber = iSequence; // This field identifies the input-ring sequence.
+	s_aBufferedCommandNumbers[iSlot] = pCmd->command_number;
 	t.iTickCount = pCmd->tick_count;
 	t.vViewAngles = { pCmd->viewangles.x, pCmd->viewangles.y, pCmd->viewangles.z };
 	t.flForwardMove = pCmd->forwardmove;
@@ -50,6 +644,20 @@ void CPacketBuffer::Snapshot(CUserCmd* pCmd, bool bSendPacket)
 	t.flUpMove = pCmd->upmove;
 	t.iButtons = pCmd->buttons;
 	t.m_bChoked = !bSendPacket;
+
+	if (m_tRollingWindow.Active())
+	{
+		if (!m_tRollingWindow.Append(iSequence, *pCmd))
+		{
+			m_bRollingDrainPending = true;
+			g_CombatTelemetry.LogEvent("FAKEPEEK_ROLLING_APPEND_FAILED", std::format(
+				"{{\"seq\":{},\"window\":{},\"lastReleased\":{}}}",
+				iSequence, m_tRollingWindow.Size(), m_tRollingWindow.LastReleased()));
+		}
+		m_iChokedRun = static_cast<int>(m_tRollingWindow.Size());
+		m_iPendingSwingCmd = 0;
+		return;
+	}
 
 	if (bSendPacket)
 	{
@@ -59,7 +667,7 @@ void CPacketBuffer::Snapshot(CUserCmd* pCmd, bool bSendPacket)
 	else
 	{
 		if (m_iChokedRun == 0)
-			m_iRunStart = pCmd->command_number;
+			m_iRunStart = iSequence;
 		m_iChokedRun++;
 		m_iPendingSwingCmd = 0;
 	}
@@ -76,15 +684,9 @@ const BufferedCmd_t* CPacketBuffer::Get(int iCommandNumber) const
 
 bool CPacketBuffer::PeekWantsChoke(CTFPlayer* pLocal) const
 {
-	if (!Vars::AutoPeek::Enabled.Value || !Vars::AutoPeek::FakePeek.Value || !m_bPeekPlaced)
-		return false;
-	if (!pLocal || pLocal->m_vecOrigin().DistTo2D(m_vPeekPivot) < 8.f)
-		return false;
-	if (m_bPeekCommitted || m_bPeekReturning)
-		return false;
-	if (G::Attacking == 1 || HasPendingMeleeSwing())
-		return false;
-	return true;
+	// Rolling has its own sender; never fall back to ordinary fakelag for a
+	// fake peek, since that would send the path when its choke limit expires.
+	return false;
 }
 
 bool CPacketBuffer::MeleeWantsChoke(CTFPlayer* pLocal, CTFWeaponBase* pWeapon) const
@@ -96,7 +698,9 @@ bool CPacketBuffer::MeleeWantsChoke(CTFPlayer* pLocal, CTFWeaponBase* pWeapon) c
 	if (HasPendingMeleeSwing() || pWeapon->m_flSmackTime() > 0.f || G::Attacking == 1)
 		return false;
 
-	const int iCap = std::min(F::Ticks.m_iMaxUsrCmdProcessTicks, MAX_COMMANDS) - 2;
+	// The earlier swing must be a new command in the eventual packet. Backups
+	// are normally run only to recover packet loss, not as extra swing history.
+	const int iCap = NewCommandChokeLimitFor(F::Ticks.m_iMaxUsrCmdProcessTicks);
 	return m_iChokedRun < iCap && I::ClientState->chokedcommands < iCap;
 }
 
@@ -118,7 +722,7 @@ bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 
 	const int iSmackTicks = std::max(int(ceilf(flSmackDelay / TICK_INTERVAL)), 1);
 	iSwingOffset = iSmackTicks + 1;
-	if (m_iChokedRun < iSwingOffset || I::ClientState->chokedcommands < iSwingOffset)
+	if (!BufferedSwingFitsFor(F::Ticks.m_iMaxUsrCmdProcessTicks, I::ClientState->chokedcommands, m_iChokedRun, iSwingOffset))
 		return false;
 
 	const int iNowCmd = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
@@ -171,14 +775,75 @@ void CPacketBuffer::RunPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket
 
 	if (!Vars::AutoPeek::Enabled.Value || !Vars::AutoPeek::FakePeek.Value || !m_bPeekPlaced)
 	{
+		if (m_tRollingWindow.Active())
+		{
+			if (!m_tRollingWindow.Size())
+			{
+				m_tRollingWindow.StopEmpty();
+				m_iRollingDepth = 0;
+			}
+			else
+			{
+				m_bRollingCommitPending = false;
+				m_bRollingDrainPending = true;
+			}
+			m_bPeekOwnsMovement = true;
+			*pSendPacket = RollingShouldSend();
+			return;
+		}
 		m_bPeekCommitted = m_bPeekReturning = m_bPeekRun = false;
+		m_bPeekBudgetExhausted = false;
+		m_iPeekMovementTicks = 0;
 		m_iPeekTicks = 0;
 		return;
 	}
 
-	if (pLocal->m_vecOrigin().DistTo2D(m_vPeekPivot) < 8.f)
+	const bool bMovingInput = fabsf(pCmd->forwardmove) > 1.f || fabsf(pCmd->sidemove) > 1.f
+		|| (pCmd->buttons & IN_JUMP);
+	if (m_tRollingWindow.Active())
+	{
+		const bool bCommitAttack = G::Attacking == 1 || HasPendingMeleeSwing();
+		if (bCommitAttack)
+		{
+			// Once the movement budget is spent, attack from the frozen endpoint;
+			// do not smuggle one extra movement tick into the commit burst.
+			if (m_bPeekBudgetExhausted)
+			{
+				m_bPeekOwnsMovement = true;
+			}
+			m_bRollingCommitPending = true;
+			m_bPeekReturning = false;
+			g_CombatTelemetry.LogEvent("FAKEPEEK_ROLLING_COMMIT_REQUEST", std::format(
+				"{{\"seq\":{},\"pending\":{},\"attack\":{}}}",
+				I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1,
+				m_tRollingWindow.Size() + 1, G::Attacking == 1 ? 1 : 0));
+		}
+		else if (m_bPeekBudgetExhausted)
+		{
+			m_bPeekOwnsMovement = true;
+		}
+		else if (++m_iPeekMovementTicks >= m_iRollingDepth)
+			m_bPeekBudgetExhausted = true;
+		*pSendPacket = RollingShouldSend();
+		m_bPeekRun = m_iPeekMovementTicks > 0 || m_tRollingWindow.Size() > 0;
+		return;
+	}
+
+	if (!m_bPeekCommitted && !m_bPeekReturning)
+	{
+		// PrePrediction will start rolling on movement when the channel is
+		// ready. Do not allow another movement feature to bypass that guard.
+		if (bMovingInput && !(pCmd->buttons & IN_ATTACK))
+			m_bPeekOwnsMovement = true;
+		return;
+	}
+
+	const bool bAtPivot = pLocal->m_vecOrigin().DistTo2D(m_vPeekPivot) < 8.f;
+	if (bAtPivot && (m_bPeekCommitted || (!m_bPeekRun && (m_bPeekReturning || !bMovingInput))))
 	{
 		m_bPeekCommitted = m_bPeekReturning = m_bPeekRun = false;
+		m_bPeekBudgetExhausted = false;
+		m_iPeekMovementTicks = 0;
 		m_iPeekTicks = 0;
 		return;
 	}
@@ -186,6 +851,11 @@ void CPacketBuffer::RunPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket
 	const bool bCommitAttack = G::Attacking == 1 || HasPendingMeleeSwing();
 	if (bCommitAttack)
 	{
+		if (!m_bPeekCommitted)
+			g_CombatTelemetry.LogEvent("FAKEPEEK_COMMIT", std::format(
+				"{{\"seq\":{},\"first\":{},\"choked\":{},\"pendingMelee\":{}}}",
+				I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1,
+				m_iRunStart, I::ClientState->chokedcommands, HasPendingMeleeSwing() ? 1 : 0));
 		m_bPeekCommitted = true;
 		m_bPeekReturning = false;
 		m_iPeekTicks = 0;
@@ -194,7 +864,7 @@ void CPacketBuffer::RunPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket
 	else if (!m_bPeekCommitted && !m_bPeekReturning)
 	{
 		m_bPeekRun = true;
-		const int iMaxChoke = std::min(F::Ticks.m_iMaxUsrCmdProcessTicks, MAX_COMMANDS) - 2;
+		const int iMaxChoke = FakePeekChokeLimit();
 		const bool bOverDist = pLocal->m_vecOrigin().DistTo2D(m_vPeekPivot) > Vars::AutoPeek::FakePeekWindow.Value;
 		const bool bOverChoke = I::ClientState->chokedcommands >= iMaxChoke || m_iChokedRun >= iMaxChoke;
 		const bool bBlocked = !CanWalkStraight(pLocal, m_vPeekPivot, pLocal->m_vecOrigin());
@@ -210,15 +880,14 @@ void CPacketBuffer::RunPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket
 
 	if (m_bPeekReturning && m_iPeekTicks == 1)
 	{
-		pCmd->forwardmove = pCmd->sidemove = pCmd->upmove = 0.f;
-		pCmd->buttons &= ~(IN_DUCK | IN_JUMP | IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
-		pCmd->viewangles = m_vPeekPivotAng;
+		m_bPeekOwnsMovement = true;
 		*pSendPacket = true;
 	}
 
-	if (m_bPeekCommitted && Vars::AutoPeek::WarpBack.Value && !F::AntiCheatCompatibility.Active())
+	if (m_bPeekCommitted && !F::AntiCheatCompatibility.Active())
 	{
 		F::Ticks.m_bWarp = true;
+		F::Ticks.m_eWarpOwner = EWarpOwner::Peek;
 		F::Ticks.m_iShiftedGoal = 0;
 	}
 
@@ -226,23 +895,30 @@ void CPacketBuffer::RunPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket
 	{
 		SDK::WalkTo(pCmd, pLocal, m_vPeekPivot);
 		pCmd->buttons &= ~IN_JUMP;
-		const int iMaxChoke = std::min(F::Ticks.m_iMaxUsrCmdProcessTicks, MAX_COMMANDS) - 2;
-		if (Vars::AutoPeek::WarpBack.Value && !F::AntiCheatCompatibility.Active() && m_iChokedRun < iMaxChoke)
+		const int iMaxChoke = FakePeekChokeLimit();
+		if (!F::AntiCheatCompatibility.Active() && m_iChokedRun < iMaxChoke)
 			*pSendPacket = false;
 	}
 }
 
-void CPacketBuffer::DropChokedRun(int iRunStart, int iCommandNumber)
+bool CPacketBuffer::DropChokedRun(int iRunStart, int iCommandNumber)
 {
+	// Validate the complete run before changing any of it. A partial wipe must
+	// never be mistaken for a safely cancelled fake peek.
+	for (int i = iRunStart; i < iCommandNumber; i++)
+		if (!CanPatchBufferedCmd(i))
+			return false;
+
 	for (int i = iRunStart; i < iCommandNumber; i++)
 	{
-		PatchVerifiedCmd(i, [this](CUserCmd* pCmd)
+		if (!PatchVerifiedCmd(i, [](CUserCmd* pCmd)
 		{
 			pCmd->forwardmove = pCmd->sidemove = pCmd->upmove = 0.f;
-			pCmd->buttons &= ~(IN_DUCK | IN_JUMP | IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
-			pCmd->viewangles = m_vPeekPivotAng;
-		});
+			pCmd->buttons &= ~(IN_JUMP | IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
+		}))
+			return false;
 	}
+	return true;
 }
 
 void CPacketBuffer::Release(CUserCmd* pCmd, bool bSendPacket)
@@ -250,28 +926,66 @@ void CPacketBuffer::Release(CUserCmd* pCmd, bool bSendPacket)
 	if (!pCmd || !bSendPacket)
 		return;
 
+	if (m_bPeekRun && !m_bPeekCommitted)
+	{
+		const int iSequence = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
+		if (m_iChokedRun > 0 && !DropChokedRun(m_iRunStart, iSequence))
+		{
+			// Do not silently send a partially cancelled path to the server.
+			G::SendPacket = false;
+			g_CombatTelemetry.LogEvent("FAKEPEEK_CANCEL_FAILED", std::format(
+				"{{\"first\":{},\"last\":{},\"choked\":{}}}", m_iRunStart, iSequence, m_iChokedRun));
+			static bool bWarned = false;
+			if (!bWarned)
+			{
+				SDK::Output("fakepeek", "Cannot safely cancel buffered movement; disable FakePeek and reconnect.", ERROR_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST | OUTPUT_DEBUG);
+				bWarned = true;
+			}
+			return;
+		}
+		// The current command is not in the saved run yet, but is part of the
+		// packet too. Keep duck, aim and weapon buttons; cancel only movement.
+		pCmd->forwardmove = pCmd->sidemove = pCmd->upmove = 0.f;
+		pCmd->buttons &= ~(IN_JUMP | IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
+		auto& tVerified = I::Input->m_pVerifiedCommands[iSequence % MULTIPLAYER_BACKUP];
+		tVerified.m_cmd = *pCmd;
+		tVerified.m_crc = BufferedCommandChecksum(tVerified.m_cmd);
+		if (I::Prediction)
+			I::Prediction->m_nCommandsPredicted = 0;
+		static float flLastCancelLog = -1.f;
+		const float flNow = I::GlobalVars->realtime;
+		if (flNow < flLastCancelLog || flLastCancelLog < 0.f || flNow - flLastCancelLog >= 1.f)
+		{
+			flLastCancelLog = flNow;
+			g_CombatTelemetry.LogEvent("FAKEPEEK_CANCEL", std::format(
+				"{{\"first\":{},\"last\":{},\"choked\":{}}}", m_iRunStart, iSequence, m_iChokedRun));
+		}
+		m_bPeekRun = false;
+		m_iPendingSwingCmd = 0;
+		return;
+	}
 	if (m_iChokedRun <= 0)
 	{
 		m_bPeekRun = false;
 		m_iPendingSwingCmd = 0;
 		return;
 	}
-
-	if (m_bPeekRun && !m_bPeekCommitted)
-	{
-		DropChokedRun(m_iRunStart, pCmd->command_number);
-		m_bPeekRun = false;
-		m_iPendingSwingCmd = 0;
-		return;
-	}
 	m_bPeekRun = false;
 
-	ApplyPendingMeleeSwing(pCmd->command_number);
+	const int iSequence = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
+	ApplyPendingMeleeSwing(iSequence);
 
 	if (!Vars::Fakelag::FakeDuck.Value || F::AntiCheatCompatibility.Active())
 		return;
+	// A committed melee plan replays exact validated movement at exact speeds,
+	// and FakeDuck would force crouch (1/3 walk speed) on top of it: same
+	// input, different physics, guaranteed divergence. Fake-duck yields while
+	// a melee plan owns the stream; use it only where no validated plan does.
+	if (F::AutoTrickstab.IsCommitting()
+		|| (F::Ticks.m_bWarp && F::Ticks.m_eWarpOwner == EWarpOwner::Melee))
+		return;
 
-	for (int i = m_iRunStart; i < pCmd->command_number; i++)
+	for (int i = m_iRunStart; i < iSequence; i++)
 	{
 		PatchVerifiedCmd(i, [](CUserCmd* pEdit)
 		{

@@ -1,6 +1,7 @@
 #include "Ticks.h"
 #include "../PacketManip/PacketBuffer/PacketBuffer.h"
 #include "../Aimbot/AimbotMelee/AutoTrickstab.h"
+#include "../Aimbot/AimbotMelee/CombatTelemetry.h"
 #include "../../Utils/Profiler/Profiler.h"
 
 #include "../PacketManip/AntiAim/AntiAim.h"
@@ -17,10 +18,14 @@
 void CTicks::Reset()
 {
 	m_bDoubletap = m_bRecharge = m_bWarp = m_bRechargeQueue = m_bAntiWarp = m_bTimingUnsure = m_bShifted = false;
+	m_eWarpOwner = EWarpOwner::None;
 	m_bGoalReached = true;
 	m_bFinalTick = false;
 	m_iShiftedTicks = m_iShiftedGoal = m_iShiftStart = 0;
 	m_iWait = m_iDeficit = 0;
+	m_iPostWarpHold = 0;
+	m_iLastDamageTick = 0;
+	m_iSequenceEndTick = m_iSequenceStartTick = 0;
 	m_vShootPos = {};
 	m_vShootAngle = std::nullopt;
 
@@ -274,6 +279,52 @@ void CTicks::OnMoveSent(int iCommand, int iCommands)
 
 void CTicks::Recharge(CTFPlayer* pLocal)
 {
+	// Post-warp blackout: no recharge of any kind until enemy damage/kill
+	// clears it or 7 ticks pass. The commit itself never reaches here (the
+	// warp guard below returns first), so the hold strictly covers AFTER
+	// release.
+	if (m_iPostWarpHold > 0)
+	{
+		m_iPostWarpHold--;
+		m_bRecharge = false;
+		return;
+	}
+	// Sequence-active blackout: while a warp commit or a swing sequence is
+	// live, nothing banks - no goal writes, no deficit payback - moving
+	// bank/goal mid-sequence destabilizes the math the claim was built on.
+	// Resumes after execution + damage, else 7 ticks past sequence end.
+	{
+		auto pSeqWeapon = H::Entities.GetWeapon();
+		const bool bSeqActive = F::AutoTrickstab.IsCommitting()
+			|| (pSeqWeapon && pSeqWeapon->m_flSmackTime() > 0.f)
+			|| m_bDoubletap || m_bWarp;
+		if (bSeqActive)
+		{
+			if (I::GlobalVars->tickcount - m_iSequenceEndTick > 7)
+				m_iSequenceStartTick = I::GlobalVars->tickcount;
+			m_iSequenceEndTick = I::GlobalVars->tickcount;
+			m_bRecharge = false;
+			return;
+		}
+		if (I::GlobalVars->tickcount - m_iSequenceEndTick <= 7
+			&& m_iLastDamageTick < m_iSequenceStartTick)
+		{
+			m_bRecharge = false;
+			return;
+		}
+	}
+	// Do not advance passive recharge or consume the deficit while a shift
+	// is executing; queued recharge is left intact for the next normal tick.
+	if (m_bWarp || m_bDoubletap)
+	{
+		if (g_CombatTelemetry.IsCapturing())
+			g_CombatTelemetry.LogEvent("SHIFT_RECHARGE_SUPPRESSED", std::format(
+				"{{\"warp\":{},\"doubletap\":{},\"recharge\":{},\"queued\":{},\"deficit\":{},\"shift\":{},\"goal\":{}}}",
+				m_bWarp ? 1 : 0, m_bDoubletap ? 1 : 0, m_bRecharge ? 1 : 0, m_bRechargeQueue ? 1 : 0,
+				m_iDeficit, m_iShiftedTicks, m_iShiftedGoal));
+		m_bRecharge = false;
+		return;
+	}
 	if (!m_bGoalReached)
 		return;
 
@@ -296,7 +347,7 @@ void CTicks::Recharge(CTFPlayer* pLocal)
 	}
 
 	if (!Vars::Doubletap::RechargeTicks.Value && !bPassive && !m_bRechargeQueue
-		|| m_bDoubletap || m_bWarp || m_iShiftedTicks >= m_iMaxShift)
+		|| m_iShiftedTicks >= m_iMaxShift)
 		return;
 
 	m_bRecharge = true;
@@ -317,6 +368,7 @@ void CTicks::Warp()
 		return;
 
 	m_bWarp = false;
+	m_eWarpOwner = EWarpOwner::None;
 	if (!m_bFinalTick || !CanSendMove(true))
 		return;
 	if (G::PrimaryWeaponType == EWeaponType::MELEE && F::AimbotMelee.IsChargeBusy())
@@ -326,8 +378,62 @@ void CTicks::Warp()
 		return;
 
 	m_bWarp = true;
+	// A peek return still goes through here; it owns the roll it is returning
+	// from, so it must not be treated as a foreign warper.
+	m_eWarpOwner = ShouldPeekWarp() ? EWarpOwner::Peek : EWarpOwner::Generic;
 	const int iShift = std::min(Vars::Doubletap::WarpRate.Value, std::max(std::min(m_iMaxUsrCmdProcessTicks, MAX_COMMANDS) - I::ClientState->chokedcommands, 0));
-	m_iShiftedGoal = std::max(m_iShiftedTicks - iShift + 1, 0);
+	m_iShiftedGoal = ReleaseGoal(iShift - 1);
+}
+
+int CTicks::ReleaseGoal(int iTicks)
+{
+	return std::max(m_iShiftedTicks - iTicks, 0);
+}
+
+void CTicks::HoldRecharge(int iTicks, int iSinceTick)
+{
+	// Damage already confirmed since the claim (e.g. stabbed mid-warp):
+	// no blackout needed, recharge resumes immediately.
+	if (m_iLastDamageTick >= iSinceTick)
+		return;
+	m_iPostWarpHold = std::max(m_iPostWarpHold, iTicks);
+}
+
+// Our damage ON an enemy (self-hits, enemy-on-us, teammate business all
+// excluded): the confirm signal for post-warp recharge + damage stamp.
+static bool TrickstabVictimIsFoe(IGameEvent* pEvent)
+{
+	auto pLocal = H::Entities.GetLocal();
+	if (!pLocal || !pEvent)
+		return false;
+	if (I::EngineClient->GetPlayerForUserID(pEvent->GetInt("attacker")) != I::EngineClient->GetLocalPlayer())
+		return false;
+	auto pVictimEnt = I::ClientEntityList->GetClientEntity(I::EngineClient->GetPlayerForUserID(pEvent->GetInt("userid")));
+	auto pVictim = pVictimEnt ? pVictimEnt->As<CTFPlayer>() : nullptr;
+	if (!pVictim || pVictim == pLocal || pVictim->m_iTeamNum() == pLocal->m_iTeamNum())
+		return false;
+	return true;
+}
+
+void CTicks::OnEnemyDamage(IGameEvent* pEvent)
+{
+	if (!TrickstabVictimIsFoe(pEvent))
+		return;
+	m_iLastDamageTick = I::GlobalVars->tickcount;
+	m_iPostWarpHold = 0;
+}
+
+void CTicks::OnEnemyKill(IGameEvent* pEvent)
+{
+	if (!TrickstabVictimIsFoe(pEvent))
+		return;
+	m_iLastDamageTick = I::GlobalVars->tickcount;
+	m_iPostWarpHold = 0;
+	// Kill spike: +4 bank NOW, clamped to max. Both ends shift together so the
+	// bank-goal spread (an in-flight dump's remaining length) survives; max()
+	// on the goal alone would collapse the spread and cancel the dump.
+	m_iShiftedTicks = std::min(m_iShiftedTicks + 4, m_iMaxShift);
+	m_iShiftedGoal = std::min(m_iShiftedGoal + 4, m_iMaxShift);
 }
 
 void CTicks::Doubletap(CTFPlayer* pLocal, CUserCmd* pCmd)
@@ -425,9 +531,82 @@ bool CTicks::ValidWeapon(CTFWeaponBase* pWeapon)
 	return true;
 }
 
-void CTicks::SendMoveFunc()
+bool CTicks::SendMoveFunc()
 {
 	PERF_SCOPE("Ticks.SendMoveFunc");
+	if (F::PacketBuffer.IsRollingActive())
+	{
+		if (!F::PacketBuffer.PrepareRollingSend())
+		{
+			G::SendPacket = false;
+			g_CombatTelemetry.LogEvent("FAKEPEEK_ROLLING_PREPARE_FAILED", std::format(
+				"{{\"lastOutgoing\":{},\"choked\":{},\"pending\":{}}}",
+				I::ClientState->lastoutgoingcommand, I::ClientState->chokedcommands,
+				F::PacketBuffer.RollingPendingCount()));
+			return false;
+		}
+
+		const int nNewCommands = F::PacketBuffer.RollingSendCount();
+		if (nNewCommands <= 0 || nNewCommands > MAX_NEW_COMMANDS
+			|| I::ClientState->m_NetChannel->m_nChokedPackets != 0)
+		{
+			F::PacketBuffer.CancelPreparedRollingSend();
+			G::SendPacket = false;
+			return false;
+		}
+
+		CLC_Move moveMsg;
+		byte data[4000];
+		moveMsg.m_DataOut.StartWriting(data, sizeof(data));
+		moveMsg.m_nNewCommands = nNewCommands;
+		moveMsg.m_nBackupCommands = std::clamp(0, 2, MAX_BACKUP_COMMANDS);
+		const int nNumCmds = moveMsg.m_nNewCommands + moveMsg.m_nBackupCommands;
+		const int nNextCommandNr = I::ClientState->lastoutgoingcommand + nNewCommands;
+		const int nFirstCommandNr = nNextCommandNr - nNumCmds + 1;
+
+		bool bOk = true;
+		for (int nFrom = -1, nTo = nFirstCommandNr; nTo <= nNextCommandNr; nTo++)
+		{
+			const bool bIsNewCmd = nTo >= nNextCommandNr - moveMsg.m_nNewCommands + 1;
+			bOk = bOk && I::Client->WriteUsercmdDeltaToBuffer(&moveMsg.m_DataOut, nFrom, nTo, bIsNewCmd);
+			nFrom = nTo;
+		}
+		if (!bOk || !I::ClientState->m_NetChannel->SendNetMsg(moveMsg))
+		{
+			F::PacketBuffer.CancelPreparedRollingSend();
+			G::SendPacket = false;
+			g_CombatTelemetry.LogEvent("FAKEPEEK_ROLLING_SERIALIZE_FAILED", std::format(
+				"{{\"first\":{},\"last\":{},\"new\":{},\"serialized\":{}}}",
+				nFirstCommandNr, nNextCommandNr, nNewCommands, bOk ? 1 : 0));
+			return false;
+		}
+
+		const bool bIsBurst = nNewCommands > 1;
+		if (bIsBurst)
+			for (int i = 1; i < nNewCommands; ++i)
+				I::ClientState->m_NetChannel->SetChoked();
+
+		if (g_CombatTelemetry.IsCapturing())
+		{
+			std::string sCommands;
+			for (int i = nFirstCommandNr; i <= nNextCommandNr; ++i)
+			{
+				const auto& tCmd = I::Input->m_pCommands[i % MULTIPLAYER_BACKUP];
+				if (!sCommands.empty())
+					sCommands += ',';
+				sCommands += std::format(
+					"{{\"seq\":{},\"cmd\":{},\"ctc\":{},\"btn\":{},\"ang\":[{:.2f},{:.2f}],\"move\":[{:.1f},{:.1f},{:.1f}]}}",
+					i, tCmd.command_number, tCmd.tick_count, tCmd.buttons, tCmd.viewangles.x, tCmd.viewangles.y,
+					tCmd.forwardmove, tCmd.sidemove, tCmd.upmove);
+			}
+			g_CombatTelemetry.LogEvent("FAKEPEEK_ROLLING_PACKET_STAGED", std::format(
+				"{{\"first\":{},\"last\":{},\"new\":{},\"backup\":{},\"chokedHeader\":{},\"commands\":[{}]}}",
+				nFirstCommandNr, nNextCommandNr, moveMsg.m_nNewCommands, moveMsg.m_nBackupCommands,
+				I::ClientState->m_NetChannel->m_nChokedPackets, sCommands));
+		}
+		return true;
+	}
+
 	CLC_Move moveMsg;
 	byte data[4000];
 	moveMsg.m_DataOut.StartWriting(data, sizeof(data));
@@ -435,7 +614,10 @@ void CTicks::SendMoveFunc()
 	int nCommands = 1 + I::ClientState->chokedcommands;
 	moveMsg.m_nNewCommands = std::clamp(nCommands, 0, MAX_NEW_COMMANDS);
 	int nExtraCommands = nCommands - moveMsg.m_nNewCommands;
-	moveMsg.m_nBackupCommands = std::clamp(nExtraCommands, 2, MAX_BACKUP_COMMANDS);
+	const bool bSuppressCommitBackups = F::PacketBuffer.SuppressBackupForNextMove();
+	moveMsg.m_nBackupCommands = bSuppressCommitBackups
+		? 0
+		: std::clamp(nExtraCommands, 2, MAX_BACKUP_COMMANDS);
 
 	int nNumCmds = moveMsg.m_nNewCommands + moveMsg.m_nBackupCommands;
 	{
@@ -449,9 +631,10 @@ void CTicks::SendMoveFunc()
 	}
 
 	bool bOk = true;
+	const int nNextCommandNr = I::ClientState->lastoutgoingcommand + nCommands;
+	const int nFirstCommandNr = nNextCommandNr - nNumCmds + 1;
 	{
-		const int nNextCommandNr = I::ClientState->lastoutgoingcommand + nCommands;
-		for (int nFrom = -1, nTo = nNextCommandNr - nNumCmds + 1; nTo <= nNextCommandNr; nTo++)
+		for (int nFrom = -1, nTo = nFirstCommandNr; nTo <= nNextCommandNr; nTo++)
 		{
 			const bool bIsNewCmd = nTo >= nNextCommandNr - moveMsg.m_nNewCommands + 1;
 			bOk = bOk && I::Client->WriteUsercmdDeltaToBuffer(&moveMsg.m_DataOut, nFrom, nTo, bIsNewCmd);
@@ -459,13 +642,38 @@ void CTicks::SendMoveFunc()
 		}
 	}
 
+	bool bQueued = false;
 	if (bOk)
 	{
 		if (nExtraCommands)
 			I::ClientState->m_NetChannel->m_nChokedPackets -= nExtraCommands;
 
-		I::ClientState->m_NetChannel->SendNetMsg(moveMsg);
+		bQueued = I::ClientState->m_NetChannel->SendNetMsg(moveMsg);
 	}
+
+	if (g_CombatTelemetry.IsCapturing())
+	{
+		std::string sCommands;
+		// Record the input slots after packet buffering, alongside the actual
+		// serialized sequence range. Queuing a move does not prove server receipt.
+		if (bOk)
+			for (int i = std::max(nFirstCommandNr, 0); i <= nNextCommandNr; ++i)
+			{
+				const auto& tCmd = I::Input->m_pCommands[i % MULTIPLAYER_BACKUP];
+				if (!sCommands.empty())
+					sCommands += ',';
+				sCommands += std::format(
+					"{{\"seq\":{},\"cmd\":{},\"ctc\":{},\"btn\":{},\"ang\":[{:.2f},{:.2f}],\"move\":[{:.1f},{:.1f},{:.1f}]}}",
+					i, tCmd.command_number, tCmd.tick_count, tCmd.buttons, tCmd.viewangles.x, tCmd.viewangles.y,
+					tCmd.forwardmove, tCmd.sidemove, tCmd.upmove);
+			}
+		g_CombatTelemetry.LogEvent("MOVE_PACKET", std::format(
+			"{{\"first\":{},\"last\":{},\"new\":{},\"backup\":{},\"extra\":{},\"netOut\":{},\"chokedHeader\":{},\"serialized\":{},\"queued\":{},\"ack\":{},\"serverTick\":{},\"commands\":[{}]}}",
+			nFirstCommandNr, nNextCommandNr, moveMsg.m_nNewCommands, moveMsg.m_nBackupCommands,
+			nExtraCommands, I::ClientState->m_NetChannel->m_nOutSequenceNr, I::ClientState->m_NetChannel->m_nChokedPackets,
+			bOk ? 1 : 0, bQueued ? 1 : 0, I::ClientState->command_ack, I::ClientState->m_ClockDriftMgr.m_nServerTick, sCommands));
+	}
+	return bQueued;
 }
 
 bool CTicks::CanSendMove(bool bFinalTick)
@@ -508,13 +716,22 @@ void CTicks::MoveFunc(float accumulated_extra_samples, bool bFinalTick)
 
 	double net_time = *reinterpret_cast<double*>(U::Memory.RelToAbs(S::net_time(), 4));
 
+	bool bMoveMessageQueued = false;
 	if (I::ClientState->m_nSignonState == SIGNONSTATE_FULL)
 	{
 		int nNextCommandNr = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
 		if (RecordFix(I::ClientState->lastoutgoingcommand + 1, I::ClientState->chokedcommands + 1) && I::ClientState->chokedcommands)
 			I::Prediction->m_nCommandsPredicted = 0;
 		F::CreateMove.Run(nNextCommandNr, TICK_INTERVAL - accumulated_extra_samples);
-		if (!bCanSendPacket)
+		// A live FakePeek roll owns both the send decision and the ring layout.
+		// A warp cannot outrank it by checking earlier: CreateMove above aborts
+		// the roll whenever a warp that is not the peek's own takes ownership,
+		// so by this point the two are mutually exclusive and rolling is simply
+		// the remaining owner.
+		const bool bRollingFakePeek = F::PacketBuffer.IsRollingActive();
+		if (bRollingFakePeek)
+			G::SendPacket = bCanSendPacket && F::PacketBuffer.RollingShouldSend();
+		else if (!bCanSendPacket)
 			G::SendPacket = false;
 		else if (I::ClientState->chokedcommands >= std::min(m_iMaxUsrCmdProcessTicks, MAX_COMMANDS) - 1)
 			G::SendPacket = true;
@@ -525,17 +742,30 @@ void CTicks::MoveFunc(float accumulated_extra_samples, bool bFinalTick)
 			I::DemoRecorder->RecordUserInput(nNextCommandNr);
 
 		CUserCmd* pMoveCmd = &I::Input->m_pCommands[nNextCommandNr % MULTIPLAYER_BACKUP];
-		if (G::SendPacket)
-			F::PacketBuffer.Release(pMoveCmd, true);
-		F::PacketBuffer.Snapshot(pMoveCmd, G::SendPacket);
-
-		if (!G::SendPacket)
+		if (bRollingFakePeek)
 		{
-			I::ClientState->m_NetChannel->SetChoked();
+			// Keep the generated command in the local unsent window. Do not
+			// call SetChoked here: those transport sequence holes would be
+			// reported as packet loss before a corresponding header exists.
+			F::PacketBuffer.Snapshot(pMoveCmd, false);
 			I::ClientState->chokedcommands++;
+			if (G::SendPacket)
+				bMoveMessageQueued = SendMoveFunc();
 		}
 		else
-			SendMoveFunc();
+		{
+			if (G::SendPacket)
+				F::PacketBuffer.Release(pMoveCmd, true);
+			F::PacketBuffer.Snapshot(pMoveCmd, G::SendPacket);
+
+			if (!G::SendPacket)
+			{
+				I::ClientState->m_NetChannel->SetChoked();
+				I::ClientState->chokedcommands++;
+			}
+			else
+				bMoveMessageQueued = SendMoveFunc();
+		}
 	}
 
 	if (!G::SendPacket)
@@ -575,11 +805,22 @@ void CTicks::MoveFunc(float accumulated_extra_samples, bool bFinalTick)
 		I::ClientState->m_NetChannel->SendNetMsg(tickMsg);
 	}
 
-	const int iCommands = I::ClientState->chokedcommands + 1;
+	const bool bRollingSend = F::PacketBuffer.IsRollingActive();
+	const int iCommands = bRollingSend
+		? F::PacketBuffer.RollingSendCount()
+		: I::ClientState->chokedcommands + 1;
 	I::ClientState->lastoutgoingcommand = I::ClientState->m_NetChannel->SendDatagram(NULL);
 	I::ClientState->chokedcommands = 0;
 	if (I::ClientState->m_nSignonState == SIGNONSTATE_FULL)
 		OnMoveSent(I::ClientState->lastoutgoingcommand, iCommands);
+	if (bRollingSend)
+	{
+		F::PacketBuffer.ConfirmRollingSend();
+		I::ClientState->chokedcommands = F::PacketBuffer.RollingPendingCount();
+	}
+	else if (I::ClientState->m_nSignonState == SIGNONSTATE_FULL && bMoveMessageQueued
+		&& F::PacketBuffer.SuppressBackupForNextMove())
+		F::PacketBuffer.ConfirmPostCommitMove();
 
 	static auto cl_cmdrate = H::ConVars.FindVar("cl_cmdrate");
 	if (I::ClientState->m_nSignonState == SIGNONSTATE_FULL)
@@ -600,6 +841,14 @@ void CTicks::Move(float accumulated_extra_samples, bool bFinalTick)
 	m_dSendClock = m_iLastSendTick < 0 ? ClockNow() : m_dLastSendClock + (m_iSendTick - m_iLastSendTick);
 
 	MoveManage();
+
+	// Reserve one ring slot for the next release/commit command. If the
+	// channel cannot send yet, wait rather than overfilling the 15-command
+	// window and losing an unsent path entry.
+	if (F::PacketBuffer.IsRollingActive()
+		&& F::PacketBuffer.RollingPendingCount() >= F::PacketBuffer.RollingDepth()
+		&& !CanSendMove(bFinalTick))
+		return;
 
 	m_iShiftedTicks = std::min(m_iShiftedTicks, m_iMaxShift);
 	m_iShiftedTicks = std::max(m_iShiftedTicks, 0) + 1;
@@ -634,6 +883,7 @@ void CTicks::Move(float accumulated_extra_samples, bool bFinalTick)
 				m_iDeficit = 0;
 
 			m_bDoubletap = m_bWarp = false;
+			m_eWarpOwner = EWarpOwner::None;
 		}
 	}
 	else // else recharge, run once if we have any choked ticks
@@ -659,8 +909,11 @@ void CTicks::MoveManage()
 		m_iMaxUsrCmdProcessTicks = std::min(m_iMaxUsrCmdProcessTicks, 8);
 	m_iMaxShift = std::max(std::min({ m_iMaxUsrCmdProcessTicks - (F::AntiAim.YawOn() ? F::AntiAim.AntiAimTicks() : 0), Vars::Doubletap::RechargeLimit.Value, MAX_COMMANDS }), 1);
 
-	Recharge(pLocal);
-	Warp();
+	if (!F::PacketBuffer.IsRollingActive())
+	{
+		Recharge(pLocal);
+		Warp();
+	}
 
 	if (!m_bRecharge)
 		m_iWait = std::max(m_iWait, 0);
@@ -686,11 +939,13 @@ void CTicks::MoveManage()
 
 void CTicks::CreateMove(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 {
-	Doubletap(pLocal, pCmd);
+	if (!F::PacketBuffer.IsRollingActive())
+		Doubletap(pLocal, pCmd);
 	const bool bPeekWarp = ShouldPeekWarp();
 	if (bPeekWarp && m_bFinalTick && CanSendMove(true) && !m_bDoubletap && !m_bRecharge && !m_bWarp && m_iShiftedTicks > 0)
 	{
 		m_bWarp = true;
+		m_eWarpOwner = EWarpOwner::Peek;
 		const int iShift = std::min(Vars::Doubletap::WarpRate.Value, std::max(std::min(m_iMaxUsrCmdProcessTicks, MAX_COMMANDS) - I::ClientState->chokedcommands, 0));
 		m_iShiftedGoal = std::max(m_iShiftedTicks - iShift + 1, 0);
 	}
@@ -700,9 +955,17 @@ void CTicks::CreateMove(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCm
 	if (bTrickstabStab)
 	{
 		m_bWarp = false;
+		m_eWarpOwner = EWarpOwner::None;
 		m_iShiftedGoal = m_iShiftedTicks;
 	}
-	AntiWarp(pLocal, pCmd);
+	// A warp that is not the peek's own needs the command stream to itself: a
+	// FakePeek roll rewrites the ring's release order, so the two cannot
+	// coexist. Ownership is declared by whoever set m_bWarp, so this cannot
+	// drift out of date the way a whitelist of known warpers does.
+	if (m_bWarp && m_eWarpOwner != EWarpOwner::Peek && F::PacketBuffer.IsRollingActive())
+		F::PacketBuffer.AbortRollingForWarp();
+	if (!F::PacketBuffer.IsRollingActive())
+		AntiWarp(pLocal, pCmd);
 	ManagePacket(pCmd);
 	if (bTrickstabStab && CanSendMove(m_bFinalTick))
 		G::SendPacket = true;
@@ -716,6 +979,8 @@ void CTicks::CreateMove(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCm
 
 void CTicks::ManagePacket(CUserCmd* pCmd)
 {
+	if (F::PacketBuffer.IsRollingActive())
+		return;
 	if (!m_bDoubletap && !m_bWarp)
 	{
 		static bool bWasSet = false;
@@ -747,7 +1012,8 @@ void CTicks::Start(CTFPlayer* pLocal, CUserCmd* pCmd)
 {
 	Vec2 vOriginalMove; int iOriginalButtons;
 	const bool bChargingNow = pLocal->InCond(TF_COND_SHIELD_CHARGE);
-	if (m_bPredictAntiwarp = !bChargingNow && (m_bAntiWarp || GetTicks(H::Entities.GetWeapon()) && Vars::Doubletap::AntiWarp.Value && pLocal->m_hGroundEntity()))
+	if (m_bPredictAntiwarp = !F::PacketBuffer.IsRollingActive() && !bChargingNow
+		&& (m_bAntiWarp || GetTicks(H::Entities.GetWeapon()) && Vars::Doubletap::AntiWarp.Value && pLocal->m_hGroundEntity()))
 	{
 		vOriginalMove = { pCmd->forwardmove, pCmd->sidemove };
 		iOriginalButtons = pCmd->buttons;
