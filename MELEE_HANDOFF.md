@@ -1,9 +1,57 @@
 # Melee tiers — handoff (session of 2026-12-10)
 
-Branch `feat/melee-warp-buffer`, remote `myunibox`. Last pushed commit `004a53a4`
-(dt + warp fixes). AutoTrickstab.cpp assist changes below are UNCOMMITTED.
+Branch `feat/melee-warp-buffer`, remote `myunibox`. Last pushed commit `690531fe`
+(refactor stage 2). ALL melee changes committed.
 
-## Verified this session
+## Refactor progress (for porting)
+- Stage 1 (`f82d57da`): named constants (BEHIND_EPS, CHARGE_ARM_DIST, TRICKSTAB_*).
+- Stage 2 (`690531fe`): `MeleeStepToward` / `MeleeStartChargeSim` extracted.
+- Stage 3A (`3e5cd05d`): `PlanMeleeWarp(MeleeWarpParams_t) -> MeleeWarpPlan_t`
+  (search only; preview/telemetry in caller). StepCmd parity: record origin.
+- Stage 3B (`e5c4bf34`): `ReplayWarp()` thin executor. RunAutoWarp is now
+  gates -> ReplayWarp -> PlanMeleeWarp -> latch. Transit ticks keep the sim yaw
+  (Early Charge locks to viewangles.y); the impact tick replays vSolvedAngle.
+  No post-plan truths; PlantAttackTick unconditional per replay tick.
+- Optional 3C (portability): replace `SolveWarpAimPub` with an injected
+  SwingTrace callback so the planner is fully engine-agnostic.
+- Verification after 3A: 23 commits (7 charge/5 plain), 9/12 truth hits.
+  After 3B (strict slice): 19 commits, 9 truths/6 hits, 9 hurts, 3 deaths.
+
+## Telemetry (7536b904) — user: log at END of tick, after every writer
+- `WARP_TICK_FINAL`: final cmd per warp/commit/hold tick (view/move/btn/ctc/
+  send/step/smack/pos/vel/psilent/charge) — full execution sequence reconstructable.
+- `WARP_SWING_TRUTH_FINAL`: send-tick trace vs the RESOLVED record (claim tick
+  for stab, warp simtime for warp) = burst boundary where the server resolves.
+  Old mid-tick truth traced the LIVE foe → fake frac-1.0 whiffs.
+- `AUTOWARP_SWING_TRUTH`/`KNIFE_TRUTH` posed captures use the resolved record.
+- `MELEE_SWING_TRUTH` for dt/pan (after solved aim applied, not IsCapturing-gated).
+
+## ChargeReach gating (7536b904)
+- No warp planning while unable to attack (smack/cooldown) — existing gate kept.
+- Charge ready: ONE plain probe tick per readiness window (charge needs a prep
+  tick; plain clears huggers free, shield preserved), then charge-only.
+- Warp commits never arm DT (press site requires !m_bWarp).
+- warp rig 15:47: 21 commits, 7 deaths/12, 11 hurts, truth hits 8/11 (rest are
+  mid-burst samples), plain 10 / charge 2 — huggers get the free plain clear.
+
+## LATEST VERIFIED (d09fd609, build 14:23:38)
+- **stab: 17 kills / 20 attempts, 0 aborts, 73 s** (eba0d2c1 had 133 s with stalls).
+  User live-play confirm: "much much better".
+- Rescue fixes in d09fd609:
+  1. `bInside` tangent sign was INVERTED vs exterior routing (iWant<0 = CW around foe
+     = tangent (ny,-nx)). Crossing flH reversed the path 180° = cyan U-turn + 40 s
+     `no_valid_path` stall. Signs matched; reroute only when heading INTO the face.
+  2. Frontal flank waypoint `flFlankW = flClear + 8` (was 50, inside padded hull 51-53).
+  3. SmartAvoid stays ON during assist/bonus — gate ONLY on IsCommitting/IsWarpActive
+     (Misc.cpp original gate restored). It prevents walking into oncoming faces.
+  4. Assist leads foe origin+yaw to intercept (live time), routes around half-lead hull.
+- Earlier eba0d2c1: warp-owned assist gating (!m_bBestHittable), assist target pExec
+  fallback, Minkowski corner steer, behind-back assist dest, target_killed label.
+- Rejected Gemini proposals (verified wrong/redundant): claim-gate reorder (assist can
+  never write on a claimable tick now), straight-warp entry 0.85 (morning-good 9280a387
+  has the same 0.5 gate; straight warp IS engine-simulated with collision + StabAt).
+
+## Earlier this session
 - **dt** (melee Doubletap+AntiWarp): swings reliably, 4 kills/12. Was 0 attempts.
 - **warp** (AutoWarp plain/charge): 7 kills/12. Charge connects at range 128, plain at 48.
 - **stab** (knife AutoTrickstab): 18 knife kills/14 with the OLD assist; dropped to 9
