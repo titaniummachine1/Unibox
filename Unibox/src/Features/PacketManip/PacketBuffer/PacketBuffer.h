@@ -38,6 +38,10 @@ private:
 	std::size_t m_iRollingPatchedCount = 0;
 	int m_iRollingDepth = 0;
 	bool m_bRollingSendPrepared = false;
+	// A retroactive swing lives in the window's OLDEST command, which is the one the
+	// aged release sends. Force that release on the injection tick so the server
+	// receives the attack now instead of whenever the next send happens.
+	bool m_bRollingForceSend = false;
 	bool m_bRollingCommitPending = false;
 	bool m_bRollingDrainPending = false;
 	bool m_bSuppressBackupAfterCommit = false;

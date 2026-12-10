@@ -421,6 +421,7 @@ void CPacketBuffer::StartRolling(CTFPlayer* pLocal)
 		return;
 	m_iRollingDepth = static_cast<int>(iDepth);
 	m_bRollingSendPrepared = m_bRollingCommitPending = m_bRollingDrainPending = false;
+	m_bRollingForceSend = false;
 	m_bPeekBudgetExhausted = false;
 	m_iPeekMovementTicks = 0;
 	// Capture the pre-command state once: the rewritten window is simulated from
@@ -449,6 +450,7 @@ void CPacketBuffer::AbortRollingForWarp()
 	m_tRollingWindow = {};
 	m_iRollingDepth = 0;
 	m_bRollingSendPrepared = m_bRollingCommitPending = m_bRollingDrainPending = false;
+	m_bRollingForceSend = false;
 	m_bPeekBudgetExhausted = false;
 	m_bPeekOwnsMovement = false;
 	m_iPeekMovementTicks = 0;
@@ -566,7 +568,7 @@ bool CPacketBuffer::RollingShouldSend() const
 {
 	if (!m_tRollingWindow.Active())
 		return false;
-	return m_bRollingCommitPending || m_bRollingDrainPending
+	return m_bRollingForceSend || m_bRollingCommitPending || m_bRollingDrainPending
 		|| m_tRollingWindow.Size() >= static_cast<std::size_t>(m_iRollingDepth);
 }
 
@@ -584,6 +586,7 @@ void CPacketBuffer::CancelRollingSend()
 	m_bRollingSendPrepared = false;
 	m_iRollingPatchedCount = 0;
 	m_tRollingBatch = {};
+	m_bRollingForceSend = false;
 }
 
 bool CPacketBuffer::PrepareRollingSend()
@@ -739,6 +742,7 @@ void CPacketBuffer::ConfirmRollingSend()
 		m_bRollingDrainPending = true;
 	}
 	m_bRollingSendPrepared = false;
+	m_bRollingForceSend = false;
 	m_iRollingPatchedCount = 0;
 	m_tRollingBatch = {};
 	m_iChokedRun = static_cast<int>(m_tRollingWindow.Size());
@@ -942,6 +946,12 @@ bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 void CPacketBuffer::RequestMeleeSwing(int iInjectCommandNumber)
 {
 	m_iPendingSwingCmd = iInjectCommandNumber;
+	// While a rolling window owns the stream, the injected command is the window's
+	// oldest, i.e. exactly what the aged release sends. Force that release this tick:
+	// the whole point is that the server processes a swing pressed smack-delay ticks
+	// ago, so it smacks now.
+	if (m_tRollingWindow.Active())
+		m_bRollingForceSend = true;
 }
 
 void CPacketBuffer::ApplyPendingMeleeSwing(int iReleaseCommandNumber)
