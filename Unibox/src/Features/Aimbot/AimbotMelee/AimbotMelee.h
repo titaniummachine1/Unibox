@@ -74,6 +74,12 @@ private:
 
 public:
 	void Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd);
+	// Public pass-through so the file-local warp planner (PlanMeleeWarp) can run
+	// the same verified swing solve without being a member.
+	bool SolveWarpAimPub(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pWeapon, const Vec3& vEye, float flRangeOverride = -1.f)
+	{
+		return SolveWarpAim(tTarget, pLocal, pWeapon, vEye, flRangeOverride);
+	}
 	void FinalizePlannedMovement(CUserCmd* pCmd);
 
 	void BacktrackToCrosshair(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd);
