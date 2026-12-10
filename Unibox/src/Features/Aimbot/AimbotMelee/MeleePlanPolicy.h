@@ -6,9 +6,11 @@
 
 // TF2's positional backstab condition is strictly positive; the actual
 // trace and the other two backstab dot tests are still required separately.
+// The arrival-live check requires a real margin (>= 0.15): the strict > 0
+// accepted grazes that flip into 40-dmg butterknifes when the foe turns.
 constexpr bool TrickstabBehindLegal(float dot)
 {
-	return dot > 0.f;
+	return dot >= 0.15f;
 }
 
 constexpr bool MeleeNeedsHullFallback(float lineFraction)

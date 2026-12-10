@@ -62,7 +62,7 @@
 // arc-boundary jitter; kills at >=0.4 were solid. 0.5 keeps claims within 60 deg
 // of dead-behind where the aim hits a box face, not a corner, and the server's
 // positional dot>0 check has ~30 deg of buffer. Fewer claims, ~zero misses.
-#define TRICKSTAB_MIN_BEHIND 0.5f
+#define TRICKSTAB_MIN_BEHIND 0.6f
 // Tick-skip sync tolerance: if the pre-move origin already sits on the next
 // plan point (within this), the plan is one step behind reality.
 #define TRICKSTAB_SYNC_TOL 2.f
