@@ -1174,6 +1174,25 @@ static bool WarpHitAt(const Vec3& vEye, CTFPlayer* pTarget, const Vec3& vFeet,
 
 bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd, const std::vector<Target_t>& vTargets)
 {
+	// ────────────────────────────────────────────────────────────────────────
+	// AutoWarp: plan a choke-replayed melee warp, then execute it verbatim.
+	//
+	// Planning (only when no active commit and physically able to attack):
+	//   pass 0 = plain warp (base swing range); cap to instant P=0 on the
+	//            charge-ready first tick (free hugger clear),
+	//   pass 1 = charge warp (128 range, charge speed simulated, Early/Late).
+	//   The pre-swing budget P is extended until WarpHitAt verifies a hit from
+	//   the simulated arrival eye. No verified hit -> no commit.
+	//   Skip-plain: after the dual first tick only the charge pass runs until
+	//   the attack gate re-enables (s_bSkipPlain).
+	//
+	// Execution (m_bWarpCommitting): every tick replays m_vWarpPlanCmds[step]
+	//   verbatim (angles + forward/side) and the charge press at the plan's
+	//   step; the swing tick rewinds tick_count to the verified record
+	//   (PlantAttackTick) so the server resolves the foe at exactly the
+	//   simulated state. Do NOT re-aim live inside a commit - it desyncs
+	//   execution from the verified plan.
+	// ────────────────────────────────────────────────────────────────────────
 	if (!Vars::Aimbot::Melee::AutoWarp.Value || pWeapon->GetWeaponID() == TF_WEAPON_KNIFE)
 	{
 		if (m_bWarpCommitting)

@@ -1105,6 +1105,20 @@ bool CAutoTrickstab::IsFacingAbort() const
 
 void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 {
+	// ────────────────────────────────────────────────────────────────────────
+	// AutoTrickstab state machine (knife), in this order every tick:
+	//   1. Search   - engine-tick orbit sims, steer = TrickstabSteerDir (Minkowski
+	//                 corner routing); a path is usable only if StabAt verifies a
+	//                 behind-dot >= TRICKSTAB_MIN_BEHIND hit at arrival.
+	//   2. Claim    - latch the verified plan (needs CanPrimaryAttack, smack < 0,
+	//                 packet budget); sets warp ownership so nothing else moves us.
+	//   3. Commit   - verbatim replay of the saved moves + closest-AABB aim; aborts
+	//                 on facing/foe-moved/arrival-fail. One swing per commit.
+	//   4. Hold     - m_iBonusLeft window: one press spent, assist/homing stay off.
+	//   5. Assist   - only when NO viable warp: movement-only steer to the foe's
+	//                 behind-back spot (auto shorter corner, live-time lead).
+	// Verified-hit-only: a rejected stab is free; a graze commit is not.
+	// ────────────────────────────────────────────────────────────────────────
 	PERF_SCOPE("Melee.AutoTrickstab");
 	m_iPlanCommandSequence = 0;
 	const auto tPlanStart = std::chrono::steady_clock::now();
