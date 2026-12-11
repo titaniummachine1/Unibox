@@ -2543,6 +2543,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		return;
 
 	m_mRecordMap.clear(); m_mPaths.clear();
+	m_bHoldWanted = false;
 	m_iDoubletapTicks = F::Ticks.GetTicks(pWeapon);
 
 	if (RunSapper(pLocal, pWeapon, pCmd))
@@ -2656,6 +2657,10 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				int iContact = -1;
 				if (!MeleeContactIn(pLocal, pWeapon, tTarget.m_pEntity, iDepth, &iContact))
 					continue;
+				// Contact forecast inside the horizon: tell Ticks to stop
+				// recharge-choking so the stream is clean for PrimeMeleeHold
+				// (and so charge tracking sees a stable choke count).
+				m_bHoldWanted = true;
 				// Any predicted contact inside the horizon arms the ring - including
 				// contact 0 (target acquired already in reach). If the fill cannot
 				// complete before the forecast hit, the stamp is refused that tick

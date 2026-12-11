@@ -361,6 +361,16 @@ void CTicks::Recharge(CTFPlayer* pLocal)
 			m_bRecharge = m_bRechargeQueue = false;
 			return;
 		}
+		// The RC primer forecast wants a window: stop choke-cycling to bank
+		// ticks. PrimeMeleeHold requires chokedcommands == 0, and recharge
+		// refill cycles held the stream dirty most ticks, starving stamps
+		// (and destabilising charge tracking's tick counts). The bank keeps
+		// its charge; charging resumes once the forecast clears.
+		if (F::AimbotMelee.HoldWanted() && Vars::Fakelag::FakeLagBuffer.Value && Vars::Aimbot::Melee::ReverseCausality.Value)
+		{
+			m_bRecharge = m_bRechargeQueue = false;
+			return;
+		}
 	}
 	// Post-warp blackout: no recharge of any kind until enemy damage/kill
 	// clears it or 7 ticks pass. The commit itself never reaches here (the

@@ -94,6 +94,12 @@ public:
 
 	bool IsChargeBusy() const { return m_eChargeState != ChargeState::Idle; }
 	bool IsWarpActive() const { return m_bWarpCommitting; }
+	// Set by the RC primer forecast while a predicted contact is inside the
+	// hold horizon. Ticks::Recharge pauses bank charging while this is set:
+	// recharge choke cycles keep chokedcommands != 0, and PrimeMeleeHold can
+	// only open on a clean stream, so charging starved the primer entirely.
+	bool HoldWanted() const { return m_bHoldWanted; }
+	bool m_bHoldWanted = false;
 	int GetWarpStep() const { return m_iWarpStep; }
 	int GetWarpEnt() const { return m_iWarpEnt; }
 	float GetWarpSimTime() const { return m_flWarpSimTime; }
