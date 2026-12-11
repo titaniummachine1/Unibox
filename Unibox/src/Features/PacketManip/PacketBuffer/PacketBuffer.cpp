@@ -1184,7 +1184,13 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 {
 	if (m_tRollingWindow.Active() || !pLocal || !pWeapon)
 		return;
-	if (F::AntiCheatCompatibility.Active() || !pLocal->IsAlive())
+	// The toggle is checked HERE, not only in RunSwingRoll. Without it the ring still
+	// started and drained every tick with the feature off, and CanMeleeBufferSwing saw
+	// an active window and took its ring branch instead of the ordinary buffered-swing
+	// path - which is why swing prediction stopped engaging with the buffer disabled.
+	if (!Vars::Fakelag::MeleeSwingBuffer.Value || F::AntiCheatCompatibility.Active())
+		return;
+	if (!pLocal->IsAlive())
 		return;
 	if (pWeapon->GetSlot() != SLOT_MELEE || pWeapon->GetWeaponID() == TF_WEAPON_KNIFE)
 		return;
@@ -1273,13 +1279,12 @@ bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 	const int iSmackTicks = std::max(int(ceilf(flSmackDelay / TICK_INTERVAL)), 1);
 	iSwingOffset = iSmackTicks + 1;
 
-	// Rolling peek present: it IS the buffer, so the fit test and the floor come from
-	// the window instead of the ordinary choked run. Same offset, because a swing
-	// pressed smack-delay commands back smacks exactly now - the server advances
-	// curtime one tick per processed command. If the window cannot buy the delay, the
-	// feature is refused rather than guessed at, and the caller falls back to regular
-	// swing prediction.
-	if (m_tRollingWindow.Active())
+	// Ring present FOR THIS FEATURE: it is the buffer, so the fit test and the floor
+	// come from the window instead of the ordinary choked run. A peek or cloak roll
+	// also has an active window but is not the melee buffer, so the ordinary path must
+	// be used then - gating on IsRollingActive() made swing prediction take the ring
+	// branch during rolls it did not own, and fail.
+	if (m_bSwingRoll)
 	{
 		if (iSwingOffset > m_iRollingDepth || m_tRollingWindow.Size() <= size_t(iSwingOffset))
 			return false;
