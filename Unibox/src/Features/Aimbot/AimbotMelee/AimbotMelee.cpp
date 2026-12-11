@@ -2098,16 +2098,19 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 }
 
 // Reverse causality's primer. The window has to be FULL on the tick the swing actually
-// connects, so it may only open ResolveCommands() ticks before that tick. Arming it when
-// the target is "roughly close" (the old range + max-speed-travel test) opened at ~186
-// units, the fill finished ~10 ticks before contact, and the ordinary press simply won
-// while the window was still filling - which is exactly "RC does nothing".
+// connects, so it must open far enough ahead that the fill completes before contact. The
+// test is the game's own swing trace (MeleeGameSwingTrace, DoSwingTrace vtable 460),
+// advanced along a one-dimensional approach:
 //
-// The test is the game's own swing trace (MeleeGameSwingTrace, DoSwingTrace vtable 460),
-// advanced along a one-dimensional approach: both players keep their CURRENT horizontal
-// speed along the line between them, and the eye aims at the target's closest AABB point
-// at each step. A hit at exactly iTicks is the tick to open on. A hit sooner means the
-// window cannot fill in time (press normally); a hit later means it is too early to hold.
+//   - the local eye accelerates with the engine's own rule (sv_accelerate 10, capped by
+//     MaxSpeed / the 30 hu/s air cap), exactly like MeleeReach::Travel. Using the current
+//     speed only made the forecast ~6 ticks late in the debug run (predicted 14, contact
+//     happened at 8) because the player was still accelerating;
+//   - the target keeps its current horizontal speed along the line;
+//   - each step aims at the target's closest AABB point at that step.
+//
+// The caller arms when the first contact is inside [ResolveCommands, cap-1], i.e. the fill
+// can complete at least one tick before the swing connects.
 static bool MeleeContactIn(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBaseEntity* pTarget, int iTicks, int* pContact = nullptr)
 {
 	if (pContact)
@@ -2133,21 +2136,23 @@ static bool MeleeContactIn(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBaseEntit
 
 	const float flRange = SDK::AttribHookValue(pWeapon->GetSwingRange(), "melee_range_multiplier", pWeapon);
 	const float flDT = TICK_INTERVAL;
-	// Current speed only, no acceleration fantasy: the forecast must be the world as it is,
-	// not as it would be if the player ran at max speed.
-	const float flMy = std::max(pLocal->m_vecVelocity().Dot(vDir), 0.f);
+	const float flMaxSpeed = SDK::MaxSpeed(pLocal);
+	const bool bAir = !pLocal->m_hGroundEntity();
 	const float flTheir = std::max(-pPlayer->m_vecVelocity().Dot(vDir), 0.f);
 	// The swing trace reaches roughly range + swing hull (18) past the closest point. If
 	// even that generous bound cannot be closed inside the horizon, skip the traces.
-	if (flGap > flRange + 24.f + (flMy + flTheir) * iTicks * flDT)
+	if (flGap > flRange + 24.f
+		+ (std::max(pLocal->m_vecVelocity().Dot(vDir), 0.f) + flTheir) * iTicks * flDT)
 		return false;
 
+	// Per-tick engine acceleration, the same rule MeleeReach::Travel uses.
+	float flSpeed = std::clamp(pLocal->m_vecVelocity().Dot(vDir), 0.f, flMaxSpeed);
+	float flTravel = 0.f;
 	int iContact = -1;
 	for (int k = 0; k <= iTicks; ++k)
 	{
-		const float flT = k * flDT;
-		const Vec3 vEyeK = vEye + vDir * (flMy * flT);
-		const Vec3 vOriginK = vOrigin - vDir * (flTheir * flT);
+		const Vec3 vEyeK = vEye + vDir * flTravel;
+		const Vec3 vOriginK = vOrigin - vDir * (flTheir * k * flDT);
 		const Vec3 vClosestK = vEyeK.Clamp(vOriginK + vMins, vOriginK + vMaxs);
 		pPlayer->m_vecOrigin() = vOriginK;
 		pPlayer->SetAbsOrigin(vOriginK);
@@ -2158,12 +2163,18 @@ static bool MeleeContactIn(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBaseEntit
 			iContact = k;
 			break;
 		}
+
+		const float flWish = bAir ? std::min(MeleeReach::kAirCap, flMaxSpeed) : flMaxSpeed;
+		const float flAdd = std::clamp(MeleeReach::kAccel * flDT * flWish, 0.f,
+			std::max(flMaxSpeed - flSpeed, 0.f));
+		flSpeed = std::min(flSpeed + flAdd, flMaxSpeed);
+		flTravel += flSpeed * flDT;
 	}
 	pPlayer->m_vecOrigin() = vOrigin;
 	pPlayer->SetAbsOrigin(vOrigin);
 	if (pContact)
 		*pContact = iContact;
-	return iContact == iTicks;
+	return iContact >= 0;
 }
 
 void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
@@ -2582,14 +2593,16 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		&& MeleeTiming::SwingBufferAllowed() && !F::PacketBuffer.MeleeHoldActive())
 	{
 		const int iLead = MeleeTiming::ResolveCommands(pWeapon);
+		// Hold no longer than the server's budget allows, never shorter than the windup.
+		// The live band is then held >= iLead .. iDepth, so a forecast error of a few ticks
+		// still leaves a full window to stamp from.
+		const int iDepth = std::max(PacketTiming::MaxHeld() - 1, iLead);
 		if (MeleeTiming::MeleeHoldAlways)
 		{
-			// DEBUG: hold permanently, to one command below the server's cap. The live band is then
-			// held >= 14 .. (cap - 1), so the aimbot's normal "in range" decision finds a deep
-			// window instead of a one-tick one, and the release packet stays inside the server's
-			// processing budget. Same legal-swing gates as production (PrimeMeleeHold refuses
-			// during cooldown / mid-smack / dirty stream).
-			F::PacketBuffer.PrimeMeleeHold(std::max(PacketTiming::MaxHeld() - 1, iLead));
+			// DEBUG: hold permanently instead of arming on predicted contact. Same
+			// legal-swing gates as production (PrimeMeleeHold refuses during cooldown /
+			// mid-smack / dirty stream).
+			F::PacketBuffer.PrimeMeleeHold(iDepth);
 		}
 		else
 		{
@@ -2598,15 +2611,16 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				if (tTarget.m_iTargetType != TargetEnum::Player)
 					continue;
 				int iContact = -1;
-				if (!MeleeContactIn(pLocal, pWeapon, tTarget.m_pEntity, iLead, &iContact))
+				if (!MeleeContactIn(pLocal, pWeapon, tTarget.m_pEntity, iDepth, &iContact))
 					continue;
-				// Two ticks of slack: the forecast and the record can each be a tick off, and
-				// the window then still has 14..16 held commands to stamp from instead of
-				// releasing exactly on the predicted tick.
-				if (F::PacketBuffer.PrimeMeleeHold(iLead + 2))
+				// iContact < iLead means the target is already in reach (0) or the fill cannot
+				// complete in time: press normally, there is nothing to backdate into.
+				if (iContact < iLead)
+					continue;
+				if (F::PacketBuffer.PrimeMeleeHold(iDepth))
 					g_CombatTelemetry.LogEvent("MELEE_HOLD_PRIME", std::format(
-						"{{\"ent\":{},\"lead\":{},\"gap\":{:.1f},\"contact\":{}}}",
-						tTarget.m_pEntity->entindex(), iLead,
+						"{{\"ent\":{},\"lead\":{},\"depth\":{},\"gap\":{:.1f},\"contact\":{}}}",
+						tTarget.m_pEntity->entindex(), iLead, iDepth,
 						pLocal->GetShootPos().DistTo(tTarget.m_pEntity->m_vecOrigin()), iContact));
 				break;
 			}
@@ -2761,13 +2775,12 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		const bool bKnifeHold = pWeapon->GetWeaponID() == TF_WEAPON_KNIFE && F::AutoTrickstab.ShouldSuppressPress();
 		if (Vars::Aimbot::General::AutoShoot.Value && bTrickstabAttackAllowed && bKnifeStabLegal && !bKnifeHold
 			&& pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack
-			// A window that is one tick short of full lands the hit instantly; a fresh
-			// 14-tick windup does not. Let the window finish instead of stealing it.
-			// In the permanent debug mode the window owns the trigger outright: the aimbot
-			// press never fires while it is open, so "hug then normal swing" cannot mask
-			// whether RC itself works.
-			&& !(F::PacketBuffer.MeleeHoldActive()
-				&& (MeleeTiming::MeleeHoldAlways || F::PacketBuffer.MeleeHoldNearlyFull()))
+			// While the reverse-causality window is open it owns the trigger. The window only opens
+			// when contact is predicted inside its own depth, so "already hittable now" never
+			// has a window (iContact == 0 refuses to arm); an open window therefore means the
+			// next hit is imminent and waiting for the stamp is strictly better than a fresh
+			// windup. When no window is open this is false and the ordinary press runs.
+			&& !F::PacketBuffer.MeleeHoldActive()
 			// The trigger belongs to the reverse-causality window only while that window
 			// can actually stamp (full depth + an eligible backdated slot). While it is
 			// still filling, an ordinary press wins outright and the window gets out of
