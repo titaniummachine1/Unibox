@@ -1542,7 +1542,19 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
 
 bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 {
-		if (pWeapon->m_flSmackTime() > 0.f)
+	// The warp sequence exists for auto warp only. If that toggle is off, stop the walk
+	// instead of letting an armed warp replay its plan: this is the last place that can
+	// move the player toward a target, so it enforces the rule even if a warp was armed
+	// somewhere else.
+	if (!Vars::Aimbot::Melee::AutoWarp.Value)
+	{
+		if (m_bWarpCommitting || m_iWarpStep)
+			g_CombatTelemetry.LogEvent("AUTOWARP_REPLAY_BLOCKED", std::format(
+				"{{\"step\":{},\"committing\":{}}}", m_iWarpStep, m_bWarpCommitting ? 1 : 0));
+		ResetWarp();
+		return false;
+	}
+	if (pWeapon->m_flSmackTime() > 0.f)
 		{
 			m_bWarpSwung = true;
 			m_flWarpSmackTime = pWeapon->m_flSmackTime();
