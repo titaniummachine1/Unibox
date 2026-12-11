@@ -311,7 +311,11 @@ void CTicks::Recharge(CTFPlayer* pLocal)
 			|| Vars::Aimbot::Melee::AutoWarp.Value || Vars::Aimbot::Melee::AutoTrickstab.Value
 			|| (Vars::AutoPeek::Enabled.Value && (Vars::AutoPeek::Warp.Value && F::Misc.IsPeekReturning()
 				|| F::PacketBuffer.ShouldWarpBack()) && !F::AntiCheatCompatibility.Active());
-		if (!bConsumer)
+		// The melee RC hold is pure packet delay, never a tick shift. While it owns the
+		// stream it must not be charged/spent by the recharge bank - even if another
+		// consumer (AutoTrickstab, etc.) is enabled - or the window turns into a warp +
+		// recharge cycle instead of a retroactive swing. Neutralise the bank for it.
+		if (!bConsumer || F::PacketBuffer.MeleeHoldActive())
 		{
 			// Keep the counter itself at zero as well. It increments unconditionally in
 			// MoveFunc, so leaving it alone made the bank bar fill to max and look like
@@ -989,7 +993,10 @@ void CTicks::MoveManage()
 	if (!F::PacketBuffer.IsRollingActive())
 	{
 		Recharge(pLocal);
-		Warp();
+		// A melee RC hold is a packet delay, not a warp. Never let the warp consumer
+		// start a shift while the hold owns the stream.
+		if (!F::PacketBuffer.MeleeHoldActive())
+			Warp();
 	}
 
 	if (!m_bRecharge)
