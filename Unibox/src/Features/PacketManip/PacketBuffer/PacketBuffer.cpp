@@ -528,10 +528,6 @@ void CPacketBuffer::StartCloakRolling(CTFPlayer* pLocal, CUserCmd* pCmd)
 		NewCommandChokeLimitFor(F::Ticks.m_iMaxUsrCmdProcessTicks));
 	if (!iDepth || !m_tRollingWindow.Begin(I::ClientState->lastoutgoingcommand, iDepth))
 		return;
-	// A peek that ended without a commit leaves the local pose at its simulated end.
-	// Put it back before this roll starts streaming the real path from the anchor.
-	if (m_bSnapValid && !m_bPeekCommitted)
-		RestoreAnchorPose(pLocal);
 	m_bCloakRoll = true;
 	m_bCloakToInvisible = !pLocal->InCond(TF_COND_STEALTHED);
 	m_iRollingDepth = static_cast<int>(iDepth);
@@ -628,6 +624,13 @@ void CPacketBuffer::PrePrediction(CTFPlayer* pLocal, CUserCmd* pCmd)
 	m_bPeekOwnsMovement = false;
 	if (!pLocal || !pCmd)
 		return;
+	// A peek that ended without a commit leaves the local pose at its simulated end.
+	// Clean that up HERE, where the peek owns the pose, so the rolls below never write
+	// movement themselves: a ring buffer that only holds packets must not touch the
+	// player's origin, velocity or angles.
+	if (!m_tRollingWindow.Active() && m_bSnapValid && !m_bPeekCommitted)
+		RestoreAnchorPose(pLocal);
+
 	const bool bEnabled = Vars::AutoPeek::Enabled.Value && Vars::AutoPeek::FakePeek.Value && m_bPeekPlaced;
 	const bool bWasActive = m_tRollingWindow.Active();
 	// Do not wait for movement: enabling the peek with an anchor placed is the
@@ -1148,8 +1151,6 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 	const std::size_t iDepth = static_cast<std::size_t>(NewCommandChokeLimitFor(F::Ticks.m_iMaxUsrCmdProcessTicks));
 	if (!iDepth || !m_tRollingWindow.Begin(I::ClientState->lastoutgoingcommand, iDepth))
 		return;
-	if (m_bSnapValid && !m_bPeekCommitted)
-		RestoreAnchorPose(pLocal);
 	m_bSwingRoll = true;
 	m_iRollingDepth = static_cast<int>(iDepth);
 	m_bRollingSendPrepared = m_bRollingCommitPending = m_bRollingDrainPending = false;
