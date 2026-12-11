@@ -1973,9 +1973,18 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	m_bWarpSmacked = false;
 	m_bChargeLockActive = false;
 
-	F::Ticks.m_bWarp = true;
-	F::Ticks.m_eWarpOwner = EWarpOwner::Melee;
-	F::Ticks.m_iShiftedGoal = F::Ticks.ReleaseGoal(iLen - 1);
+	if (MeleeReach::ShiftAllowed())
+	{
+		F::Ticks.m_bWarp = true;
+		F::Ticks.m_eWarpOwner = EWarpOwner::Melee;
+		F::Ticks.m_iShiftedGoal = F::Ticks.ReleaseGoal(iLen - 1);
+	}
+	else
+	{
+		// No transport enabled: the plan still walks, but it is not compressed into an
+		// instant hit behind the user's back.
+		g_CombatTelemetry.LogEvent("MELEE_SHIFT_BLOCKED", "{\"src\":\"autowarp\"}");
+	}
 
 	g_CombatTelemetry.Trigger("AUTOWARP_COMMIT", std::format(
 		"{{\"seq\":{},\"cmd\":{},\"ent\":{},\"bestLen\":{},\"len\":{},\"smackT\":{},\"full\":{},\"early\":{},\"chgReady\":{},\"chargeStep\":{},\"preCapture\":{},\"planSteps\":{},\"range\":{:.1f},\"dest\":[{:.1f},{:.1f},{:.1f}],\"pos\":[{:.1f},{:.1f},{:.1f}],\"target\":[{:.1f},{:.1f},{:.1f}],\"backtrack\":{},\"targetSimTime\":{:.6f},\"plannedLaunchYaw\":{:.2f},\"plannedImpactYaw\":{:.2f},\"solvedAim\":[{:.2f},{:.2f}]}}",

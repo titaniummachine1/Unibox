@@ -279,6 +279,26 @@ void CTicks::OnMoveSent(int iCommand, int iCommands)
 
 void CTicks::Recharge(CTFPlayer* pLocal)
 {
+	// A banked tick only exists so a shifter can spend it. With doubletap, warp, the
+	// melee warps and the cloak warp ALL off there is no consumer, and recharge then
+	// does nothing but choke one tick to bank it and later release it as an extra
+	// command - a tick shift with no feature behind it. That is the "doubletap with
+	// doubletap off" people see: periodic extra-command sends, delayed movement and
+	// position drift. Hold the bank at zero instead.
+	{
+		const bool bConsumer = Vars::Doubletap::Doubletap.Value || Vars::Doubletap::Warp.Value
+			|| Vars::Aimbot::Melee::AutoWarp.Value || Vars::Aimbot::Melee::AutoTrickstab.Value
+			|| Vars::Doubletap::CloakWarp.Value
+			|| (Vars::AutoPeek::Enabled.Value && (Vars::AutoPeek::Warp.Value && F::Misc.IsPeekReturning()
+				|| F::PacketBuffer.ShouldWarpBack()) && !F::AntiCheatCompatibility.Active());
+		if (!bConsumer)
+		{
+			m_bRecharge = m_bRechargeQueue = false;
+			m_iDeficit = 0;
+			m_iShiftedGoal = m_iShiftedTicks;
+			return;
+		}
+	}
 	// Post-warp blackout: no recharge of any kind until enemy damage/kill
 	// clears it or 7 ticks pass. The commit itself never reaches here (the
 	// warp guard below returns first), so the hold strictly covers AFTER

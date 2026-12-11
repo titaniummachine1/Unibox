@@ -148,4 +148,13 @@ namespace MeleeReach
 			return false;
 		return Within(pLocal, pWeapon, vEye, pTarget->m_vecOrigin(), pTarget->m_vecMins(), pTarget->m_vecMaxs());
 	}
+
+	// Melee's transport (auto warp commit, trickstab commit) sets m_bWarp itself, so it is
+// allowed to run standalone - that is the user's own switch and it is a deliberate
+// secondary doubletap. What it must never do is fire while *nothing* asked for it.
+	inline bool ShiftAllowed()
+	{
+		return Vars::Doubletap::Doubletap.Value || Vars::Doubletap::Warp.Value
+			|| Vars::Aimbot::Melee::AutoWarp.Value || Vars::Aimbot::Melee::AutoTrickstab.Value;
+	}
 }

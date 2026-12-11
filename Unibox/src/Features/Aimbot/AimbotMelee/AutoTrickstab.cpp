@@ -333,6 +333,13 @@ static size_t s_nEngineStepSize = 0;
 static int s_nEngineStepTickCount = 0;
 static float s_flEngineStepCurTime = 0.f, s_flEngineStepFrameTime = 0.f;
 static bool s_bEngineStepFirstTime = false, s_bEngineStepInPrediction = false;
+// GetAbsOrigin()/GetAbsVelocity() live in the engine's cached fields, NOT in the
+// prediction map, so CPredictionCopy restores the netvars but leaves the cache at
+// whatever the last simulated tick wrote. That residue is what made the player drift
+// and sink: movement kept using a velocity the plan produced, and the origin the sim
+// ended on. Saved here and re-applied in End.
+static Vec3 s_vEngineStepOrg = {}, s_vEngineStepAbsOrg = {};
+static Vec3 s_vEngineStepVel = {}, s_vEngineStepAbsVel = {};
 
 bool MeleeEngineBegin(CTFPlayer* pLocal, int iSequence)
 {
@@ -354,6 +361,10 @@ bool MeleeEngineBegin(CTFPlayer* pLocal, int iSequence)
 	s_nEngineStepTickCount = I::GlobalVars->tickcount;
 	s_flEngineStepCurTime = I::GlobalVars->curtime;
 	s_flEngineStepFrameTime = I::GlobalVars->frametime;
+	s_vEngineStepOrg = pLocal->m_vecOrigin();
+	s_vEngineStepAbsOrg = pLocal->GetAbsOrigin();
+	s_vEngineStepVel = pLocal->m_vecVelocity();
+	s_vEngineStepAbsVel = pLocal->GetAbsVelocity();
 	s_bEngineStepFirstTime = I::Prediction->m_bFirstTimePredicted;
 	s_bEngineStepInPrediction = I::Prediction->m_bInPrediction;
 	I::Prediction->m_bFirstTimePredicted = false;
@@ -382,6 +393,15 @@ void MeleeEngineEnd(CTFPlayer* pLocal)
 		CPredictionCopy tRestore = { PC_EVERYTHING, pLocal, PC_DATA_NORMAL, s_pEngineStepSave, PC_DATA_PACKED };
 		tRestore.TransferData("MeleeEngineEnd", pLocal->entindex(), pMap);
 	}
+	// The prediction map restores netvars, but GetAbsOrigin()/GetAbsVelocity() are
+	// engine caches that the simulated ticks overwrote. Without this the player kept
+	// the last simulated velocity and origin: movement felt dragged, and walking the
+	// plans could leave the local player slightly into the floor (sink) and off the
+	// true position (misses).
+	pLocal->m_vecOrigin() = s_vEngineStepOrg;
+	pLocal->SetAbsOrigin(s_vEngineStepAbsOrg);
+	pLocal->m_vecVelocity() = s_vEngineStepVel;
+	pLocal->SetAbsVelocity(s_vEngineStepAbsVel);
 }
 
 // One tick of the walk: load the planned state, run the game's movement, read the
@@ -2272,9 +2292,14 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 			s_bCommitOld = bOldG;
 			s_vCommitFoe = vBestHitFoeG;
 
-			F::Ticks.m_bWarp = true;
-			F::Ticks.m_eWarpOwner = EWarpOwner::Trickstab;
-			F::Ticks.m_iShiftedGoal = F::Ticks.ReleaseGoal(m_iMinTicks - 1);
+			if (MeleeReach::ShiftAllowed())
+			{
+				F::Ticks.m_bWarp = true;
+				F::Ticks.m_eWarpOwner = EWarpOwner::Trickstab;
+				F::Ticks.m_iShiftedGoal = F::Ticks.ReleaseGoal(m_iMinTicks - 1);
+			}
+			else
+				g_CombatTelemetry.LogEvent("MELEE_SHIFT_BLOCKED", "{\"src\":\"trickstab\"}");
 
 			const int iSequence = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
 			MoveStorage tCapture = {};
