@@ -634,6 +634,32 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 						iCritSeed = MD5_PseudoRandom(iCritCmd) & std::numeric_limits<int>::max();
 						pCmd->random_seed = iCritSeed;
 					}
+
+					// Mirror the server bucket transaction for this press on the
+					// client weapon. m_flCritTokenBucket is neither networked nor in
+					// the prediction copy - it only moves when the local crit helper
+					// runs, which RC presses never do - so without this the crit
+					// indicator and refill read a frozen bucket. Same order as the
+					// server helper: deposit weapon damage first, then withdraw the
+					// melee crit cost (damage * 3 * 0.5) iff a crit seed was written
+					// and the bucket affords it.
+					{
+						static auto sv_bucket_cap = H::ConVars.FindVar("tf_weapon_criticals_bucket_cap");
+						static auto sv_bucket_bottom = H::ConVars.FindVar("tf_weapon_criticals_bucket_bottom");
+						const float flCap = sv_bucket_cap ? sv_bucket_cap->GetFloat() : 1000.f;
+						const float flBottom = sv_bucket_bottom ? sv_bucket_bottom->GetFloat() : -250.f;
+						const float flDamage = pWeapon->GetDamage();
+						float& flBucket = pWeapon->m_flCritTokenBucket();
+						if (flBucket < flCap)
+							flBucket = std::min(flBucket + flDamage, flCap);
+						const float flCost = flDamage * 3.f * 0.5f;
+						if (iCritCmd != pCmd->command_number && flCost <= flBucket)
+						{
+							flBucket -= flCost;
+							if (flBucket < flBottom)
+								flBucket = flBottom;
+						}
+					}
 				}
 			}
 		}, false))
