@@ -2058,14 +2058,19 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 {
 	// Effective melee toggles, once a second, so what the CODE reads can be compared
 	// with what the menu shows without needing a fight to happen first.
-	if (g_CombatTelemetry.IsCapturing() && I::GlobalVars)
+	// Effective melee toggles, once a second, ALWAYS. This used to be gated on a
+	// capture session, which only arms on a swing, so "the menu says off but it
+	// acts on" could not be checked without reproducing the bug first. This is the
+	// only reliable answer to "what does the code read", because binds and the
+	// loaded config can disagree with what the checkbox shows.
+	if (I::GlobalVars)
 	{
 		static int s_iLastTick = -1000;
 		if (I::GlobalVars->tickcount - s_iLastTick >= 66)
 		{
 			s_iLastTick = I::GlobalVars->tickcount;
 			g_CombatTelemetry.LogEvent("MELEE_TOGGLES", std::format(
-				"{{\"auto\":{},\"chargeReach\":{},\"chargeBot\":{},\"trick\":{},\"trickAssist\":{},\"dt\":{},\"warp\":{},\"buffer\":{},\"cloakWarp\":{},\"wid\":{}}}",
+				"{{\"auto\":{},\"chargeReach\":{},\"chargeBot\":{},\"trick\":{},\"trickAssist\":{},\"dt\":{},\"warp\":{},\"buffer\":{},\"cloakWarp\":{},\"swingPred\":{},\"autoShoot\":{},\"aimType\":{},\"fakelag\":{},\"wid\":{},\"sim\":{},\"resolve\":{},\"smack\":{:.3f},\"range\":{:.1f}}}",
 				Vars::Aimbot::Melee::AutoWarp.Value ? 1 : 0,
 				Vars::Aimbot::Melee::ChargeReach.Value ? 1 : 0,
 				Vars::Aimbot::Melee::ChargeBot.Value ? 1 : 0,
@@ -2075,7 +2080,13 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				Vars::Doubletap::Warp.Value ? 1 : 0,
 				Vars::Fakelag::MeleeSwingBuffer.Value ? 1 : 0,
 				Vars::Doubletap::CloakWarp.Value ? 1 : 0,
-				pWeapon ? pWeapon->GetWeaponID() : 0));
+				Vars::Aimbot::Melee::SwingPrediction.Value ? 1 : 0,
+				Vars::Aimbot::General::AutoShoot.Value ? 1 : 0,
+				Vars::Aimbot::General::AimType.Value,
+				Vars::Fakelag::Fakelag.Value,
+				pWeapon ? pWeapon->GetWeaponID() : 0,
+				m_iSimulatedTicks, m_iSwingTicks,
+				pWeapon ? pWeapon->m_flSmackTime() : -1.f, m_flRange));
 		}
 	}
 	m_iWarpPlanSequence = 0;
