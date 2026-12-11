@@ -1046,7 +1046,14 @@ bool CAimbotMelee::SolveWarpAim(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponB
 	m_mRecordMap.clear();
 	m_vEyePos = vEye;
 	m_flRange = flRangeOverride >= 0.f ? flRangeOverride : pWeapon->GetSwingRange();
-	m_iSimulatedTicks = m_iSwingTicks = GetSwingTime(pWeapon);
+	// Validate against CURRENT lag-comp records, not shifted ones: GetTimeMods
+	// rewinds the valid window by m_iSwingTicks, so setting 13 here tested the
+	// arrival eye against where the foe was ~13 ticks ago - ~90hu stale for a
+	// running target, which refused most warp plans outright (solveFail) and,
+	// when it did pass, selected a record the arrival eye was never aimed at.
+	// The commit plants the chosen record's own tick, so the server resolves
+	// exactly the pose this trace verified - newest-valid is the consistent pick.
+	m_iSimulatedTicks = m_iSwingTicks = 0;
 	m_iDoubletapTicks = 0;
 	m_bWarpSolving = true;
 	const int iResult = CanHit(tTarget, pLocal, pWeapon);
@@ -1425,6 +1432,31 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
             const Vec3 vEye = vSimPos + vEyeOff;
             const Vec3 vCenter = pTarget->GetCenter();
             Target_t tCand{ pTarget, TargetEnum::Player, vCenter, Math::CalcAngle(vEye, vCenter), 0.f, vEye.DistToSqr(vCenter), 0 };
+            // Closest-approach tracking BEFORE the solve gate, so NOPLAN
+            // diagnostics name a distance even when every solve refuses.
+            {
+                const float flApproachPre = vEye.DistTo(vCenter);
+                if (flApproachPre < flFbDist)
+                {
+                    flFbDist = flApproachPre;
+                    pFbEnt = pTarget;
+                    vFbDest = vSimPos;
+                    vFbAim = tCand.m_vAngleTo;
+                    vFbTgtOrg = pTarget->m_vecOrigin();
+                    flFbLaunchYaw = flPlannedLaunchYaw;
+                    flFbImpactYaw = flPlannedImpactYaw;
+                    flFbSimTime = pTarget->m_flSimulationTime();
+                    bFbBacktrack = false;
+                    bFbPreCapture = bPreCapture;
+                    vFbPath = vPath;
+                    vFbMoves = vMoves;
+                    vFbYaws = vYaws;
+                    iFbLen = iCandidateLen;
+                    bFbCharge = bPlanCharge;
+                    bFbEarly = bPlanCharge && bEarlyCharge;
+                    flFbRange = flUseRange;
+                }
+            }
             if (!F::AimbotMelee.SolveWarpAimPub(tCand, pLocal, pWeapon, vEye, flUseRange))
             {
                 iSolveFail++;
@@ -1434,9 +1466,26 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
             const Vec3 vFeetH = pHitRec ? pHitRec->m_vOrigin : pTarget->m_vecOrigin();
             const Vec3 vMinH = pHitRec ? pHitRec->m_vMins : vTMin;
             const Vec3 vMaxH = pHitRec ? pHitRec->m_vMaxs : vTMax;
+            // Verify with the SAME two aim points CanHit's solve tested (body
+            // closest, then hull-expanded closest) and keep the exact aim that
+            // hit. The old body-only override re-aimed execution at a point the
+            // verified trace never used when the solve had passed via the
+            // expanded point - planner/execution aim desync.
             Vec3 vVerifyAim = Math::CalcAngle(vEye, vEye.Clamp(vFeetH + vMinH, vFeetH + vMaxH));
-            const bool bHitClosest = WarpHitAt(vEye, pTarget, vFeetH, vMinH, vMaxH,
+            bool bHitClosest = WarpHitAt(vEye, pTarget, vFeetH, vMinH, vMaxH,
                 flUseRange, vSwingMins, vSwingMaxs, pLocal, &vVerifyAim);
+            if (!bHitClosest)
+            {
+                const Vec3 vEpsilon = { 0.03125f, 0.03125f, 0.03125f };
+                const Vec3 vExpAim = Math::CalcAngle(vEye,
+                    vEye.Clamp(vFeetH + vMinH - vSwingMaxs + vEpsilon, vFeetH + vMaxH - vSwingMins - vEpsilon));
+                if (WarpHitAt(vEye, pTarget, vFeetH, vMinH, vMaxH,
+                    flUseRange, vSwingMins, vSwingMaxs, pLocal, &vExpAim))
+                {
+                    vVerifyAim = vExpAim;
+                    bHitClosest = true;
+                }
+            }
             const float flApproach = vEye.DistTo(vCenter);
             if (flApproach < flFbDist)
             {
