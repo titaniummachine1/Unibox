@@ -2718,6 +2718,10 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				iInjectCmd + iStampSmackTicks, iStampSmackTicks,
 				tTarget.m_pEntity->entindex(), tTarget.m_vAngleTo.y,
 				MeleeClosestGap(pLocal, tTarget.m_pEntity)));
+			// Lag comp MUST snap to an integer tick here, never a float time: the
+			// server consumes cmd->tick_count as a tick and rejects anything not
+			// tick-quantized to its lagcomp window (player_lagcompensation.cpp).
+			// Record simtimes are floats - always convert via TIME_TO_TICKS first.
 			const int iStampTick = tTarget.m_pRecord
 				? TIME_TO_TICKS(tTarget.m_pRecord->m_flSimTime) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp())
 				: 0;
