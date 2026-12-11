@@ -2571,7 +2571,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				iSwingOffset, pStored ? pStored->iTickCount : 0, iStampSmackTick,
 				iInjectCmd + iStampSmackTicks, iStampSmackTicks,
 				tTarget.m_pEntity->entindex(), tTarget.m_vAngleTo.y));
-			F::PacketBuffer.RequestMeleeSwing(iInjectCmd);
+			F::PacketBuffer.RequestMeleeSwing(iInjectCmd, tTarget.m_vAngleTo);
 			G::SendPacket = true;
 			return;
 		}

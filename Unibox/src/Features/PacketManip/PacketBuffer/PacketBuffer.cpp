@@ -944,19 +944,31 @@ bool CPacketBuffer::PrepareRollingSend()
 		if (m_iPendingSwingCmd > 0)
 		{
 			const int iInject = m_iPendingSwingCmd;
+			const Vec3 vAim = m_vPendingSwingAim;
 			m_iPendingSwingCmd = 0;
 			const int iNowSeq = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
 			const int iFloor = m_tRollingWindow.Size() ? m_tRollingWindow.At(0)->sequence : 0;
 			if (iInject >= iFloor && iInject < iNowSeq)
 			{
-				if (!PatchVerifiedCmd(iInject, [](CUserCmd* pCmd) { pCmd->buttons |= IN_ATTACK; }))
+				// The press AND the aim it was proven with. The server resolves the smack on
+				// THIS command, so IN_ATTACK carrying the command's original camera yaw is a
+				// guaranteed whiff - which is why buffered swings were applied but never
+				// landed. FixMovement keeps the command's own movement direction intact.
+				if (!PatchVerifiedCmd(iInject, [vAim](CUserCmd* pCmd)
+				{
+					const Vec3 vOld = pCmd->viewangles;
+					pCmd->buttons |= IN_ATTACK;
+					pCmd->viewangles = vAim;
+					SDK::FixMovement(pCmd, vOld, pCmd->viewangles);
+				}))
 				{
 					m_bRollingSendPrepared = true;
 					CancelRollingSend();
 					return false;
 				}
 				g_CombatTelemetry.LogEvent("MELEE_SWING_APPLIED", std::format(
-					"{{\"cmd\":{},\"now\":{},\"age\":{}}}", iInject, iNowSeq, iNowSeq - iInject));
+					"{{\"cmd\":{},\"now\":{},\"age\":{},\"aimYaw\":{:.2f}}}",
+					iInject, iNowSeq, iNowSeq - iInject, vAim.y));
 			}
 		}
 	}
@@ -1472,13 +1484,14 @@ bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 	return Get(iInjectCmd) != nullptr;
 }
 
-void CPacketBuffer::RequestMeleeSwing(int iInjectCommandNumber)
+void CPacketBuffer::RequestMeleeSwing(int iInjectCommandNumber, const Vec3& vAimAngles)
 {
 	// Second gate behind CanMeleeBufferSwing: the ring is transport, and it will
 	// not carry a swing it is not allowed to carry.
 	if (!MeleeTiming::SwingBufferAllowed())
 		return;
 	m_iPendingSwingCmd = iInjectCommandNumber;
+	m_vPendingSwingAim = vAimAngles;
 	m_iBufferedSwingCmd = iInjectCommandNumber;
 	m_iBufferedSwingTick = I::GlobalVars ? I::GlobalVars->tickcount : 0;
 	g_CombatTelemetry.LogEvent("MELEE_SWING_BUFFERED", std::format(

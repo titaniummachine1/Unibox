@@ -81,6 +81,11 @@ private:
 	int m_iChokedRun = 0;
 	int m_iRunStart = 0;
 	int m_iPendingSwingCmd = 0;
+	// The aim the swing was proven with. The stamped command must carry BOTH the button and
+	// this angle: the server resolves the smack on the command that holds IN_ATTACK, so a
+	// backdated press with the old camera yaw is a whiff no matter how good the aim was when
+	// the swing was requested.
+	Vec3 m_vPendingSwingAim = {};
 	// Proof trail for the buffered melee swing: which command carries the retroactive
 	// attack, and the tick it was written, so the damage event can be matched to it.
 	int m_iBufferedSwingCmd = 0;
@@ -141,7 +146,7 @@ public:
 	bool PeekWantsChoke(CTFPlayer* pLocal) const;
 	bool MeleeWantsChoke(CTFPlayer* pLocal, CTFWeaponBase* pWeapon) const;
 	bool CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, int& iSwingOffset) const;
-	void RequestMeleeSwing(int iInjectCommandNumber);
+	void RequestMeleeSwing(int iInjectCommandNumber, const Vec3& vAimAngles);
 	// A consumer stages its mutation against a ring slot role; the buffer applies it
 	// when it builds the batch and then forgets it. The buffer itself never decides
 	// what an edit means.
