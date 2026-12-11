@@ -1118,6 +1118,28 @@ bool CPacketBuffer::MeleeWantsChoke(CTFPlayer* pLocal, CTFWeaponBase* pWeapon) c
 
 void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 {
+	// Why the ring did not prime, at most once per 16 ticks. The ring is the transport the
+	// stamp needs; without this, "reverse causality looks off" cannot be told apart from
+	// one of these refusals, and none of them was observable.
+	auto fWhy = [&](const char* szWhy) -> void
+	{
+		static int s_iLast = -1000;
+		const int iTick = I::GlobalVars ? I::GlobalVars->tickcount : 0;
+		if (iTick - s_iLast < 16)
+			return;
+		s_iLast = iTick;
+		auto pChan = I::ClientState ? I::ClientState->m_NetChannel : nullptr;
+		g_CombatTelemetry.LogEvent("MELEE_BUFFER_PRIME_REJECT", std::format(
+			"{{\"why\":\"{}\",\"tick\":{},\"maxTicks\":{},\"choked\":{},\"chokedRun\":{},\"shift\":{},\"goal\":{},\"warp\":{},\"dt\":{},\"chan\":{},\"chokedPkts\":{},\"outSeq\":{},\"lastOut\":{}}}",
+			szWhy, iTick, F::Ticks.m_iMaxUsrCmdProcessTicks,
+			I::ClientState ? I::ClientState->chokedcommands : -1, m_iChokedRun,
+			F::Ticks.m_iShiftedTicks, F::Ticks.m_iShiftedGoal,
+			F::Ticks.m_bWarp ? 1 : 0, F::Ticks.m_bDoubletap ? 1 : 0,
+			pChan ? 1 : 0, pChan ? int(pChan->m_nChokedPackets) : -1,
+			pChan ? int(pChan->m_nOutSequenceNr) : -1,
+			I::ClientState ? I::ClientState->lastoutgoingcommand : -1));
+	};
+
 	if (m_tRollingWindow.Active() || !pLocal || !pWeapon)
 		return;
 	// The toggle is checked HERE, not only in RunSwingRoll. Without it the ring still
@@ -1129,17 +1151,31 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 	if (!pLocal->IsAlive())
 		return;
 	if (pWeapon->GetSlot() != SLOT_MELEE || pWeapon->GetWeaponID() == TF_WEAPON_KNIFE)
+	{
+		fWhy("weapon");
 		return;
+	}
 	if (!MeleeBufferReachable(pLocal, pWeapon))
+	{
+		fWhy("reach");
 		return;
+	}
 
-	// Fallback only: if a shift can already land the smack (doubletap / auto warp with
-	// enough bank), the ring must not add latency on top of an instant hit.
+	// Fallback only: if a shift can already land the smack, the ring must not add latency
+	// on top of an instant hit. "A shift exists" is NOT the same as "a shift can land the
+	// smack": m_iShiftedTicks is banked whenever doubletap tracks it, and a bank that no
+	// enabled feature can spend refused the ring forever. AutoTrickstab only spends it in
+	// a knife commit, so it can never be the reason to skip buffering a fireaxe swing.
 	const int iSmackTicks = MeleeTiming::SmackResolveCommands(pWeapon);
-	if ((Vars::Doubletap::Doubletap.Value || Vars::Aimbot::Melee::AutoWarp.Value
-		|| Vars::Aimbot::Melee::AutoTrickstab.Value)
-		&& F::Ticks.m_iShiftedTicks >= iSmackTicks && F::Ticks.m_iShiftedTicks > 0)
+	const bool bShiftCanSmack = Vars::Doubletap::Doubletap.Value
+		|| Vars::Aimbot::Melee::AutoWarp.Value
+		|| (Vars::Aimbot::Melee::AutoTrickstab.Value && pWeapon->GetWeaponID() == TF_WEAPON_KNIFE
+			&& F::AutoTrickstab.IsCommitting());
+	if (bShiftCanSmack && F::Ticks.m_iShiftedTicks >= iSmackTicks && F::Ticks.m_iShiftedTicks > 0)
+	{
+		fWhy("shift");
 		return;
+	}
 
 	auto pNetChan = I::ClientState ? I::ClientState->m_NetChannel : nullptr;
 	const int iLimit = std::min(F::Ticks.m_iMaxUsrCmdProcessTicks, MAX_NEW_COMMANDS);
@@ -1148,12 +1184,18 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 		|| F::Ticks.m_bWarp || F::Ticks.m_bDoubletap
 		|| !pNetChan || pNetChan->m_nChokedPackets != 0
 		|| pNetChan->m_nOutSequenceNr != I::ClientState->lastoutgoingcommand + 1)
+	{
+		fWhy("transport");
 		return;
+	}
 
 	// The stamp lands on the oldest retained command, so the ring only needs to exist with
 	// at least a couple of slots; the offset itself is clamped in CanMeleeBufferSwing.
 	if (NewCommandChokeLimitFor(F::Ticks.m_iMaxUsrCmdProcessTicks) < 3)
+	{
+		fWhy("nclimit");
 		return;
+	}
 
 	// The ring only needs to be deep enough to hold the smack delay it is buying. Using
 	// the full 14-command window meant a permanent 13-tick lag while walking at
@@ -1161,7 +1203,10 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 	const std::size_t iDepth = static_cast<std::size_t>(std::clamp(iSmackTicks + 1, 2,
 		NewCommandChokeLimitFor(F::Ticks.m_iMaxUsrCmdProcessTicks)));
 	if (!iDepth || !m_tRollingWindow.Begin(I::ClientState->lastoutgoingcommand, iDepth))
+	{
+		fWhy("begin");
 		return;
+	}
 	m_bSwingRoll = true;
 	m_iRollingDepth = static_cast<int>(iDepth);
 	m_bRollingSendPrepared = m_bRollingCommitPending = m_bRollingDrainPending = false;
