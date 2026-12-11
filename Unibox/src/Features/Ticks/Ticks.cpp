@@ -747,7 +747,12 @@ void CTicks::MoveFunc(float accumulated_extra_samples, bool bFinalTick)
 	if (I::ClientState->m_nSignonState == SIGNONSTATE_FULL)
 	{
 		int nNextCommandNr = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
-		if (RecordFix(I::ClientState->lastoutgoingcommand + 1, I::ClientState->chokedcommands + 1) && I::ClientState->chokedcommands)
+		const bool bTickbaseFix = RecordFix(I::ClientState->lastoutgoingcommand + 1, I::ClientState->chokedcommands + 1);
+		// The tickbase fix exists for doubletap/warp bursts. A melee hold chokes commands the
+		// player's inputs never changed, so re-predicting the whole choke every tick replays
+		// movement for nothing - that is the "warp" the player feels while the window is open.
+		// The fix plan is still recorded; only the forced replay is skipped for the hold.
+		if (bTickbaseFix && I::ClientState->chokedcommands && !F::PacketBuffer.MeleeHoldActive())
 			I::Prediction->m_nCommandsPredicted = 0;
 		F::CreateMove.Run(nNextCommandNr, TICK_INTERVAL - accumulated_extra_samples);
 		// A live FakePeek roll owns both the send decision and the ring layout.
