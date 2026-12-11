@@ -76,6 +76,31 @@ int CCritHack::CommandToSeed(int iCommandNumber)
 	return iSeed ^ iMask;
 }
 
+// A cmd->random_seed value the SERVER resolves into a crit roll for a MELEE weapon.
+// The melee override seeds with (weapon << 16) | (player << 8) (tf_weaponbase_melee.cpp:1079)
+// and rolls RandomInt(0, 9999) < 0.15 * critmult * mult_crit_chance (line 1102). The roll
+// is still gated server-side by the crit token bucket (line 1115) - that is why "always
+// crit" is not literally every swing; the refill feature is what restores the bucket.
+// Free function on purpose: CCritHack's Run() can renumber the CURRENT command, but a held
+// command's number is fixed, so RC has to choose the seed instead.
+int GetMeleeCritRandomSeed(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
+{
+	if (!pLocal || !pWeapon || pWeapon->GetSlot() != SLOT_MELEE)
+		return 0;
+	const int iMask = (pWeapon->entindex() << 16) | (I::EngineClient->GetLocalPlayer() << 8);
+	const float flChance = 0.15f * pLocal->GetCritMult()
+		* SDK::AttribHookValue(1.f, "mult_crit_chance", pWeapon);
+	for (int i = 1; i <= 512; i++)
+	{
+		const int iSeed = (i ^ iMask) & std::numeric_limits<int>::max();
+		SDK::RandomSeed(iSeed);
+		const int iRandom = SDK::RandomInt(0, 9999);
+		if (iRandom < flChance * 10000.f)
+			return i;
+	}
+	return 0;
+}
+
 
 
 void CCritHack::UpdateWeaponInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)

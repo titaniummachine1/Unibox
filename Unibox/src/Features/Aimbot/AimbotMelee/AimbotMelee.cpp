@@ -27,6 +27,11 @@ constexpr float MELEE_CHARGE_ARM_DIST = 450.f;
 #include "../../NavBot/BotUtils.h"
 #include "../../AntiCheatCompatibility/AntiCheatCompatibility.h"
 
+// Defined in PacketBuffer.cpp and CritHack.cpp. Declared here instead of in their
+// headers on purpose: a header edit recompiles every TU that includes them.
+void SetMeleeCritSeed(int iSeed);
+int GetMeleeCritRandomSeed(CTFPlayer* pLocal, CTFWeaponBase* pWeapon);
+
 static constexpr float kChargeReachDistance = 128.f;
 
 // Real game-movement sim (Rijin), shared with AutoTrickstab: SetupMove -> ProcessMovement ->
@@ -2717,6 +2722,13 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			const int iStampTick = tTarget.m_pRecord
 				? TIME_TO_TICKS(tTarget.m_pRecord->m_flSimTime) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp())
 				: 0;
+			// Melee crit is rolled on the PRESS command, so with RC the seed has to be chosen
+			// for cmd[T-14], not for the current command. CritHack cannot renumber a held
+			// command; it can (and here does) choose a random_seed the server resolves into
+			// a crit. No seed search when the user is not asking for crits.
+			const int iCritSeed = (Vars::CritHack::AlwaysMeleeCrit.Value || Vars::CritHack::ForceCrits.Value)
+				? GetMeleeCritRandomSeed(pLocal, pWeapon) : 0;
+			SetMeleeCritSeed(iCritSeed);
 			F::PacketBuffer.RequestMeleeSwing(iInjectCmd, tTarget.m_vAngleTo, iStampTick, vCmdAngles);
 			G::SendPacket = true;
 			return;

@@ -366,7 +366,7 @@ static bool CanPatchBufferedCmd(int iSequence)
 }
 
 template <typename Fn>
-static bool PatchVerifiedCmd(int iSequence, Fn&& fnEdit)
+static bool PatchVerifiedCmd(int iSequence, Fn&& fnEdit, bool bRepredict = true)
 {
 	if (iSequence <= 0)
 		return false;
@@ -403,7 +403,9 @@ static bool PatchVerifiedCmd(int iSequence, Fn&& fnEdit)
 	pVer->m_crc = BufferedCommandChecksum(pVer->m_cmd);
 	// A choked command was changed after client prediction. Force the engine to
 	// replay unacknowledged commands instead of restoring the old prediction.
-	if (I::Prediction)
+	// Movement edits need this; a button/seed edit does not, and replaying 20 commands
+	// re-simulates movement the player never changed.
+	if (bRepredict && I::Prediction)
 		I::Prediction->m_nCommandsPredicted = 0;
 	F::PacketBuffer.MarkHistoryDirty();
 	if (g_CombatTelemetry.IsCapturing())
@@ -416,6 +418,11 @@ static bool PatchVerifiedCmd(int iSequence, Fn&& fnEdit)
 // ---------------------------------------------------------------------------
 // Minimal melee hold. Owns the hold only: open, retain, one staged edit, release, sync.
 // ---------------------------------------------------------------------------
+// Crit seed for the one staged press. A held command's number cannot be renumbered, so
+// melee crits are forced through random_seed; the consumer sets this before Request.
+static int s_iMeleeEditSeed = 0;
+void SetMeleeCritSeed(int iSeed) { s_iMeleeEditSeed = iSeed; }
+
 bool CPacketBuffer::PrimeMeleeHold(int iNeed)
 {
 	if (m_bMeleeHold)
@@ -454,6 +461,7 @@ bool CPacketBuffer::PrimeMeleeHold(int iNeed)
 	m_vMeleeEditAim = {};
 	m_vMeleeEditOld = {};
 	m_iMeleeEditTick = 0;
+	s_iMeleeEditSeed = 0;
 	for (auto& slot : m_aMeleeHoldSlots)
 		slot = {};
 	g_CombatTelemetry.LogEvent("MELEE_HOLD_OPEN", std::format(
@@ -487,6 +495,7 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 		m_vMeleeEditAim = {};
 		m_vMeleeEditOld = {};
 		m_iMeleeEditTick = 0;
+	s_iMeleeEditSeed = 0;
 		m_iPendingSwingCmd = 0;
 	};
 
@@ -552,7 +561,15 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 		const int iSeq = m_iMeleeEditSeq;
 		const Vec3 vAim = m_vMeleeEditAim;
 		const Vec3 vOld = m_vMeleeEditOld;
-		if (PatchVerifiedCmd(iSeq, [](CUserCmd* pCmd) { pCmd->buttons |= IN_ATTACK; }))
+		const int iSeed = s_iMeleeEditSeed;
+		if (PatchVerifiedCmd(iSeq, [iSeed](CUserCmd* pCmd)
+		{
+			pCmd->buttons |= IN_ATTACK;
+			// CritHack cannot renumber a held command, so the crit is forced through the
+			// seed the server XORs into its RNG (tf_weaponbase.cpp:1498).
+			if (iSeed)
+				pCmd->random_seed = iSeed;
+		}, false))
 		{
 			// The press is in history; exactly one consumer owns it, so the legacy
 			// pending-stamp path must not patch it a second time on release.
@@ -567,8 +584,10 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 			// direction would rotate with the aim - the player would walk at the target.
 			SDK::FixMovement(pCmd, vOld, pCmd->viewangles);
 			G::PSilentAngles = true;
-			if (I::Prediction)
-				I::Prediction->m_nCommandsPredicted = 0;
+			// No m_nCommandsPredicted reset here: the press only added a button and a seed
+			// to a command 14 ticks back. Movement was never edited, so forcing the engine
+			// to replay the whole choke re-simulates movement for nothing - that replay is
+			// what shifted the local player. PatchVerifiedCmd already skips it for this edit.
 			g_CombatTelemetry.LogEvent("MELEE_HOLD_STAMP", std::format(
 				"{{\"cmd\":{},\"resolve\":{},\"aimYaw\":{:.2f},\"tick\":{},\"held\":{}}}",
 				iSeq, iResolveSeq, vAim.y, m_iMeleeEditTick, iHeld));
@@ -618,6 +637,7 @@ void CPacketBuffer::CancelMeleeHold(const char* szWhy)
 	m_vMeleeEditAim = {};
 	m_vMeleeEditOld = {};
 	m_iMeleeEditTick = 0;
+	s_iMeleeEditSeed = 0;
 	m_iPendingSwingCmd = 0;
 	g_CombatTelemetry.LogEvent("MELEE_HOLD_RELEASE", std::format(
 		"{{\"why\":\"{}\",\"held\":{}}}", szWhy ? szWhy : "cancel", iHeld));
