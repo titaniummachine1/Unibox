@@ -4,6 +4,7 @@
 #include "../Aimbot/Aimbot.h"
 #include "../Aimbot/AimbotMelee/AimbotMelee.h"
 #include "../Aimbot/AimbotMelee/AutoTrickstab.h"
+#include "../Aimbot/AimbotMelee/MeleePreview.h"
 #include "../Aimbot/AimbotMelee/CombatTelemetry.h"
 #include "../Aimbot/AimbotMelee/MeleePlanningCapture.h"
 #include "../Aimbot/AimbotMelee/MeleeSwingTrace.h"
@@ -202,6 +203,9 @@ void CCreateMove::Run(int nSequenceNum, float flInputSampleFrametime)
 	}
 	{ PERF_SCOPE("Ticks.Start"); F::Ticks.Start(pLocal, pCmd); }
 	{
+		// Immediate mode for the melee previews: drop last tick's lines before the
+		// producers run, so exactly one tick's plan is ever on screen.
+		MeleePreview::Tick();
 		PERF_SCOPE("Aimbot.Run");
 		F::Aimbot.Run(pLocal, pWeapon, pCmd);
 	}

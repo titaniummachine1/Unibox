@@ -9,6 +9,7 @@
 #include "../../Features/CritHack/CritHack.h"
 #include "../../Features/Misc/Misc.h"
 #include "../../Features/PacketManip/AntiAim/AntiAim.h"
+#include "../../Features/PacketManip/PacketBuffer/PacketBuffer.h"
 #include "../../Features/Output/Output.h"
 #include "../../Features/Resolver/Resolver.h"
 #include "../../Features/Ticks/Ticks.h"
@@ -138,6 +139,9 @@ void CEventListener::FireGameEvent(IGameEvent* pEvent)
 				iVictim, pEvent->GetInt("damageamount"), pEvent->GetBool("crit") ? 1 : 0,
 				pEvent->GetInt("custom"), pEvent->GetInt("weaponid"), pEvent->GetInt("health")
 			));
+			// Buffered-swing proof: credit the damage to the retroactively placed
+			// attack if one is still inside its window.
+			F::PacketBuffer.OnMeleeDamage(pEvent->GetInt("damageamount"), iVictim);
 		}
 		if (iVictim > 0 && iVictim < CNeuralPrediction::kMaxPlayers)
 			F::NeuralPred.OnPlayerEvent(iVictim, false);

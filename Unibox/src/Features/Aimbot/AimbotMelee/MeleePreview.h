@@ -25,4 +25,15 @@ namespace MeleePreview
 			vLines.emplace_back(std::pair{ vPoint, vPoint + Vec3(0, 0, 4) }, flUntil, tColor, true);
 		}
 	}
+
+	// Immediate mode: the previews exist for exactly one tick, so what you see is the
+	// path the planner decided THIS tick. Appending across ticks (the old behaviour)
+	// drew three or four overlapping plans at once, which is the smear that made the
+	// trickstab and warp previews unreadable. Called once per tick, before the
+	// producers run, from CreateMove.
+	inline void Tick()
+	{
+		Trickstab.clear();
+		Warp.clear();
+	}
 }

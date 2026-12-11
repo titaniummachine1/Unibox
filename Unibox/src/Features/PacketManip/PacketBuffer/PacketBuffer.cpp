@@ -397,7 +397,7 @@ bool CPacketBuffer::CanStartRolling(CTFPlayer* pLocal) const
 {
 	auto pNetChan = I::ClientState ? I::ClientState->m_NetChannel : nullptr;
 	const int iLimit = std::min(F::Ticks.m_iMaxUsrCmdProcessTicks, MAX_NEW_COMMANDS);
-	return Vars::AutoPeek::Enabled.Value && Vars::AutoPeek::FakePeek.Value && m_bPeekPlaced
+	const bool bAllowed = Vars::AutoPeek::Enabled.Value && Vars::AutoPeek::FakePeek.Value && m_bPeekPlaced
 		&& pLocal && pLocal->IsAlive() && pLocal->m_hGroundEntity()
 		&& !m_bPeekCommitted && !m_bPeekReturning
 		&& pLocal->m_vecVelocity().Length2D() <= 5.f
@@ -408,6 +408,58 @@ bool CPacketBuffer::CanStartRolling(CTFPlayer* pLocal) const
 		&& !F::Ticks.m_bRecharge && F::Ticks.m_iShiftedTicks == F::Ticks.m_iShiftedGoal
 		&& pNetChan && pNetChan->m_nChokedPackets == 0
 		&& pNetChan->m_nOutSequenceNr == I::ClientState->lastoutgoingcommand + 1;
+	if (bAllowed)
+		return true;
+
+	// A refusal used to be completely silent, which made "the peek does nothing" a
+	// guessing game. With the peek switched on, say exactly which gate refused, at
+	// most once a second.
+	if (Vars::AutoPeek::Enabled.Value && Vars::AutoPeek::FakePeek.Value && g_CombatTelemetry.IsCapturing())
+	{
+		static int s_iLastTick = -1000;
+		const int iTick = I::GlobalVars ? I::GlobalVars->tickcount : 0;
+		if (iTick - s_iLastTick >= 66)
+		{
+			s_iLastTick = iTick;
+			std::string sWhy;
+			if (!m_bPeekPlaced) sWhy += "noanchor,";
+			if (!pLocal) sWhy += "nolocal,";
+			else
+			{
+				if (!pLocal->IsAlive()) sWhy += "dead,";
+				if (!pLocal->m_hGroundEntity()) sWhy += "air,";
+				if (pLocal->m_vecVelocity().Length2D() > 5.f) sWhy += "moving,";
+				if (pLocal->m_vecOrigin().DistTo2D(m_vPeekPivot) >= 8.f) sWhy += "far,";
+			}
+			if (m_bPeekCommitted) sWhy += "committed,";
+			if (m_bPeekReturning) sWhy += "returning,";
+			if (G::PrimaryWeaponType != EWeaponType::HITSCAN) sWhy += "notgun,";
+			if (!I::ClientState || I::ClientState->chokedcommands) sWhy += "choked,";
+			if (m_iChokedRun) sWhy += "run,";
+			if (m_iPendingSwingCmd) sWhy += "swing,";
+			if (F::Ticks.m_bWarp) sWhy += "warp,";
+			if (F::Ticks.m_bDoubletap) sWhy += "dt,";
+			if (F::Ticks.m_bRecharge) sWhy += "recharge,";
+			if (F::Ticks.m_iShiftedTicks != F::Ticks.m_iShiftedGoal) sWhy += "shift,";
+			if (!pNetChan) sWhy += "nochan,";
+			else
+			{
+				if (pNetChan->m_nChokedPackets) sWhy += "netchoked,";
+				if (I::ClientState && pNetChan->m_nOutSequenceNr != I::ClientState->lastoutgoingcommand + 1) sWhy += "seq,";
+			}
+			if (sWhy.empty()) sWhy = "unknown,";
+			sWhy.pop_back();
+			g_CombatTelemetry.LogEvent("FAKEPEEK_START_REFUSED", std::format(
+				"{{\"why\":\"{}\",\"vel\":{:.2f},\"dist\":{:.2f},\"shift\":{}/{},\"choked\":{},\"placed\":{}}}",
+				sWhy,
+				pLocal ? pLocal->m_vecVelocity().Length2D() : 0.f,
+				pLocal ? pLocal->m_vecOrigin().DistTo2D(m_vPeekPivot) : 0.f,
+				F::Ticks.m_iShiftedTicks, F::Ticks.m_iShiftedGoal,
+				I::ClientState ? I::ClientState->chokedcommands : -1,
+				m_bPeekPlaced ? 1 : 0));
+		}
+	}
+	return false;
 }
 
 void CPacketBuffer::StartRolling(CTFPlayer* pLocal)
@@ -1118,12 +1170,35 @@ bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 void CPacketBuffer::RequestMeleeSwing(int iInjectCommandNumber)
 {
 	m_iPendingSwingCmd = iInjectCommandNumber;
+	m_iBufferedSwingCmd = iInjectCommandNumber;
+	m_iBufferedSwingTick = I::GlobalVars ? I::GlobalVars->tickcount : 0;
+	g_CombatTelemetry.LogEvent("MELEE_SWING_BUFFERED", std::format(
+		"{{\"cmd\":{},\"now\":{},\"age\":{},\"rolling\":{},\"depth\":{}}}",
+		iInjectCommandNumber,
+		I::ClientState ? I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1 : 0,
+		(I::ClientState ? I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1 : 0) - iInjectCommandNumber,
+		m_tRollingWindow.Active() ? 1 : 0, m_iRollingDepth));
 	// While a rolling window owns the stream, the injected command is the window's
 	// oldest, i.e. exactly what the aged release sends. Force that release this tick:
 	// the whole point is that the server processes a swing pressed smack-delay ticks
 	// ago, so it smacks now.
 	if (m_tRollingWindow.Active())
 		m_bRollingForceSend = true;
+}
+
+void CPacketBuffer::OnMeleeDamage(int iDamage, int iVictim)
+{
+	if (!m_iBufferedSwingCmd || !I::GlobalVars)
+		return;
+	const int iAge = I::GlobalVars->tickcount - m_iBufferedSwingTick;
+	// One swing can only produce one damage event; anything later is a different
+	// attack and must not be credited to the buffered one.
+	if (iAge < 0 || iAge > 20)
+		return;
+	g_CombatTelemetry.LogEvent("MELEE_SWING_LANDED", std::format(
+		"{{\"cmd\":{},\"age\":{},\"dmg\":{},\"victim\":{}}}",
+		m_iBufferedSwingCmd, iAge, iDamage, iVictim));
+	m_iBufferedSwingCmd = 0;
 }
 
 void CPacketBuffer::ApplyPendingMeleeSwing(int iReleaseCommandNumber)
@@ -1145,6 +1220,9 @@ void CPacketBuffer::ApplyPendingMeleeSwing(int iReleaseCommandNumber)
 	{
 		pCmd->buttons |= IN_ATTACK;
 	});
+	g_CombatTelemetry.LogEvent("MELEE_SWING_APPLIED", std::format(
+		"{{\"cmd\":{},\"age\":{},\"release\":{}}}",
+		iInjectCmd, iReleaseCommandNumber - iInjectCmd, iReleaseCommandNumber));
 }
 
 void CPacketBuffer::RunPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket)

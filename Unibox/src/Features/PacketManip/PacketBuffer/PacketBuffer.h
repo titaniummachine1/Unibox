@@ -71,6 +71,10 @@ private:
 	int m_iChokedRun = 0;
 	int m_iRunStart = 0;
 	int m_iPendingSwingCmd = 0;
+	// Proof trail for the buffered melee swing: which command carries the retroactive
+	// attack, and the tick it was written, so the damage event can be matched to it.
+	int m_iBufferedSwingCmd = 0;
+	int m_iBufferedSwingTick = 0;
 
 	bool DropChokedRun(int iRunStart, int iCommandNumber);
 	void ApplyPendingMeleeSwing(int iReleaseCommandNumber);
@@ -113,6 +117,9 @@ public:
 	bool CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, int& iSwingOffset) const;
 	void RequestMeleeSwing(int iInjectCommandNumber);
 	bool HasPendingMeleeSwing() const { return m_iPendingSwingCmd > 0; }
+	// End-to-end proof for the buffered swing: the damage event that follows a
+	// retroactively placed attack is matched back to the command that carried it.
+	void OnMeleeDamage(int iDamage, int iVictim);
 	bool ShouldWarpBack() const { return m_bPeekCommitted && Vars::AutoPeek::FakePeek.Value; }
 	int GetChokedRun() const { return m_iChokedRun; }
 	bool IsRollingActive() const { return m_tRollingWindow.Active(); }
