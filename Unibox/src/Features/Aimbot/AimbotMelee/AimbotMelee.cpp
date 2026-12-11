@@ -2,6 +2,7 @@
 #include "AutoTrickstab.h"
 #include "MeleeSwingTrace.h"
 #include "MeleeReach.h"
+#include "MeleeTiming.h"
 #include "CombatTelemetry.h"
 #include "MeleePlanPolicy.h"
 #include "MeleePlanningCapture.h"
@@ -2453,10 +2454,19 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			// at smack time, so the current aim is the one that matters. Only the button is
 			// written into history.
 			const int iInjectCmd = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1 - iSwingOffset;
+			const int iStampSmackTicks = MeleeTiming::SmackResolveCommands(pWeapon);
+			// Exact tick the smack processes: the stored command's own tick_count (not the
+			// command number) plus the resolve count. That is the tick the server's curtime
+			// passes m_flSmackTime on.
+			int iStampSmackTick = 0;
+			const auto* pStored = F::PacketBuffer.Get(iInjectCmd);
+			if (pStored)
+				iStampSmackTick = MeleeTiming::ResolveTick(pWeapon, pStored->iTickCount);
 			g_CombatTelemetry.LogEvent("REVERSE_CAUSALITY_STAMP", std::format(
-				"{{\"cmd\":{},\"now\":{},\"age\":{},\"resolveCmd\":{},\"smackTicks\":{},\"ent\":{},\"yaw\":{:.2f}}}",
+				"{{\"cmd\":{},\"now\":{},\"age\":{},\"pressTick\":{},\"smackTick\":{},\"resolveCmd\":{},\"smackTicks\":{},\"ent\":{},\"yaw\":{:.2f}}}",
 				iInjectCmd, I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1,
-				iSwingOffset, iInjectCmd + iSmackTicks, iSmackTicks,
+				iSwingOffset, pStored ? pStored->iTickCount : 0, iStampSmackTick,
+				iInjectCmd + iStampSmackTicks, iStampSmackTicks,
 				tTarget.m_pEntity->entindex(), tTarget.m_vAngleTo.y));
 			F::PacketBuffer.RequestMeleeSwing(iInjectCmd);
 			G::SendPacket = true;
