@@ -10,6 +10,9 @@
 #include "../Aimbot/AimbotMelee/AimbotMelee.h"
 #include "../AntiCheatCompatibility/AntiCheatCompatibility.h"
 #include "../Backtrack/Backtrack.h"
+
+// Defined in PacketBuffer.cpp. True on the tick the melee hold released its window.
+bool MeleeHoldReleasedThisTick();
 #include "../Createmove/Createmove.h"
 #include "../ImGui/IndicatorPanel.h"
 #include "../Misc/Misc.h"
@@ -268,12 +271,16 @@ void CTicks::OnMoveSent(int iCommand, int iCommands)
 		return;
 
 	const int iFirst = iCommand - iCommands + 1;
-	const bool bChanged = RecordFix(iFirst, iCommands);
+	// A melee hold releases its whole window as one batch. That is not a tickbase shift:
+	// recording it as a fix is what makes AdjustTickbase rewrite m_nTickBase and move the
+	// player. Skip the fix machinery for this batch entirely.
+	const bool bMeleeBatch = MeleeHoldReleasedThisTick();
+	const bool bChanged = bMeleeBatch ? false : RecordFix(iFirst, iCommands);
 	auto& tSent = m_aFixes[iFirst % MULTIPLAYER_BACKUP];
 	if (tSent.m_iCommand == iFirst)
 		tSent.m_bSent = true;
 
-	if (bChanged || GroupStart(iFirst) < iFirst)
+	if (!bMeleeBatch && (bChanged || GroupStart(iFirst) < iFirst))
 		I::Prediction->m_nCommandsPredicted = 0;
 }
 
@@ -747,12 +754,15 @@ void CTicks::MoveFunc(float accumulated_extra_samples, bool bFinalTick)
 	if (I::ClientState->m_nSignonState == SIGNONSTATE_FULL)
 	{
 		int nNextCommandNr = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
-		const bool bTickbaseFix = RecordFix(I::ClientState->lastoutgoingcommand + 1, I::ClientState->chokedcommands + 1);
+		const bool bHold = F::PacketBuffer.MeleeHoldActive();
+		const bool bTickbaseFix = bHold
+			? false
+			: RecordFix(I::ClientState->lastoutgoingcommand + 1, I::ClientState->chokedcommands + 1);
 		// The tickbase fix exists for doubletap/warp bursts. A melee hold chokes commands the
-		// player's inputs never changed, so re-predicting the whole choke every tick replays
-		// movement for nothing - that is the "warp" the player feels while the window is open.
-		// The fix plan is still recorded; only the forced replay is skipped for the hold.
-		if (bTickbaseFix && I::ClientState->chokedcommands && !F::PacketBuffer.MeleeHoldActive())
+		// player's inputs never changed, so recording it as a fix makes AdjustTickbase
+		// rewrite m_nTickBase during prediction - a real position change, not a packet edit.
+		// Neither the fix nor the forced replay is allowed while the hold owns the choke.
+		if (bTickbaseFix && I::ClientState->chokedcommands && !bHold)
 			I::Prediction->m_nCommandsPredicted = 0;
 		F::CreateMove.Run(nNextCommandNr, TICK_INTERVAL - accumulated_extra_samples);
 		// A live FakePeek roll owns both the send decision and the ring layout.

@@ -423,6 +423,17 @@ static bool PatchVerifiedCmd(int iSequence, Fn&& fnEdit, bool bRepredict = true)
 static int s_iMeleeEditSeed = 0;
 void SetMeleeCritSeed(int iSeed) { s_iMeleeEditSeed = iSeed; }
 
+// Tick the hold released its batch. The tickbase-fix machinery (RecordFix/AdjustTickbase)
+// treats any large batch as a doubletap/warp burst and REWRITES m_nTickBase during
+// prediction - a real position change. A melee hold batch is not a shift and must be
+// excluded from it. Read by Ticks.cpp on the release tick.
+static int s_iMeleeReleaseTick = -1;
+bool MeleeHoldReleasedThisTick()
+{
+	return s_iMeleeReleaseTick >= 0 && I::GlobalVars
+		&& I::GlobalVars->tickcount == s_iMeleeReleaseTick;
+}
+
 bool CPacketBuffer::PrimeMeleeHold(int iNeed)
 {
 	if (m_bMeleeHold)
@@ -489,6 +500,7 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 
 	auto fClose = [this]
 	{
+		s_iMeleeReleaseTick = I::GlobalVars ? I::GlobalVars->tickcount : -1;
 		m_bMeleeHold = false;
 		m_iMeleeHoldDepth = 0;
 		m_iMeleeEditSeq = 0;
@@ -631,6 +643,7 @@ void CPacketBuffer::CancelMeleeHold(const char* szWhy)
 	if (!m_bMeleeHold)
 		return;
 	const int iHeld = I::ClientState ? I::ClientState->chokedcommands : 0;
+	s_iMeleeReleaseTick = I::GlobalVars ? I::GlobalVars->tickcount : -1;
 	m_bMeleeHold = false;
 	m_iMeleeHoldDepth = 0;
 	m_iMeleeEditSeq = 0;
