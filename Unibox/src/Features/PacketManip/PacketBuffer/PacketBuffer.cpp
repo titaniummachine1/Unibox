@@ -665,6 +665,14 @@ void CPacketBuffer::RestoreAnchorPose(CTFPlayer* pLocal)
 	if (!pLocal || !pLocal->IsAlive() || s_tRollingAnchor.m_bFailed)
 		return;
 	const Vec3 vAnchor = s_tRollingAnchor.m_MoveData.m_vecAbsOrigin;
+	if (vAnchor.IsZero())
+	{
+		// A swing roll never initialises this anchor (only the peek's StartRolling does), so
+		// restoring it teleported the player to 0,0,0 - inside geometry, third-person model
+		// broken, then a crash. Never restore an anchor that was never captured.
+		m_bSnapValid = false;
+		return;
+	}
 	const Vec3 vVel = s_tRollingAnchor.m_MoveData.m_vecVelocity;
 	pLocal->m_vecVelocity() = vVel;
 	pLocal->SetAbsVelocity(vVel);
@@ -678,6 +686,14 @@ bool CPacketBuffer::RollingShouldSend() const
 {
 	if (!m_tRollingWindow.Active())
 		return false;
+	// The release decision belongs HERE, not in the sender. The engine's choke cap makes the
+	// release due, and because the decision is read inside the same SendMoveFunc call that
+	// prepares, patches and serialises the batch, there is no window in which a consumer
+	// could still modify a command that is about to reach the server. Deciding this in
+	// CreateMove would leave exactly that race for the last tick.
+	if (I::ClientState
+		&& I::ClientState->chokedcommands >= std::min(F::Ticks.m_iMaxUsrCmdProcessTicks, MAX_COMMANDS) - 1)
+		return true;
 	return m_bRollingForceSend || m_bRollingCommitPending || m_bRollingDrainPending
 		|| m_tRollingWindow.Size() >= static_cast<std::size_t>(m_iRollingDepth);
 }
@@ -1189,6 +1205,21 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 
 	if (m_tRollingWindow.Active() || !pLocal || !pWeapon)
 		return;
+	// HARD DISABLED until the buffer-as-utility refactor lands. In practice the roll could
+	// still pin the connection (every packet held, opponent walking through you) and its
+	// teardown restored an anchor a swing roll never captured (teleport to 0,0,0, broken
+	// third-person model, crash). With no window there is nothing for reverse causality to
+	// stamp into, so it does nothing and the aimbot presses normally, like swing prediction.
+	// Re-enable from THIS one place after the refactor - not by re-adding conditions.
+	{
+		static bool s_bLogged = false;
+		if (!s_bLogged && MeleeTiming::SwingBufferAllowed())
+		{
+			s_bLogged = true;
+			g_CombatTelemetry.LogEvent("MELEE_BUFFER_DISABLED", "{\"reason\":\"pending_refactor\"}");
+		}
+	}
+	return;
 	// The toggle is checked HERE, not only in RunSwingRoll. Without it the ring still
 	// started and drained every tick with the feature off, and CanMeleeBufferSwing saw
 	// an active window and took its ring branch instead of the ordinary buffered-swing
