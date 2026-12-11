@@ -264,11 +264,14 @@ std::vector<int> CAimbotMelee::GetTimeMods()
 	return vTimeMods;
 }
 
+// One source of truth (MeleeTiming): the knife has no smack windup in this design, and
+// every other melee resolves through the dynamic smack-delay conversion. The old
+// SwingTicks override and the ceilf here are gone: two ways to compute the same number
+// is exactly what produced the off-by-one argument.
 static inline int GetSwingTime(CTFWeaponBase* pWeapon, bool bVar = true)
 {
-	return pWeapon->GetWeaponID() == TF_WEAPON_KNIFE ? 0
-		: bVar ? Vars::Aimbot::Melee::SwingTicks.Value
-		: ceilf(pWeapon->GetSmackDelay() / TICK_INTERVAL);
+	(void)bVar;
+	return pWeapon->GetWeaponID() == TF_WEAPON_KNIFE ? 0 : MeleeTiming::SmackResolveCommands(pWeapon);
 }
 
 static bool SwingCancelsShieldCharge(CTFPlayer* pLocal)
@@ -1871,7 +1874,7 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		F::Ticks.m_iShiftedTicks,
 		F::Ticks.m_iMaxUsrCmdProcessTicks - I::ClientState->chokedcommands - 1,
 		MAX_COMMANDS - I::ClientState->chokedcommands - 1 }), 0);
-	const int iSmackTicks = std::max(int(floorf((pWeapon->GetSmackDelay() + 1e-4f) / TICK_INTERVAL)) + 1, 2);
+	const int iSmackTicks = MeleeTiming::SmackResolveCommands(pWeapon);
 	if (iMaxPacket < iSmackTicks + 1)
 		return false;
 
