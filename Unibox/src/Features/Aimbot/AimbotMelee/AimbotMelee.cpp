@@ -709,14 +709,16 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			vRecords.resize(1);
 		// Predicted positions last: a real record the server can resolve beats a
 		// forecast when both hit, so ordering stays "server-truth first".
-		else if (!(bBackstab && F::AutoTrickstab.IsCommitting() && !F::AutoTrickstab.IsOldCommit()))
+		// Pair the swing with the tick it actually resolves on: the LAST simulated
+		// step (step 13, the tick the smack processes) tested from the eye that was
+		// simulated at that same step (m_vEyePos = vResolveOrigin). Appending every
+		// step paired 13 different future positions with one eye, i.e. mixed times,
+		// which is why the predicted hit never validated. One tick, both actors.
+		else if (!vSimRecords.empty())
 		{
-			for (auto& tRecord : vSimRecords)
-			{
-				if (tRecord.m_bInvalid)
-					continue;
-				vRecords.push_back(&tRecord);
-			}
+			auto& tResolveRecord = vSimRecords.front(); // emplace_front: newest = last step
+			if (!tResolveRecord.m_bInvalid)
+				vRecords.push_back(&tResolveRecord);
 		}
 	}
 	else
