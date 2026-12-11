@@ -775,6 +775,17 @@ void CPacketBuffer::StageRingEditOldest(std::function<void(CUserCmd&)> fnEdit)
 	}
 }
 
+void CPacketBuffer::StageRingEditExact(int iSequence, std::function<void(CUserCmd&)> fnEdit)
+{
+	for (auto& tEdit : m_aRingEdits)
+	{
+		if (tEdit.m_bActive)
+			continue;
+		tEdit = { RingEditSlot::Exact, iSequence, std::move(fnEdit), true };
+		return;
+	}
+}
+
 void CPacketBuffer::StageRingEditNewest(std::function<void(CUserCmd&)> fnEdit)
 {
 	for (auto& tEdit : m_aRingEdits)

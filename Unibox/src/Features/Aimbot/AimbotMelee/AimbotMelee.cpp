@@ -2046,6 +2046,28 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 
 void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 {
+	// Effective melee toggles, once a second, so what the CODE reads can be compared
+	// with what the menu shows without needing a fight to happen first.
+	if (g_CombatTelemetry.IsCapturing() && I::GlobalVars)
+	{
+		static int s_iLastTick = -1000;
+		if (I::GlobalVars->tickcount - s_iLastTick >= 66)
+		{
+			s_iLastTick = I::GlobalVars->tickcount;
+			g_CombatTelemetry.LogEvent("MELEE_TOGGLES", std::format(
+				"{{\"auto\":{},\"chargeReach\":{},\"chargeBot\":{},\"trick\":{},\"trickAssist\":{},\"dt\":{},\"warp\":{},\"buffer\":{},\"cloakWarp\":{},\"wid\":{}}}",
+				Vars::Aimbot::Melee::AutoWarp.Value ? 1 : 0,
+				Vars::Aimbot::Melee::ChargeReach.Value ? 1 : 0,
+				Vars::Aimbot::Melee::ChargeBot.Value ? 1 : 0,
+				Vars::Aimbot::Melee::AutoTrickstab.Value ? 1 : 0,
+				Vars::Aimbot::Melee::TrickstabAssist.Value ? 1 : 0,
+				Vars::Doubletap::Doubletap.Value ? 1 : 0,
+				Vars::Doubletap::Warp.Value ? 1 : 0,
+				Vars::Fakelag::MeleeSwingBuffer.Value ? 1 : 0,
+				Vars::Doubletap::CloakWarp.Value ? 1 : 0,
+				pWeapon ? pWeapon->GetWeaponID() : 0));
+		}
+	}
 	m_iWarpPlanSequence = 0;
 	m_bFiringSolution = false;
 	// Diagnostic: after a charge press, watch the networked charge meter for 40 command ticks
@@ -2424,7 +2446,21 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			G::AimTarget = { tTarget.m_pEntity->entindex(), I::GlobalVars->tickcount, 0 };
 			G::AimPoint = { tTarget.m_vPos, I::GlobalVars->tickcount };
 			DrawVisuals(pLocal, pWeapon, pCmd, tTarget, m_mPaths);
-			F::PacketBuffer.RequestMeleeSwing(I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1 - iSwingOffset);
+			// Reverse causality: the hit is proven first (CanHit above, lag-comp resolved),
+			// then the swing is written into the command the server never saw. That command
+			// gets the SAME proven aim, so the server resolves the swing at an angle that
+			// hits - a historical angle would be a different, unproven shot.
+			const int iInjectCmd = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1 - iSwingOffset;
+			const Vec3 vProvenAim = tTarget.m_vAngleTo;
+			F::PacketBuffer.StageRingEditExact(iInjectCmd, [vProvenAim](CUserCmd& tCmd)
+			{
+				tCmd.viewangles = vProvenAim;
+			});
+			g_CombatTelemetry.LogEvent("REVERSE_CAUSALITY_STAMP", std::format(
+				"{{\"cmd\":{},\"now\":{},\"age\":{},\"ent\":{},\"yaw\":{:.2f}}}",
+				iInjectCmd, I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1,
+				iSwingOffset, tTarget.m_pEntity->entindex(), vProvenAim.y));
+			F::PacketBuffer.RequestMeleeSwing(iInjectCmd);
 			G::SendPacket = true;
 			return;
 		}

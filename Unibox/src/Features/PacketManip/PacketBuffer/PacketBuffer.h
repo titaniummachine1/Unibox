@@ -148,6 +148,9 @@ public:
 	// what an edit means.
 	void StageRingEditOldest(std::function<void(CUserCmd&)> fnEdit);
 	void StageRingEditNewest(std::function<void(CUserCmd&)> fnEdit);
+	// Exact sequence: the reverse-causality stamp has to edit the one command the server
+	// never saw, and it must carry the aim that was just proven to connect.
+	void StageRingEditExact(int iSequence, std::function<void(CUserCmd&)> fnEdit);
 	bool HasPendingMeleeSwing() const { return m_iPendingSwingCmd > 0; }
 	// End-to-end proof for the buffered swing: the damage event that follows a
 	// retroactively placed attack is matched back to the command that carried it.
