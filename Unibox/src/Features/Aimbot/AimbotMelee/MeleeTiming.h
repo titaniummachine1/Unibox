@@ -26,12 +26,21 @@ namespace MeleeTiming
 	}
 
 	// Commands between the press command and the command on which Smack() runs.
+	// Matches the reference implementation: ceil(delay / tick) — 14 at 0.2s.
 	inline int SmackResolveCommands(CTFWeaponBase* pWeapon)
 	{
 		const float flDelay = SmackDelay(pWeapon);
 		if (flDelay <= 0.f)
 			return 1;
-		return int(std::floor(flDelay / TICK_INTERVAL)) + 1;
+		return int(ceilf(flDelay / TICK_INTERVAL));
+	}
+
+	// How far ahead we simulate / how far back the press is stamped. The reference uses
+	// SwingTicks (default 13): the current tick is already simulated by the game, so 13
+	// forward ticks reach the 14th command, which is the one the attack resolves on.
+	inline int SwingTicksAhead()
+	{
+		return std::max(Vars::Aimbot::Melee::SwingTicks.Value, 1);
 	}
 
 	// The command number on which the swing started at iPressCommand resolves.

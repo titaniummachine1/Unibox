@@ -1293,10 +1293,10 @@ bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 	if (flSmackDelay <= 0.f)
 		return false;
 
-	// One convention (MeleeTiming): the resolve command is press + floor(delay/tick) + 1.
-	// Stamping there means the swing resolves exactly on the newest command we send.
+	// One convention (MeleeTiming), copied from the reference implementation:
+	//   simulate/stamp 13 ticks back (SwingTicks), attack resolves on the 14th command.
 	const int iSmackTicks = MeleeTiming::SmackResolveCommands(pWeapon);
-	iSwingOffset = iSmackTicks;
+	iSwingOffset = MeleeTiming::SwingTicksAhead();
 
 	// Ring present FOR THIS FEATURE: it is the buffer, so the fit test and the floor
 	// come from the window instead of the ordinary choked run. A peek or cloak roll
