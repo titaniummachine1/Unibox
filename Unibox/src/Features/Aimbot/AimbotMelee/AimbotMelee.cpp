@@ -2459,7 +2459,36 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		return;
 
 	if (vTargets.empty())
+	{
+		// A pressable tick with no target looks identical, from outside, to "the feature
+		// is off" - which is why the melee aimbot could be called dead while it was
+		// merely filtering. Log it with the nearest enemy's distance and yaw offset, so
+		// a filtered-out target (FOV, ignore, reach) is distinguishable from no enemy.
+		if (G::CanPrimaryAttack && pWeapon->m_flSmackTime() < 0.f)
+		{
+			int iNear = 0; float flNear = -1.f, flNearYaw = 0.f;
+			for (auto pE : H::Entities.GetGroup(EntityEnum::PlayerEnemy))
+			{
+				if (!pE || pE->IsDormant())
+					continue;
+				auto pFoe = pE->As<CTFPlayer>();
+				if (!pFoe || !pFoe->IsAlive())
+					continue;
+				const float flD = pLocal->m_vecOrigin().DistTo(pFoe->m_vecOrigin());
+				if (iNear && flD >= flNear)
+					continue;
+				iNear = pFoe->entindex();
+				flNear = flD;
+				flNearYaw = std::remainder(Math::CalcAngle(pLocal->GetShootPos(), pFoe->GetShootPos()).y
+					- I::EngineClient->GetViewAngles().y, 360.f);
+			}
+			g_CombatTelemetry.LogEvent("MELEE_DECIDE", std::format(
+				"{{\"cmd\":{},\"tick\":{},\"targets\":0,\"sim\":-1,\"resolve\":-1,\"range\":{:.1f},\"hit\":0,\"ent\":0,\"pred\":0,\"press\":0,\"fov\":{:.1f},\"near\":{},\"nearDist\":{:.1f},\"nearYaw\":{:.1f},\"smack\":{:.2f}}}",
+				pCmd->command_number, I::GlobalVars->tickcount, m_flRange,
+				Vars::Aimbot::General::AimFOV.Value, iNear, flNear, flNearYaw, pWeapon->m_flSmackTime()));
+		}
 		return;
+	}
 
 	int iSwingOffset = 0;
 	if (!m_iDoubletapTicks && Vars::Aimbot::General::AutoShoot.Value
@@ -2535,6 +2564,8 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 	UpdateInfo(pLocal, pWeapon, pCmd, vTargets);
 	bool bHitAny = false;
 	bool bPressedSwing = false;
+	// Decision record, consumed by the MELEE_DECIDE line below.
+	int iHitResult = 0, iHitEnt = 0, iHitPredicted = 0;
 	for (auto& tTarget : vTargets)
 	{
 		const auto iResult = CanHit(tTarget, pLocal, pWeapon);
@@ -2551,6 +2582,10 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		}
 		if (!iResult) continue;
 		bHitAny = true;
+		iHitResult = iResult;
+		iHitEnt = tTarget.m_pEntity->entindex();
+		iHitPredicted = tTarget.m_pRecord
+			&& tTarget.m_pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f;
 		m_bFiringSolution = true;
 		G::AimTarget = { tTarget.m_pEntity->entindex(), I::GlobalVars->tickcount, 0 };
 		if (iResult == 2)
@@ -2705,6 +2740,34 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			pT->m_vecMaxs() = vRMax;
 		}
 		break;
+	}
+
+	// The weapon is only ready on ~1 tick in 53, and a swing can only be pressed on
+	// exactly that tick. So this is the only tick worth logging: it says whether the
+	// aimbot had a target at all, how far prediction simulated, how many forecast
+	// records it built, whether one of them validated (pred=1 means the hit came from
+	// the future position, i.e. prediction actually engaged) and whether it pressed.
+	// No line here while you are next to an enemy means the aimbot never got the
+	// target, and any swing you saw was your own click.
+	if (G::CanPrimaryAttack && pWeapon->m_flSmackTime() < 0.f)
+	{
+		int iNearest = 0; float flNearest = -1.f;
+		for (const auto& tTarget : vTargets)
+		{
+			const float flD = m_vEyePos.DistTo(tTarget.m_pEntity->m_vecOrigin());
+			if (!iNearest || flD < flNearest)
+			{
+				iNearest = tTarget.m_pEntity->entindex();
+				flNearest = flD;
+			}
+		}
+		const int iRecs = iNearest ? int(m_mRecordMap[iNearest].size()) : 0;
+		g_CombatTelemetry.LogEvent("MELEE_DECIDE", std::format(
+			"{{\"cmd\":{},\"tick\":{},\"targets\":{},\"sim\":{},\"resolve\":{},\"recs\":{},\"range\":{:.1f},\"hit\":{},\"ent\":{},\"pred\":{},\"press\":{},\"dist\":{:.1f},\"smack\":{:.2f}}}",
+			pCmd->command_number, I::GlobalVars->tickcount, int(vTargets.size()),
+			m_iSimulatedTicks, m_iSwingTicks, iRecs, m_flRange,
+			iHitResult, iHitEnt, iHitPredicted ? 1 : 0, bPressedSwing ? 1 : 0,
+			flNearest, pWeapon->m_flSmackTime()));
 	}
 
 	// Swing the claim-verified direction, not a fresh guess. The StabAt at
