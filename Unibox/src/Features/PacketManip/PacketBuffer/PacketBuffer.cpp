@@ -6,6 +6,7 @@
 #include "../../Aimbot/AimbotMelee/MeleeReach.h"
 #include "../../Aimbot/AimbotMelee/MeleeTiming.h"
 #include "../../AntiCheatCompatibility/AntiCheatCompatibility.h"
+#include "../../CritHack/CritHack.h"
 #include "../../Aimbot/AimbotMelee/CombatTelemetry.h"
 #include "../../Aimbot/AimbotHitscan/AimbotHitscan.h"
 #include "../../Simulation/MovementSimulation/MovementSimulation.h"
@@ -418,11 +419,6 @@ static bool PatchVerifiedCmd(int iSequence, Fn&& fnEdit, bool bRepredict = true)
 // ---------------------------------------------------------------------------
 // Minimal melee hold. Owns the hold only: open, retain, one staged edit, release, sync.
 // ---------------------------------------------------------------------------
-// Crit seed for the one staged press. A held command's number cannot be renumbered, so
-// melee crits are forced through random_seed; the consumer sets this before Request.
-static int s_iMeleeEditSeed = 0;
-void SetMeleeCritSeed(int iSeed) { s_iMeleeEditSeed = iSeed; }
-
 // Tick the hold released its batch. The tickbase-fix machinery (RecordFix/AdjustTickbase)
 // treats any large batch as a doubletap/warp burst and REWRITES m_nTickBase during
 // prediction - a real position change. A melee hold batch is not a shift and must be
@@ -507,7 +503,7 @@ bool CPacketBuffer::PrimeMeleeHold(int iNeed)
 	m_vMeleeEditAim = {};
 	m_vMeleeEditOld = {};
 	m_iMeleeEditTick = 0;
-	s_iMeleeEditSeed = 0;
+	
 	for (auto& slot : m_aMeleeHoldSlots)
 		slot = {};
 	g_CombatTelemetry.LogEvent("MELEE_HOLD_OPEN", std::format(
@@ -550,7 +546,7 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 		m_vMeleeEditAim = {};
 		m_vMeleeEditOld = {};
 		m_iMeleeEditTick = 0;
-	s_iMeleeEditSeed = 0;
+	
 		m_iPendingSwingCmd = 0;
 	};
 
@@ -616,14 +612,30 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 		const int iSeq = m_iMeleeEditSeq;
 		const Vec3 vAim = m_vMeleeEditAim;
 		const Vec3 vOld = m_vMeleeEditOld;
-		const int iSeed = s_iMeleeEditSeed;
-		if (PatchVerifiedCmd(iSeq, [iSeed](CUserCmd* pCmd)
+		int iCritSeed = 0;
+		if (PatchVerifiedCmd(iSeq, [&iCritSeed](CUserCmd* pCmd)
 		{
 			pCmd->buttons |= IN_ATTACK;
-			// CritHack cannot renumber a held command, so the crit is forced through the
-			// seed the server XORs into its RNG (tf_weaponbase.cpp:1498).
-			if (iSeed)
-				pCmd->random_seed = iSeed;
+			// Run CritHack's own swing initiation on the press command: bucket state,
+			// request logic (ForceCrits / AlwaysMeleeCrit / desync) and the safe seed
+			// search are exactly a normal melee swing's. PredictCmdNum returns the
+			// crit command number; Run() would renumber the command to it, which a
+			// held command cannot do - so take only its seed, written exactly as
+			// Run() writes it. The server rolls (seed ^ melee mask) into a crit by
+			// construction whenever CritHack requested one and the bucket allows.
+			if (const auto pLocal = H::Entities.GetLocal(); pLocal && pLocal->IsAlive()
+				&& !F::AntiCheatCompatibility.Active())
+			{
+				if (const auto pWeapon = H::Entities.GetWeapon(); pWeapon && pWeapon->GetSlot() == SLOT_MELEE)
+				{
+					const int iCritCmd = F::CritHack.PredictCmdNum(pLocal, pWeapon, pCmd);
+					if (iCritCmd > 0)
+					{
+						iCritSeed = MD5_PseudoRandom(iCritCmd) & std::numeric_limits<int>::max();
+						pCmd->random_seed = iCritSeed;
+					}
+				}
+			}
 		}, false))
 		{
 			// The press is in history; exactly one consumer owns it, so the legacy
@@ -698,7 +710,7 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 			// what shifted the local player. PatchVerifiedCmd already skips it for this edit.
 			g_CombatTelemetry.LogEvent("MELEE_HOLD_STAMP", std::format(
 				"{{\"cmd\":{},\"resolve\":{},\"aimYaw\":{:.2f},\"tick\":{},\"held\":{},\"seed\":{}}}",
-				iSeq, iResolveSeq, vAim.y, m_iMeleeEditTick, iHeld, iSeed));
+				iSeq, iResolveSeq, vAim.y, m_iMeleeEditTick, iHeld, iCritSeed));
 		}
 		else
 		{
@@ -750,7 +762,7 @@ void CPacketBuffer::CancelMeleeHold(const char* szWhy)
 	m_vMeleeEditAim = {};
 	m_vMeleeEditOld = {};
 	m_iMeleeEditTick = 0;
-	s_iMeleeEditSeed = 0;
+	
 	m_iPendingSwingCmd = 0;
 	g_CombatTelemetry.LogEvent("MELEE_HOLD_RELEASE", std::format(
 		"{{\"why\":\"{}\",\"held\":{}}}", szWhy ? szWhy : "cancel", iHeld));

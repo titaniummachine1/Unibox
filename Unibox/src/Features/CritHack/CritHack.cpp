@@ -76,55 +76,6 @@ int CCritHack::CommandToSeed(int iCommandNumber)
 	return iSeed ^ iMask;
 }
 
-// A cmd->random_seed value the SERVER resolves into a crit roll for a MELEE weapon.
-// The melee override seeds with (weapon << 16) | (player << 8) (tf_weaponbase_melee.cpp:1079)
-// and rolls RandomInt(0, 9999) < 0.15 * critmult * mult_crit_chance (line 1102). The roll
-// is still gated server-side by the crit token bucket (line 1115) - that is why "always
-// crit" is not literally every swing; the refill feature is what restores the bucket.
-// Free function on purpose: CCritHack's Run() can renumber the CURRENT command, but a held
-// command's number is fixed, so RC has to choose the seed instead.
-int GetMeleeCritRandomSeed(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
-{
-	if (!pLocal || !pWeapon || pWeapon->GetSlot() != SLOT_MELEE)
-		return 0;
-	const int iMask = (pWeapon->entindex() << 16) | (I::EngineClient->GetLocalPlayer() << 8);
-	// Search at the MINIMUM crit multiplier (1.0), not the client's current one.
-	// The server rolls with its own GetCritMult (1.0-4.0 from recent damage events,
-	// tf_player_shared.cpp:9100) at the moment it processes the held batch - up to
-	// a ping plus the window later - and that value decays toward 1.0 between
-	// engagements. A seed chosen against a 4x client threshold (roll < 6000) can
-	// therefore miss server-side at 1x (roll < 1500), which made the same seed
-	// crit sometimes and not others. At 1.0x the seed crits at any multiplier.
-	const float flChance = TF_DAMAGE_CRIT_CHANCE_MELEE
-		* SDK::AttribHookValue(1.f, "mult_crit_chance", pWeapon);
-	// Never hand out the same seed value twice in a row: after a crit roll the
-	// SERVER weapon's current seed is (value ^ mask), and replaying that value
-	// hits the no-reseed guard (tf_weaponbase_melee.cpp:1081) - the roll then
-	// comes off the continuing stream instead of the fresh seed we searched.
-	// The client-side m_iCurrentSeed cannot see this: it diverges from the
-	// server's the moment a cosmetic local Smack rolls with a different seed.
-	static int s_iLastSeedValue = 0;
-	for (int i = 1; i <= 512; i++)
-	{
-		if (i == s_iLastSeedValue)
-			continue;
-		const int iSeed = (i ^ iMask) & std::numeric_limits<int>::max();
-		// The server only reseeds when the computed seed differs from the weapon's
-		// current one (tf_weaponbase_melee.cpp:1081); an equal seed rolls on the
-		// continuing RNG stream instead. Mirror IsCritSeed's guard.
-		if (iSeed == pWeapon->m_iCurrentSeed())
-			continue;
-		SDK::RandomSeed(iSeed);
-		const int iRandom = SDK::RandomInt(0, 9999);
-		if (iRandom < flChance * 10000.f)
-		{
-			s_iLastSeedValue = i;
-			return i;
-		}
-	}
-	return 0;
-}
-
 
 
 void CCritHack::UpdateWeaponInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
