@@ -574,7 +574,7 @@ void CPacketBuffer::PrePrediction(CTFPlayer* pLocal, CUserCmd* pCmd)
 	// Clean that up HERE, where the peek owns the pose, so the rolls below never write
 	// movement themselves: a ring buffer that only holds packets must not touch the
 	// player's origin, velocity or angles.
-	if (!m_tRollingWindow.Active() && m_bSnapValid && !m_bPeekCommitted)
+	if (!m_tRollingWindow.Active() && m_bSnapValid && !m_bPeekCommitted && !m_bSwingRoll)
 		RestoreAnchorPose(pLocal);
 
 	const bool bEnabled = Vars::AutoPeek::Enabled.Value && Vars::AutoPeek::FakePeek.Value && m_bPeekPlaced;
@@ -1219,6 +1219,22 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 
 	if (m_tRollingWindow.Active() || !pLocal || !pWeapon)
 		return;
+	// OFF until the melee hold has its OWN minimal window. The freeze is not the hold length:
+	// a swing roll reuses the fake-peek rolling machine, and that machine deadlocks when its
+	// prepared send is not consumed (PrepareRollingSend refuses, SendMoveFunc then holds the
+	// packet, and nothing ever leaves), and its teardown restores peek pose/anchor state the
+	// swing never set. Both are peek state, not latency. The next implementation must be a
+	// separate small ring: hold N commands, accept one staged edit, release, sync. No pose,
+	// no anchor, no zoom, no commit.
+	{
+		static bool s_bLogged = false;
+		if (!s_bLogged && MeleeTiming::SwingBufferAllowed())
+		{
+			s_bLogged = true;
+			g_CombatTelemetry.LogEvent("MELEE_HOLD_DISABLED", "{\"reason\":\"needs_own_window\"}");
+		}
+	}
+	return;
 	// The roll is enabled: the hold is bounded by PacketTiming (release at the server's
 	// own limit), the release is forced by the stall failsafe, a swing roll never rewrites
 	// movement, and it stamps exactly one press.
@@ -1567,7 +1583,7 @@ void CPacketBuffer::RunPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket
 		if (m_tRollingWindow.Active())
 		{
 			CancelRollingSend();
-			if (m_bSnapValid && !m_bPeekCommitted)
+			if (m_bSnapValid && !m_bPeekCommitted && !m_bSwingRoll)
 				RestoreAnchorPose(pLocal);
 			m_tRollingWindow = {};
 			m_iRollingDepth = 0;
@@ -1600,7 +1616,7 @@ void CPacketBuffer::RunPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket
 	// The roll has ended and the peek was never committed: the server still has us
 	// at the anchor, so put the local player back there exactly once. After a
 	// commit the server is at the peek, so the local pose stays where it is.
-	if (!m_tRollingWindow.Active() && m_bSnapValid && !m_bPeekCommitted)
+	if (!m_tRollingWindow.Active() && m_bSnapValid && !m_bPeekCommitted && !m_bSwingRoll)
 		RestoreAnchorPose(pLocal);
 
 	// Server-visible vs local pose, sampled (every 4th tick) and only while
