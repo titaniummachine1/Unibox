@@ -119,8 +119,9 @@ namespace MeleeTiming
 	// clean and a swing is legal, instead of only on the predicted-contact tick. The window
 	// then cycles permanently, so the stamp path can be exercised without the trace
 	// forecast being the thing under test. Flip to false to restore production behaviour.
-	// Debug run 2026-12-11 proved the stamp path (7 stamps, 3 landings); left false now.
-	inline constexpr bool MeleeHoldAlways = false;
+	// Forecast is NOT trusted yet (it armed too late in testing); while this is true the
+	// window runs continuously and RC is the only press the melee aimbot can make.
+	inline constexpr bool MeleeHoldAlways = true;
 
 	// How far back the press may be stamped: the resolve command must still be inside
 	// the packet we are about to send, and the oldest retained command is the floor.
