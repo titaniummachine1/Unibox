@@ -339,12 +339,11 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	if (pWeapon->m_flSmackTime() > 0.f && F::Ticks.m_bDoubletap)
 		m_flRange = std::max(m_flRange, m_flPressRange);
 
-	// Reverse causality owns the swing ONLY when its window is actually armed. The toggle
-	// alone must not turn prediction off: with no window there is nothing to stamp into, so
-	// prediction stays on and the aimbot at least presses a windup ahead. Gating this on the
-	// toggle made the worst of both - no forecast and no backdate - which is exactly "it hits
-	// as if it was disabled, just later".
-	if (F::PacketBuffer.IsMeleeBufferArmed())
+	// Reverse causality owns the swing whenever it is armed by its own toggles, and swing
+	// prediction does not run alongside it: two consumers of one hit was the source of both
+	// the misses and the "which one pressed" confusion. It is NOT a sub-option of swing
+	// prediction - with prediction off, reverse causality runs exactly the same.
+	if (MeleeTiming::SwingBufferAllowed())
 	{
 		m_iSimulatedTicks = m_iSwingTicks = m_iDoubletapTicks = 0;
 		m_bShouldSwing = m_bSimulatedLocal = false;
@@ -2646,8 +2645,9 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			// written into an unsent command so the smack resolves when the target is
 			// actually reachable. An ordinary press here starts the 13-tick windup first
 			// and then blocks the stamp (smack in flight), which is why reverse causality
-			// could never fire. Aim only; do not fire.
-			&& !F::PacketBuffer.IsMeleeBufferArmed()
+			// could never fire. Aim only; do not fire. Gone on the toggle, not on the live
+			// window, so the very first tick cannot pre-empt the hold.
+			&& !MeleeTiming::SwingBufferAllowed()
 			&& (Vars::Aimbot::General::AimType.Value != Vars::Aimbot::General::AimTypeEnum::LegitForBots
 				|| F::BotUtils.IsLegitAimReady(tTarget.m_pEntity->entindex())))
 		{

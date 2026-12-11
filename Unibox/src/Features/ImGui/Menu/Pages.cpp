@@ -250,12 +250,11 @@ static void AimbotWeapons()
 		FToggle(Vars::Aimbot::Melee::AutoBackstab);
 		FToggle(Vars::Aimbot::Melee::IgnoreRazorback);
 		FToggle(Vars::Aimbot::Melee::SwingPrediction);
-		PushTransparent(!Vars::Aimbot::Melee::SwingPrediction.Value);
-		{
-			FToggle(Vars::Aimbot::Melee::ReverseCausality);
-			FTooltip("Reverse causality swing: the button is written back into the held command window so the smack resolves on the newest command instead of 13 ticks after the press. Needs Fakelag -> Allow buffer; without it nothing is buffered.");
-		}
-		PopTransparent();
+		// Reverse causality is its own feature, not a sub-option of swing prediction: when it
+		// is armed it owns the press, and swing prediction is inert. It must be toggleable on
+		// its own so it can be tested with prediction switched off entirely.
+		FToggle(Vars::Aimbot::Melee::ReverseCausality);
+		FTooltip("Reverse causality swing: the press and its proven aim are written back into the held command window, so the smack resolves on the newest command instead of 13 ticks after the press. Needs Fakelag -> Allow buffer. While it is armed, swing prediction does not run.");
 		FToggle(Vars::Aimbot::Melee::WhipTeam);
 		FToggle(Vars::Aimbot::Melee::AutoTrickstab);
 		PushTransparent(!Vars::Aimbot::Melee::AutoTrickstab.Value);
