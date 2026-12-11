@@ -266,10 +266,13 @@ std::vector<int> CAimbotMelee::GetTimeMods()
 
 // One source (MeleeTiming), two named horizons: sim = 13 (how far ahead we simulate),
 // resolve = 14 (the command the smack processes on). bVar selects which.
+// The knife used to hard-return 0 here, which zeroed m_iSimulatedTicks and made the
+// whole prediction path early-return for spy: no movement simulation, no paths, and the
+// swing only ever fired once the target was already in range. The knife has the same
+// m_flSmackDelay as every other melee (CTFWeaponBase::GetSmackDelay reads weapon data),
+// so it gets the same horizons; backstab validity is still gated by CanBackstab.
 static inline int GetSwingTime(CTFWeaponBase* pWeapon, bool bVar = true)
 {
-	if (pWeapon->GetWeaponID() == TF_WEAPON_KNIFE)
-		return 0;
 	const auto tTiming = MeleeTiming::GetSwingTiming(pWeapon);
 	return bVar ? tTiming.m_iSimTicks : tTiming.m_iResolveTicks;
 }
@@ -510,26 +513,29 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		m_flRange = pWeapon->GetSwingRange();
 	}
 
-	if (Vars::Visuals::Prediction::SwingLines.Value && Vars::Visuals::Prediction::PlayerPath.Value)
+	// Melee movement simulation, drawn exactly like the projectile aimbot's: same
+	// G::PathStorage, same colours, same duration, gated only by
+	// Visuals -> Prediction -> Player path. It previously also required Swing lines
+	// AND auto-shoot to be idle, so a prediction that was running every tick drew
+	// nothing at all. Populate m_mPaths unconditionally (real path uses it too),
+	// then emit both our path and every simulated target path.
+	for (auto& [iIndex, tMoveStorage] : mMoveStorage)
+		m_mPaths[iIndex] = tMoveStorage.m_vPath;
+
+	if (Vars::Visuals::Prediction::PlayerPath.Value && !m_mPaths.empty())
 	{
-		for (auto& [iIndex, tMoveStorage] : mMoveStorage)
-			m_mPaths[iIndex] = tMoveStorage.m_vPath;
+		G::PathStorage.clear();
 
-		const bool bAlwaysDraw = !Vars::Aimbot::General::AutoShoot.Value || Vars::Debug::Info.Value;
-		if (bAlwaysDraw)
+		for (auto& vPath : m_mPaths | std::views::values)
 		{
-			G::LineStorage.clear();
-			G::BoxStorage.clear();
-			G::PathStorage.clear();
+			if (vPath.empty())
+				continue;
 
-			for (auto& vPath : m_mPaths | std::views::values)
-			{
-				float flDuration = Vars::Visuals::Prediction::PlayerDrawDuration.Value;
-				if (Vars::Colors::PlayerPathIgnoreZ.Value.a)
-					G::PathStorage.emplace_back(vPath, !flDuration ? -int(vPath.size()) : I::GlobalVars->curtime + flDuration, Vars::Colors::PlayerPathIgnoreZ.Value, Vars::Visuals::Prediction::PlayerPath.Value);
-				if (Vars::Colors::PlayerPath.Value.a)
-					G::PathStorage.emplace_back(vPath, !flDuration ? -int(vPath.size()) : I::GlobalVars->curtime + flDuration, Vars::Colors::PlayerPath.Value, Vars::Visuals::Prediction::PlayerPath.Value, true);
-			}
+			float flDuration = Vars::Visuals::Prediction::PlayerDrawDuration.Value;
+			if (Vars::Colors::PlayerPathIgnoreZ.Value.a)
+				G::PathStorage.emplace_back(vPath, !flDuration ? -int(vPath.size()) : I::GlobalVars->curtime + flDuration, Vars::Colors::PlayerPathIgnoreZ.Value, Vars::Visuals::Prediction::PlayerPath.Value);
+			if (Vars::Colors::PlayerPath.Value.a)
+				G::PathStorage.emplace_back(vPath, !flDuration ? -int(vPath.size()) : I::GlobalVars->curtime + flDuration, Vars::Colors::PlayerPath.Value, Vars::Visuals::Prediction::PlayerPath.Value, true);
 		}
 	}
 }
