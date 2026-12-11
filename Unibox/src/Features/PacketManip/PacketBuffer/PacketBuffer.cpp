@@ -455,12 +455,18 @@ bool MeleeHoldTickbaseExempt(int iCommand)
 {
 	if (F::PacketBuffer.MeleeHoldActive())
 		return true;
+	if (MeleeHoldReleasedThisTick())
+		return true;
 	if (s_iMeleeBatchTick < 0 || !I::GlobalVars)
 		return false;
 	const int iSettle = s_iMeleeBatchDepth + 6;
 	if (I::GlobalVars->tickcount - s_iMeleeBatchTick > iSettle)
 		return false;   // the offset estimate has re-stabilised; normal correction resumes
-	return iCommand >= s_iMeleeBatchFirst && iCommand <= s_iMeleeBatchLast + iSettle;
+	// Tick-window exemption, not just command range: planning simulations run with
+	// future sequence numbers beyond the batch, and their AdjustTickbase calls must
+	// not write the real tickbase while the offset estimate is still disturbed.
+	(void)iCommand;
+	return true;
 }
 
 bool CPacketBuffer::PrimeMeleeHold(int iNeed)
@@ -530,6 +536,14 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 	auto fClose = [this]
 	{
 		s_iMeleeReleaseTick = I::GlobalVars ? I::GlobalVars->tickcount : -1;
+		// Register the batch NOW, at close - not in OnMoveSent at the end of MoveFunc.
+		// Between this close (inside CreateMove/ManagePacket) and OnMoveSent, planning
+		// simulations and real prediction both call AdjustTickbase, and those calls
+		// must already see the exemption or they rewrite the tickbase by the batch size.
+		if (I::ClientState)
+			NoteMeleeBatch(I::ClientState->lastoutgoingcommand + 1,
+				I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1,
+				I::ClientState->chokedcommands + 1);
 		m_bMeleeHold = false;
 		m_iMeleeHoldDepth = 0;
 		m_iMeleeEditSeq = 0;
@@ -673,6 +687,10 @@ void CPacketBuffer::CancelMeleeHold(const char* szWhy)
 		return;
 	const int iHeld = I::ClientState ? I::ClientState->chokedcommands : 0;
 	s_iMeleeReleaseTick = I::GlobalVars ? I::GlobalVars->tickcount : -1;
+	if (I::ClientState)
+		NoteMeleeBatch(I::ClientState->lastoutgoingcommand + 1,
+			I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1,
+			I::ClientState->chokedcommands + 1);
 	m_bMeleeHold = false;
 	m_iMeleeHoldDepth = 0;
 	m_iMeleeEditSeq = 0;

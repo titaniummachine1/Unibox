@@ -340,6 +340,13 @@ static bool s_bEngineStepFirstTime = false, s_bEngineStepInPrediction = false;
 // ended on. Saved here and re-applied in End.
 static Vec3 s_vEngineStepOrg = {}, s_vEngineStepAbsOrg = {};
 static Vec3 s_vEngineStepVel = {}, s_vEngineStepAbsVel = {};
+// m_nTickBase is NOT in the prediction copy map (game/server/player.cpp:396 - the
+// DEFINE_FIELD is commented out, no sendtable entry), so the AdjustTickbase below
+// writes the REAL tickbase and the copy restore in End never undoes it. Every
+// planning run (trickstab/warp search while a target is near) then permanently
+// shifted the player's tickbase by the adjust delta - the in-range warp. Save it
+// here and put it back in End, exactly like EnginePrediction::Simulate does.
+static int s_nEngineStepTickBase = 0;
 
 bool MeleeEngineBegin(CTFPlayer* pLocal, int iSequence)
 {
@@ -367,6 +374,7 @@ bool MeleeEngineBegin(CTFPlayer* pLocal, int iSequence)
 	s_vEngineStepAbsVel = pLocal->GetAbsVelocity();
 	s_bEngineStepFirstTime = I::Prediction->m_bFirstTimePredicted;
 	s_bEngineStepInPrediction = I::Prediction->m_bInPrediction;
+	s_nEngineStepTickBase = pLocal->m_nTickBase();
 	I::Prediction->m_bFirstTimePredicted = false;
 	I::Prediction->m_bInPrediction = true;
 	I::MoveHelper->SetHost(pLocal);
@@ -402,6 +410,8 @@ void MeleeEngineEnd(CTFPlayer* pLocal)
 	pLocal->SetAbsOrigin(s_vEngineStepAbsOrg);
 	pLocal->m_vecVelocity() = s_vEngineStepVel;
 	pLocal->SetAbsVelocity(s_vEngineStepAbsVel);
+	// Not in the prediction copy map: restore explicitly or the planning adjust leaks.
+	pLocal->m_nTickBase() = s_nEngineStepTickBase;
 }
 
 // One tick of the walk: load the planned state, run the game's movement, read the
