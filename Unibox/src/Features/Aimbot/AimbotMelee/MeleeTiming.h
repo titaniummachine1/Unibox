@@ -107,13 +107,19 @@ namespace MeleeTiming
 	}
 
 	// The melee half of the buffered swing. The transport half is
-	// Fakelag -> Allow buffer: that toggle owns whether a packet window may
+	// Fakelag -> Fake lag buffer: that toggle owns whether a packet window may
 	// hold commands at all, this one owns whether the melee consumer wants it.
 	// Both are required, so "buffer off" in one place really is off.
 	inline bool SwingBufferAllowed()
 	{
-		return Vars::Fakelag::AllowBuffer.Value && Vars::Aimbot::Melee::ReverseCausality.Value;
+		return Vars::Fakelag::FakeLagBuffer.Value && Vars::Aimbot::Melee::ReverseCausality.Value;
 	}
+
+	// TEMPORARY DEBUG SWITCH. True: the melee hold is armed on EVERY tick the stream is
+	// clean and a swing is legal, instead of only on the predicted-contact tick. The window
+	// then cycles permanently, so the stamp path can be exercised without the trace
+	// forecast being the thing under test. Flip to false to restore production behaviour.
+	inline constexpr bool MeleeHoldAlways = true;
 
 	// How far back the press may be stamped: the resolve command must still be inside
 	// the packet we are about to send, and the oldest retained command is the floor.

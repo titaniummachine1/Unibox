@@ -1046,7 +1046,7 @@ void CTicks::ManagePacket(CUserCmd* pCmd)
 		// server then advances curtime by the whole run in a single tick: the 13-command
 		// smack windup is consumed at once, so the hit lands on the release tick instead
 		// of 13 ticks after the press. That is the "it charges 13-14 ticks, then I deal
-		// damage" behaviour, and it is NOT the packet buffer (Allow buffer off holds
+		// damage" behaviour, and it is NOT the packet buffer (Fake lag buffer off holds
 		// nothing); it is silent aim holding the packet. A swing leaves on its own tick.
 		auto pWeaponNow = H::Entities.GetWeapon();
 		// Melee NEVER chokes. Any held command is a deferred press: the choke bar fills
@@ -1054,7 +1054,7 @@ void CTicks::ManagePacket(CUserCmd* pCmd)
 		// consumes the 13-tick smack windup inside a single frame - the swing lands on
 		// the release tick instead of 13 ticks after the press. That is the "it charges
 		// 13-14, then it hits" behaviour, and it is silent aim holding the packet, not
-		// the buffer (Allow buffer off holds nothing). The psilent choke is a hitscan
+		// the buffer (Fake lag buffer off holds nothing). The psilent choke is a hitscan
 		// angle-hiding device; a melee swing needs its angle and its tick to leave on
 		// time, so the melee slot sends every command.
 		const bool bMeleeSlot = pWeaponNow && pWeaponNow->GetSlot() == SLOT_MELEE;

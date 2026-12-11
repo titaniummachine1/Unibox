@@ -100,7 +100,11 @@ applies exactly what the player did. Holding less means no backdate path at all;
 (the review's `MaxHeld` window) widens the instant-hit window at the cost of more held
 movement, which the user explicitly rejected ("exact duration of the swing, no longer").
 
-## Naming (deferred to one full rebuild, bundled with unrelated renames)
+## Naming
 
-`Allow buffer` must NOT become "Fake latency" — `F::Backtrack` already owns net-channel fake
-latency (`m_nInSequenceNr` spoofing). Use **Hold buffer** / **Choke hold** instead.
+The buffer toggle is **`Fakelag -> Fake lag buffer`** (`Vars::Fakelag::FakeLagBuffer`). It is
+named after what actually owns the mechanism: the fakelag (client-side choke) buffer. It is
+NOT Backtrack's **`Fake latency`** slider (`Vars::Backtrack::Latency`, milliseconds), which
+only spoofs the incoming sequence presentation (`CBacktrack::AdjustPing`) and never holds a
+command. Renaming it "Fake latency" was wrong and was reverted; telemetry key is
+`fakeLagBuf`.

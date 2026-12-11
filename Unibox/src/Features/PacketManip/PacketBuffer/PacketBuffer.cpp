@@ -420,7 +420,7 @@ bool CPacketBuffer::PrimeMeleeHold(int iNeed)
 {
 	if (m_bMeleeHold)
 		return true;
-	if (!Vars::Fakelag::AllowBuffer.Value || !Vars::Aimbot::Melee::ReverseCausality.Value)
+	if (!Vars::Fakelag::FakeLagBuffer.Value || !Vars::Aimbot::Melee::ReverseCausality.Value)
 		return false;
 	if (!I::ClientState || I::ClientState->chokedcommands != 0)
 		return false;   // the stream must be clean to start a window
@@ -485,7 +485,7 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 
 	// A window must never outlive its usefulness: toggles off, dead player, or held far
 	// longer than its depth. Abort always sends, so the stream can never be starved.
-	const bool bStale = !Vars::Fakelag::AllowBuffer.Value
+	const bool bStale = !Vars::Fakelag::FakeLagBuffer.Value
 		|| !Vars::Aimbot::Melee::ReverseCausality.Value
 		|| !I::GlobalVars || !I::ClientState
 		|| I::GlobalVars->tickcount - m_iMeleeHoldStart > m_iMeleeHoldDepth * 3 + 30;
@@ -704,7 +704,7 @@ void CPacketBuffer::StartRolling(CTFPlayer* pLocal)
 {
 	// Master permission: no packet window may hold commands unless the buffer is
 	// allowed. The peek's own toggles decide intent, this decides transport.
-	if (!Vars::Fakelag::AllowBuffer.Value)
+	if (!Vars::Fakelag::FakeLagBuffer.Value)
 		return;
 	if (m_tRollingWindow.Active() || !CanStartRolling(pLocal))
 		return;
@@ -925,7 +925,7 @@ void CPacketBuffer::StageRingEditOldest(std::function<void(CUserCmd&)> fnEdit)
 {
 	// Staging into the ring is a buffer operation: disallowed means no edit is
 	// remembered at all, so nothing can be applied later.
-	if (!Vars::Fakelag::AllowBuffer.Value)
+	if (!Vars::Fakelag::FakeLagBuffer.Value)
 		return;
 	for (auto& tEdit : m_aRingEdits)
 	{
@@ -938,7 +938,7 @@ void CPacketBuffer::StageRingEditOldest(std::function<void(CUserCmd&)> fnEdit)
 
 void CPacketBuffer::StageRingEditExact(int iSequence, std::function<void(CUserCmd&)> fnEdit)
 {
-	if (!Vars::Fakelag::AllowBuffer.Value)
+	if (!Vars::Fakelag::FakeLagBuffer.Value)
 		return;
 	for (auto& tEdit : m_aRingEdits)
 	{
@@ -951,7 +951,7 @@ void CPacketBuffer::StageRingEditExact(int iSequence, std::function<void(CUserCm
 
 void CPacketBuffer::StageRingEditNewest(std::function<void(CUserCmd&)> fnEdit)
 {
-	if (!Vars::Fakelag::AllowBuffer.Value)
+	if (!Vars::Fakelag::FakeLagBuffer.Value)
 		return;
 	for (auto& tEdit : m_aRingEdits)
 	{
@@ -974,7 +974,7 @@ void CPacketBuffer::ApplyRingEdits(FakePeekWindow_t::Edit* pEdits, std::size_t i
 {
 	if (!pEdits || !iCount)
 		return;
-	if (!Vars::Fakelag::AllowBuffer.Value)
+	if (!Vars::Fakelag::FakeLagBuffer.Value)
 	{
 		ClearRingEdits();
 		return;
@@ -1751,11 +1751,11 @@ void CPacketBuffer::RunPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket
 		return;
 
 	// ── HARD GATE ────────────────────────────────────────────────────────────
-	// Fakelag -> Allow buffer off means the packet buffer does not exist: no
+	// Fakelag -> Fake lag buffer off means the packet buffer does not exist: no
 	// window may hold commands, nothing may be staged into one, no press may be
 	// stamped retroactively. Any window left over is DESTROYED (not drained) and
 	// the packet is sent, so client and server agree on the very next command.
-	if (!Vars::Fakelag::AllowBuffer.Value)
+	if (!Vars::Fakelag::FakeLagBuffer.Value)
 	{
 		if (m_tRollingWindow.Active())
 		{

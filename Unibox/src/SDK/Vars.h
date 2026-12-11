@@ -511,7 +511,7 @@ NAMESPACE_BEGIN(Vars)
 			CVar(IgnoreRazorback, "Ignore razorback", false);
 			CVar(SwingPrediction, "Swing prediction", true);
 			// The melee half of the buffered swing. The transport half is
-			// Fakelag -> Allow buffer: that toggle owns whether a packet window may
+			// Fakelag -> Fake lag buffer: that toggle owns whether a packet window may
 			// hold commands at all, this one owns whether the melee consumer wants it.
 			// Both are required, so "buffer off" in one place really is off.
 			CVar(ReverseCausality, "Reverse causality swing", false);
@@ -619,7 +619,10 @@ NAMESPACE_BEGIN(Vars)
 		// commands at all. Every consumer (auto peek, the melee reverse-causality
 		// swing) needs this one plus its own toggle, so "buffer off" here means no
 		// window is ever begun, by anyone.
-		CVar(AllowBuffer, "Allow buffer", false);
+		// Named after its owner: the FAKELAG buffer (client-side choke). It is NOT
+		// Backtrack's "Fake latency" slider, which only spoofs the incoming sequence
+		// presentation and never holds a command.
+		CVar(FakeLagBuffer, "Fake lag buffer", false);
 
 		CVar(RetainSoldierOnly, "Retain blastjump soldier only", true, NOSAVE | DEBUGVAR);
 	NAMESPACE_END(Fakelag)

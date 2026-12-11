@@ -2181,7 +2181,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		{
 			s_iLastTick = I::GlobalVars->tickcount;
 			g_CombatTelemetry.LogEvent("MELEE_TOGGLES", std::format(
-				"{{\"auto\":{},\"chargeReach\":{},\"chargeBot\":{},\"trick\":{},\"trickAssist\":{},\"dt\":{},\"warp\":{},\"allowBuf\":{},\"revCaus\":{},\"swingPred\":{},\"autoShoot\":{},\"aimType\":{},\"fakelag\":{},\"wid\":{},\"sim\":{},\"resolve\":{},\"smack\":{:.3f},\"range\":{:.1f}}}",
+				"{{\"auto\":{},\"chargeReach\":{},\"chargeBot\":{},\"trick\":{},\"trickAssist\":{},\"dt\":{},\"warp\":{},\"fakeLagBuf\":{},\"revCaus\":{},\"swingPred\":{},\"autoShoot\":{},\"aimType\":{},\"fakelag\":{},\"wid\":{},\"sim\":{},\"resolve\":{},\"smack\":{:.3f},\"range\":{:.1f}}}",
 				Vars::Aimbot::Melee::AutoWarp.Value ? 1 : 0,
 				Vars::Aimbot::Melee::ChargeReach.Value ? 1 : 0,
 				Vars::Aimbot::Melee::ChargeBot.Value ? 1 : 0,
@@ -2189,7 +2189,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				Vars::Aimbot::Melee::TrickstabAssist.Value ? 1 : 0,
 				Vars::Doubletap::Doubletap.Value ? 1 : 0,
 				Vars::Doubletap::Warp.Value ? 1 : 0,
-				Vars::Fakelag::AllowBuffer.Value ? 1 : 0,
+				Vars::Fakelag::FakeLagBuffer.Value ? 1 : 0,
 				Vars::Aimbot::Melee::ReverseCausality.Value ? 1 : 0,
 				Vars::Aimbot::Melee::SwingPrediction.Value ? 1 : 0,
 				Vars::Aimbot::General::AutoShoot.Value ? 1 : 0,
@@ -2581,19 +2581,28 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		&& MeleeTiming::SwingBufferAllowed() && !F::PacketBuffer.MeleeHoldActive())
 	{
 		const int iLead = MeleeTiming::ResolveCommands(pWeapon);
-		for (auto& tTarget : vTargets)
+		if (MeleeTiming::MeleeHoldAlways)
 		{
-			if (tTarget.m_iTargetType != TargetEnum::Player)
-				continue;
-			int iContact = -1;
-			if (!MeleeContactIn(pLocal, pWeapon, tTarget.m_pEntity, iLead, &iContact))
-				continue;
-			if (F::PacketBuffer.PrimeMeleeHold(iLead))
-				g_CombatTelemetry.LogEvent("MELEE_HOLD_PRIME", std::format(
-					"{{\"ent\":{},\"lead\":{},\"gap\":{:.1f},\"contact\":{}}}",
-					tTarget.m_pEntity->entindex(), iLead,
-					pLocal->GetShootPos().DistTo(tTarget.m_pEntity->m_vecOrigin()), iContact));
-			break;
+			// DEBUG: hold permanently. Same legal-swing gates as production (PrimeMeleeHold
+			// refuses during cooldown / mid-smack / dirty stream), no range or forecast.
+			F::PacketBuffer.PrimeMeleeHold(iLead);
+		}
+		else
+		{
+			for (auto& tTarget : vTargets)
+			{
+				if (tTarget.m_iTargetType != TargetEnum::Player)
+					continue;
+				int iContact = -1;
+				if (!MeleeContactIn(pLocal, pWeapon, tTarget.m_pEntity, iLead, &iContact))
+					continue;
+				if (F::PacketBuffer.PrimeMeleeHold(iLead))
+					g_CombatTelemetry.LogEvent("MELEE_HOLD_PRIME", std::format(
+						"{{\"ent\":{},\"lead\":{},\"gap\":{:.1f},\"contact\":{}}}",
+						tTarget.m_pEntity->entindex(), iLead,
+						pLocal->GetShootPos().DistTo(tTarget.m_pEntity->m_vecOrigin()), iContact));
+				break;
+			}
 		}
 	}
 

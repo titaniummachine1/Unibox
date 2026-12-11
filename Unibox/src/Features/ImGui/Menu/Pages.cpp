@@ -254,7 +254,7 @@ static void AimbotWeapons()
 		// is armed it owns the press, and swing prediction is inert. It must be toggleable on
 		// its own so it can be tested with prediction switched off entirely.
 		FToggle(Vars::Aimbot::Melee::ReverseCausality);
-		FTooltip("Reverse causality swing: the press and its proven aim are written back into the held command window, so the smack resolves on the newest command instead of 13 ticks after the press. Needs Fakelag -> Allow buffer. While it is armed, swing prediction does not run.");
+		FTooltip("Reverse causality swing: the press and its proven aim are written back into the held command window, so the smack resolves on the newest command instead of 13 ticks after the press. Needs Fakelag -> Fake lag buffer. While it is armed, swing prediction does not run.");
 		FToggle(Vars::Aimbot::Melee::WhipTeam);
 		FToggle(Vars::Aimbot::Melee::AutoTrickstab);
 		PushTransparent(!Vars::Aimbot::Melee::AutoTrickstab.Value);
@@ -1044,7 +1044,7 @@ static void HvHTicks()
 			FToggle(Vars::Fakelag::UnchokeOnAttack);
 			FToggle(Vars::Fakelag::RetainBlastJump);
 			FToggle(Vars::Fakelag::FakeDuck);
-			FToggle(Vars::Fakelag::AllowBuffer);
+			FToggle(Vars::Fakelag::FakeLagBuffer);
 			FTooltip("Master switch for the packet buffer: may the rolling window hold commands at all. Nothing is buffered without it - auto peek and the melee reverse-causality swing each still need their own toggle on top of this one.");
 		}
 		PopDisabled();
