@@ -435,6 +435,13 @@ bool CPacketBuffer::PrimeMeleeHold(int iNeed)
 	if (!G::CanPrimaryAttack || pWeapon->m_flSmackTime() > 0.f
 		|| pWeapon->m_flNextPrimaryAttack() > I::GlobalVars->curtime)
 		return false;
+	// One press per swing: after a stamp, no new window until the swing's own resolve
+	// window has passed. The prediction lags the server by a tick or two, so without this
+	// the weapon can look ready one tick after a stamp and the window starts holding for a
+	// swing that cannot physically happen yet.
+	if (m_iBufferedSwingCmd > 0
+		&& I::GlobalVars->tickcount - m_iBufferedSwingTick <= MeleeTiming::ResolveCommands(pWeapon) + 2)
+		return false;
 	const int iDepth = PacketTiming::DepthFor(iNeed);
 	// A window that cannot hold the whole windup cannot place the press where it belongs.
 	// Opening anyway would choke the stream for a stamp that is guaranteed to be refused.

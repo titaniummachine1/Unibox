@@ -2600,7 +2600,10 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				int iContact = -1;
 				if (!MeleeContactIn(pLocal, pWeapon, tTarget.m_pEntity, iLead, &iContact))
 					continue;
-				if (F::PacketBuffer.PrimeMeleeHold(iLead))
+				// Two ticks of slack: the forecast and the record can each be a tick off, and
+				// the window then still has 14..16 held commands to stamp from instead of
+				// releasing exactly on the predicted tick.
+				if (F::PacketBuffer.PrimeMeleeHold(iLead + 2))
 					g_CombatTelemetry.LogEvent("MELEE_HOLD_PRIME", std::format(
 						"{{\"ent\":{},\"lead\":{},\"gap\":{:.1f},\"contact\":{}}}",
 						tTarget.m_pEntity->entindex(), iLead,
