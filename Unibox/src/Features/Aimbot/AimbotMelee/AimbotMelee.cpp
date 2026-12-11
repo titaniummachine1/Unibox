@@ -1975,6 +1975,14 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 
 	if (MeleeReach::ShiftAllowed())
 	{
+		// Name the toggles that let a warp commit happen, so "everything is off" can be
+		// checked against what the running build actually read.
+		g_CombatTelemetry.LogEvent("AUTOWARP_TOGGLES", std::format(
+			"{{\"auto\":{},\"chargeReach\":{},\"chargeBot\":{},\"trick\":{},\"dt\":{},\"warp\":{},\"wid\":{}}}",
+			Vars::Aimbot::Melee::AutoWarp.Value ? 1 : 0, Vars::Aimbot::Melee::ChargeReach.Value ? 1 : 0,
+			Vars::Aimbot::Melee::ChargeBot.Value ? 1 : 0, Vars::Aimbot::Melee::AutoTrickstab.Value ? 1 : 0,
+			Vars::Doubletap::Doubletap.Value ? 1 : 0, Vars::Doubletap::Warp.Value ? 1 : 0,
+			pWeapon ? pWeapon->GetWeaponID() : 0));
 		F::Ticks.m_bWarp = true;
 		F::Ticks.m_eWarpOwner = EWarpOwner::Melee;
 		F::Ticks.m_iShiftedGoal = F::Ticks.ReleaseGoal(iLen - 1);
