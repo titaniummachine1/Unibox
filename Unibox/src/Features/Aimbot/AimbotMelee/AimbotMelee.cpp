@@ -2096,6 +2096,75 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	return true;
 }
 
+// Reverse causality's primer. The window has to be FULL on the tick the swing actually
+// connects, so it may only open ResolveCommands() ticks before that tick. Arming it when
+// the target is "roughly close" (the old range + max-speed-travel test) opened at ~186
+// units, the fill finished ~10 ticks before contact, and the ordinary press simply won
+// while the window was still filling - which is exactly "RC does nothing".
+//
+// The test is the game's own swing trace (MeleeGameSwingTrace, DoSwingTrace vtable 460),
+// advanced along a one-dimensional approach: both players keep their CURRENT horizontal
+// speed along the line between them, and the eye aims at the target's closest AABB point
+// at each step. A hit at exactly iTicks is the tick to open on. A hit sooner means the
+// window cannot fill in time (press normally); a hit later means it is too early to hold.
+static bool MeleeContactIn(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBaseEntity* pTarget, int iTicks, int* pContact = nullptr)
+{
+	if (pContact)
+		*pContact = -1;
+	if (!pLocal || !pWeapon || !pTarget || iTicks < 1)
+		return false;
+	if (!pTarget->IsPlayer())
+		return false;
+	auto pPlayer = pTarget->As<CTFPlayer>();
+	if (!pPlayer || !pPlayer->IsAlive() || pPlayer->IsInvulnerable())
+		return false;
+
+	const Vec3 vEye = pLocal->GetShootPos();
+	const Vec3 vOrigin = pPlayer->m_vecOrigin();
+	const Vec3 vMins = pPlayer->m_vecMins();
+	const Vec3 vMaxs = pPlayer->m_vecMaxs();
+	const Vec3 vClosest = vEye.Clamp(vOrigin + vMins, vOrigin + vMaxs);
+	const Vec3 vDelta = vClosest - vEye;
+	const float flGap = vDelta.Length();
+	if (flGap < 1.f)
+		return false;   // already in reach: press now, buffering would only delay it
+	const Vec3 vDir = vDelta / flGap;
+
+	const float flRange = SDK::AttribHookValue(pWeapon->GetSwingRange(), "melee_range_multiplier", pWeapon);
+	const float flDT = TICK_INTERVAL;
+	// Current speed only, no acceleration fantasy: the forecast must be the world as it is,
+	// not as it would be if the player ran at max speed.
+	const float flMy = std::max(pLocal->m_vecVelocity().Dot(vDir), 0.f);
+	const float flTheir = std::max(-pPlayer->m_vecVelocity().Dot(vDir), 0.f);
+	// The swing trace reaches roughly range + swing hull (18) past the closest point. If
+	// even that generous bound cannot be closed inside the horizon, skip the traces.
+	if (flGap > flRange + 24.f + (flMy + flTheir) * iTicks * flDT)
+		return false;
+
+	int iContact = -1;
+	for (int k = 0; k <= iTicks; ++k)
+	{
+		const float flT = k * flDT;
+		const Vec3 vEyeK = vEye + vDir * (flMy * flT);
+		const Vec3 vOriginK = vOrigin - vDir * (flTheir * flT);
+		const Vec3 vClosestK = vEyeK.Clamp(vOriginK + vMins, vOriginK + vMaxs);
+		pPlayer->m_vecOrigin() = vOriginK;
+		pPlayer->SetAbsOrigin(vOriginK);
+		const bool bHit = MeleeGameSwingTrace(pWeapon, pLocal, pPlayer, vEyeK,
+			Math::CalcAngle(vEyeK, vClosestK), flRange, false);
+		if (bHit)
+		{
+			iContact = k;
+			break;
+		}
+	}
+	pPlayer->m_vecOrigin() = vOrigin;
+	pPlayer->SetAbsOrigin(vOrigin);
+	if (pContact)
+		*pContact = iContact;
+	return iContact == iTicks;
+}
+
 void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 {
 	// Effective melee toggles, once a second, so what the CODE reads can be compared
@@ -2504,6 +2573,30 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		return;
 	}
 
+	// ── Reverse causality primer ────────────────────────────────────────────────
+	// Open the window on exactly the tick whose windup ends when the swing trace first
+	// connects - not when the target is merely near, and not permanently. Until this
+	// fires, nothing is held: RC is inert and the ordinary aimbot owns the swing.
+	if (!m_iDoubletapTicks && Vars::Aimbot::General::AutoShoot.Value
+		&& MeleeTiming::SwingBufferAllowed() && !F::PacketBuffer.MeleeHoldActive())
+	{
+		const int iLead = MeleeTiming::ResolveCommands(pWeapon);
+		for (auto& tTarget : vTargets)
+		{
+			if (tTarget.m_iTargetType != TargetEnum::Player)
+				continue;
+			int iContact = -1;
+			if (!MeleeContactIn(pLocal, pWeapon, tTarget.m_pEntity, iLead, &iContact))
+				continue;
+			if (F::PacketBuffer.PrimeMeleeHold(iLead))
+				g_CombatTelemetry.LogEvent("MELEE_HOLD_PRIME", std::format(
+					"{{\"ent\":{},\"lead\":{},\"gap\":{:.1f},\"contact\":{}}}",
+					tTarget.m_pEntity->entindex(), iLead,
+					pLocal->GetShootPos().DistTo(tTarget.m_pEntity->m_vecOrigin()), iContact));
+			break;
+		}
+	}
+
 	int iSwingOffset = 0;
 	if (!m_iDoubletapTicks && Vars::Aimbot::General::AutoShoot.Value
 		&& F::PacketBuffer.CanMeleeBufferSwing(pLocal, pWeapon, iSwingOffset))
@@ -2652,6 +2745,9 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		const bool bKnifeHold = pWeapon->GetWeaponID() == TF_WEAPON_KNIFE && F::AutoTrickstab.ShouldSuppressPress();
 		if (Vars::Aimbot::General::AutoShoot.Value && bTrickstabAttackAllowed && bKnifeStabLegal && !bKnifeHold
 			&& pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack
+			// A window that is one tick short of full lands the hit instantly; a fresh
+			// 14-tick windup does not. Let the window finish instead of stealing it.
+			&& !F::PacketBuffer.MeleeHoldNearlyFull()
 			// The trigger belongs to the reverse-causality window only while that window
 			// can actually stamp (full depth + an eligible backdated slot). While it is
 			// still filling, an ordinary press wins outright and the window gets out of

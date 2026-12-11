@@ -192,6 +192,13 @@ public:
 	// anchor, no zoom, no commit - which is exactly what the fake-peek rolling machine did
 	// and why reusing it deadlocked and teleported.
 	bool MeleeHoldActive() const { return m_bMeleeHold; }
+	// One or two held ticks short of full. A press here would start a fresh 14-tick windup
+	// while the window is about to land the hit instantly, so the press must yield to it.
+	bool MeleeHoldNearlyFull() const
+	{
+		return m_bMeleeHold && m_iMeleeHoldDepth > 1 && I::ClientState
+			&& I::ClientState->chokedcommands + 1 >= m_iMeleeHoldDepth;
+	}
 	bool PrimeMeleeHold(int iNeed);
 	void RequestMeleeHoldSwing(int iSequence, const Vec3& vAimAngles, int iTickCount, const Vec3& vOriginalAngles);
 	void RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket);

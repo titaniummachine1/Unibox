@@ -1649,14 +1649,12 @@ bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 	const int iResolveCommands = MeleeTiming::ResolveCommands(pWeapon);
 	iSwingOffset = iResolveCommands;
 
-	// The melee hold owns the window (no peek machine involved). Prime it during the
-	// approach; a stamp is only offered once the window can hold the whole windup.
+	// The window is armed by the CONSUMER, on its own swing-trace forecast: the aimbot opens
+	// it on the one tick whose windup ends when the target actually enters the trace. The
+	// buffer does not guess reach here - guessing armed the window ~12 ticks early, the fill
+	// finished, and the ordinary press won while the window was still filling.
 	if (!m_bMeleeHold)
-	{
-		if (MeleeBufferReachable(pLocal, pWeapon))
-			PrimeMeleeHold(iSwingOffset);
 		return fReject("priming");
-	}
 	if (m_iMeleeHoldDepth < iSwingOffset)
 		return fReject("depth");
 
