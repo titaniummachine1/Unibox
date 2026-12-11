@@ -1214,6 +1214,14 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 		|| pNetChan->m_nOutSequenceNr != I::ClientState->lastoutgoingcommand + 1)
 		return;
 
+	// If the window cannot hold the press far enough back, the ring can never produce a
+	// swing: CanMeleeBufferSwing requires iSwingOffset <= depth. Priming anyway only
+	// bought lag with no hit (telemetry: smack 14 -> offset 15 vs depth 14, so nothing
+	// ever engaged and every prime was pure delay). Refuse instead.
+	const int iSwingOffset = iSmackTicks + 1;
+	if (iSwingOffset > NewCommandChokeLimitFor(F::Ticks.m_iMaxUsrCmdProcessTicks))
+		return;
+
 	// The ring only needs to be deep enough to hold the smack delay it is buying. Using
 	// the full 14-command window meant a permanent 13-tick lag while walking at
 	// someone; the delay the swing can repay is the depth that is worth paying.
