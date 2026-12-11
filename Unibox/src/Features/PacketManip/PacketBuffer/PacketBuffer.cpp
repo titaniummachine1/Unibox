@@ -967,6 +967,21 @@ void CPacketBuffer::PrePrediction(CTFPlayer* pLocal, CUserCmd* pCmd)
 	m_bPeekOwnsMovement = false;
 	if (!pLocal || !pCmd)
 		return;
+	// Unload while a roll/hold owns state: restore the anchor pose and drop the
+	// window/hold so no snapped pose or prepared batch outlives hook teardown.
+	// Held commands themselves live in the engine ring and flush normally.
+	if (G::Unload)
+	{
+		if (m_tRollingWindow.Active())
+		{
+			m_tRollingWindow.CancelPrepared();
+			RestoreAnchorPose(pLocal);
+			m_bSwingRoll = false;
+		}
+		if (m_bMeleeHold)
+			CancelMeleeHold("unload");
+		return;
+	}
 	// A peek that ended without a commit leaves the local pose at its simulated end.
 	// Clean that up HERE, where the peek owns the pose, so the rolls below never write
 	// movement themselves: a ring buffer that only holds packets must not touch the

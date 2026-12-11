@@ -15,6 +15,14 @@
 bool MeleeHoldReleasedThisTick();
 void NoteMeleeBatch(int iFirst, int iLast, int iDepth);
 bool MeleeHoldTickbaseExempt(int iCommand);
+
+// Fake lag owns the stream only in RC mode: the buffer toggle alone does nothing
+// (PrimeMeleeHold requires both toggles), so every no-shift gate keys on both.
+// Gating on the buffer alone killed AutoWarp/doubletap with RC merely toggled off.
+static bool FakeLagOwnsStream()
+{
+	return Vars::Fakelag::FakeLagBuffer.Value && Vars::Aimbot::Melee::ReverseCausality.Value;
+}
 #include "../Createmove/Createmove.h"
 #include "../ImGui/IndicatorPanel.h"
 #include "../Misc/Misc.h"
@@ -214,7 +222,7 @@ bool CTicks::AdjustTickbase(CTFPlayer* pPlayer, int iCommand)
 
 	// Fake lag operates purely by delaying sends on a natural tickbase. While it is
 	// on, the tickbase is never rewritten - no clock correction, no shift snap.
-	if (Vars::Fakelag::FakeLagBuffer.Value)
+	if (FakeLagOwnsStream())
 		return false;
 
 	// A melee hold is pure fakelag, not a tick shift. Its batch dump disturbs the
@@ -294,7 +302,7 @@ void CTicks::OnMoveSent(int iCommand, int iCommands)
 	const bool bMeleeBatch = MeleeHoldReleasedThisTick();
 	// Fake lag is pure delayed sending on a natural tickbase: no batch it releases is
 	// ever a tick shift, so nothing it sends is recorded as a fix either.
-	const bool bNoFix = bMeleeBatch || Vars::Fakelag::FakeLagBuffer.Value;
+	const bool bNoFix = bMeleeBatch || FakeLagOwnsStream();
 	const bool bChanged = bNoFix ? false : RecordFix(iFirst, iCommands);
 	if (bMeleeBatch)
 		NoteMeleeBatch(iFirst, iCommand, iCommands);
@@ -323,7 +331,7 @@ void CTicks::Recharge(CTFPlayer* pLocal)
 		// stream it must not be charged/spent by the recharge bank - even if another
 		// consumer (AutoTrickstab, etc.) is enabled - or the window turns into a warp +
 		// recharge cycle instead of a retroactive swing. Neutralise the bank for it.
-		if (!bConsumer || F::PacketBuffer.MeleeHoldActive() || Vars::Fakelag::FakeLagBuffer.Value)
+		if (!bConsumer || F::PacketBuffer.MeleeHoldActive() || FakeLagOwnsStream())
 		{
 			// Keep the counter itself at zero as well. It increments unconditionally in
 			// MoveFunc, so leaving it alone made the bank bar fill to max and look like
@@ -331,7 +339,7 @@ void CTicks::Recharge(CTFPlayer* pLocal)
 			// it later (dt, warp, melee) would have found a full bank waiting.
 			// Fake lag buffer is pure delayed sending on a natural tickbase: while it
 			// is on there is no bank, no recharge and no shift state at all.
-			if (Vars::Fakelag::FakeLagBuffer.Value)
+			if (FakeLagOwnsStream())
 				m_bDoubletap = m_bWarp = false, m_eWarpOwner = EWarpOwner::None;
 			m_bRecharge = m_bRechargeQueue = false;
 			m_iDeficit = 0;
@@ -784,7 +792,7 @@ void CTicks::MoveFunc(float accumulated_extra_samples, bool bFinalTick)
 	if (I::ClientState->m_nSignonState == SIGNONSTATE_FULL)
 	{
 		int nNextCommandNr = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
-		const bool bHold = F::PacketBuffer.MeleeHoldActive() || Vars::Fakelag::FakeLagBuffer.Value;
+		const bool bHold = F::PacketBuffer.MeleeHoldActive() || FakeLagOwnsStream();
 		const bool bTickbaseFix = bHold
 			? false
 			: RecordFix(I::ClientState->lastoutgoingcommand + 1, I::ClientState->chokedcommands + 1);
@@ -1008,7 +1016,7 @@ void CTicks::MoveManage()
 		// A melee RC hold is a packet delay, not a warp. Never let the warp consumer
 		// start a shift while the hold owns the stream, or while fake lag buffer is
 		// on at all: fake lag delays each tick by the set amount and nothing more.
-		if (!F::PacketBuffer.MeleeHoldActive() && !Vars::Fakelag::FakeLagBuffer.Value)
+		if (!F::PacketBuffer.MeleeHoldActive() && !FakeLagOwnsStream())
 			Warp();
 	}
 
@@ -1036,9 +1044,9 @@ void CTicks::MoveManage()
 
 void CTicks::CreateMove(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 {
-	if (!F::PacketBuffer.IsRollingActive() && !Vars::Fakelag::FakeLagBuffer.Value)
+	if (!F::PacketBuffer.IsRollingActive() && !FakeLagOwnsStream())
 		Doubletap(pLocal, pCmd);
-	const bool bPeekWarp = !Vars::Fakelag::FakeLagBuffer.Value && ShouldPeekWarp();
+	const bool bPeekWarp = !FakeLagOwnsStream() && ShouldPeekWarp();
 	if (bPeekWarp && m_bFinalTick && CanSendMove(true) && !m_bDoubletap && !m_bRecharge && !m_bWarp && m_iShiftedTicks > 0)
 	{
 		m_bWarp = true;
@@ -1061,7 +1069,7 @@ void CTicks::CreateMove(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCm
 	// drift out of date the way a whitelist of known warpers does.
 	if (m_bWarp && m_eWarpOwner != EWarpOwner::Peek && F::PacketBuffer.IsRollingActive())
 		F::PacketBuffer.AbortRollingForWarp();
-	if (!F::PacketBuffer.IsRollingActive() && !Vars::Fakelag::FakeLagBuffer.Value)
+	if (!F::PacketBuffer.IsRollingActive() && !FakeLagOwnsStream())
 		AntiWarp(pLocal, pCmd);
 	ManagePacket(pCmd);
 	if (bTrickstabStab && CanSendMove(m_bFinalTick))

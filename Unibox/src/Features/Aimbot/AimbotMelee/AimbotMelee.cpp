@@ -2834,7 +2834,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			const int iBank = F::Ticks.m_iShiftedTicks;
 			if (iBank > 0 && pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack
 				&& !IsChargeBusy() && !F::Ticks.m_bDoubletap && Vars::Doubletap::Doubletap.Value
-				&& !Vars::Fakelag::FakeLagBuffer.Value
+				&& !(Vars::Fakelag::FakeLagBuffer.Value && Vars::Aimbot::Melee::ReverseCausality.Value)
 				&& !F::Ticks.m_bWarp && !F::AutoRocketJump.IsRunning())
 			{
 				F::Ticks.m_bDoubletap = true;
