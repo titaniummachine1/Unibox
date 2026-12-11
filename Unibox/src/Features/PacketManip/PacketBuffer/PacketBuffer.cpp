@@ -3,6 +3,7 @@
 #include "../../Ticks/Ticks.h"
 #include "../../Aimbot/AimbotMelee/AutoTrickstab.h"
 #include "../../Aimbot/AimbotMelee/MeleeReach.h"
+#include "../../Aimbot/AimbotMelee/MeleeTiming.h"
 #include "../../AntiCheatCompatibility/AntiCheatCompatibility.h"
 #include "../../Aimbot/AimbotMelee/CombatTelemetry.h"
 #include "../../Aimbot/AimbotHitscan/AimbotHitscan.h"
@@ -1210,7 +1211,7 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 
 	// Fallback only: if a shift can already land the smack (doubletap / auto warp with
 	// enough bank), the ring must not add latency on top of an instant hit.
-	const int iSmackTicks = std::max(TIME_TO_TICKS(pWeapon->GetSmackDelay()), 1);
+	const int iSmackTicks = MeleeTiming::SmackResolveCommands(pWeapon);
 	if ((Vars::Doubletap::Doubletap.Value || Vars::Aimbot::Melee::AutoWarp.Value
 		|| Vars::Aimbot::Melee::AutoTrickstab.Value)
 		&& F::Ticks.m_iShiftedTicks >= iSmackTicks && F::Ticks.m_iShiftedTicks > 0)
@@ -1292,11 +1293,10 @@ bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 	if (flSmackDelay <= 0.f)
 		return false;
 
-	// Rounded, not ceil: at 0.2s that is 13 commands, which is what both the engine's
-	// per-command curtime advance and in-game measurement give. ceil() said 14 and made
-	// the stamp one tick deeper than the smack actually needs.
-	const int iSmackTicks = std::max(TIME_TO_TICKS(flSmackDelay), 1);
-	iSwingOffset = iSmackTicks + 1;
+	// One convention (MeleeTiming): the resolve command is press + floor(delay/tick) + 1.
+	// Stamping there means the swing resolves exactly on the newest command we send.
+	const int iSmackTicks = MeleeTiming::SmackResolveCommands(pWeapon);
+	iSwingOffset = iSmackTicks;
 
 	// Ring present FOR THIS FEATURE: it is the buffer, so the fit test and the floor
 	// come from the window instead of the ordinary choked run. A peek or cloak roll
@@ -1305,15 +1305,13 @@ bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 	// branch during rolls it did not own, and fail.
 	if (m_bSwingRoll)
 	{
-		// A 0.2s smack delay wants the press 14 ticks back, but the ring can only retain
-		// 13 (server packet limit 15 minus the current command). Stamp on the oldest
-		// retained command instead of refusing: the warmup then covers 13 of the 14
-		// ticks and the smack resolves one command into the next packet - ~15ms, still
-		// "now" in any practical sense, and it actually engages.
+		// One convention: press + resolve-commands lands the smack on the newest command
+		// we send. If the ring cannot retain that far back, the stamp clamps to its oldest
+		// retained command and the hit resolves one command into the next packet (~15ms).
 		if (m_iRollingDepth < 3)
 			return false;
-		iSwingOffset = std::min(iSwingOffset, m_iRollingDepth - 1);
-		if (m_tRollingWindow.Size() <= size_t(iSwingOffset))
+		iSwingOffset = MeleeTiming::ClampStampOffset(iSwingOffset, m_iRollingDepth);
+		if (!iSwingOffset || m_tRollingWindow.Size() <= size_t(iSwingOffset))
 			return false;
 
 		const int iNowCmd = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
