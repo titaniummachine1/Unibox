@@ -21,6 +21,7 @@ constexpr float MELEE_CHARGE_ARM_DIST = 450.f;
 #include "../../EnginePrediction/EnginePrediction.h"
 #include "../../Ticks/Ticks.h"
 #include "../../PacketManip/PacketBuffer/PacketBuffer.h"
+#include "../../PacketManip/PacketTiming.h"
 #include "../../Createmove/CommandMovement.h"
 #include "../../Visuals/Visuals.h"
 #include "../../NavBot/BotUtils.h"
@@ -2583,9 +2584,12 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		const int iLead = MeleeTiming::ResolveCommands(pWeapon);
 		if (MeleeTiming::MeleeHoldAlways)
 		{
-			// DEBUG: hold permanently. Same legal-swing gates as production (PrimeMeleeHold
-			// refuses during cooldown / mid-smack / dirty stream), no range or forecast.
-			F::PacketBuffer.PrimeMeleeHold(iLead);
+			// DEBUG: hold permanently, to one command below the server's cap. The live band is then
+			// held >= 14 .. (cap - 1), so the aimbot's normal "in range" decision finds a deep
+			// window instead of a one-tick one, and the release packet stays inside the server's
+			// processing budget. Same legal-swing gates as production (PrimeMeleeHold refuses
+			// during cooldown / mid-smack / dirty stream).
+			F::PacketBuffer.PrimeMeleeHold(std::max(PacketTiming::MaxHeld() - 1, iLead));
 		}
 		else
 		{
@@ -2756,7 +2760,11 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			&& pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack
 			// A window that is one tick short of full lands the hit instantly; a fresh
 			// 14-tick windup does not. Let the window finish instead of stealing it.
-			&& !F::PacketBuffer.MeleeHoldNearlyFull()
+			// In the permanent debug mode the window owns the trigger outright: the aimbot
+			// press never fires while it is open, so "hug then normal swing" cannot mask
+			// whether RC itself works.
+			&& !(F::PacketBuffer.MeleeHoldActive()
+				&& (MeleeTiming::MeleeHoldAlways || F::PacketBuffer.MeleeHoldNearlyFull()))
 			// The trigger belongs to the reverse-causality window only while that window
 			// can actually stamp (full depth + an eligible backdated slot). While it is
 			// still filling, an ordinary press wins outright and the window gets out of
