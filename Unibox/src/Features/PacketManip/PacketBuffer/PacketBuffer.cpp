@@ -1069,15 +1069,16 @@ bool CPacketBuffer::MeleeBufferReachable(CTFPlayer* pLocal, CTFWeaponBase* pWeap
 	if (!pLocal || !pWeapon)
 		return false;
 
-	// Same straight-line model the reach prune uses, for BOTH players, but over the
-	// window the buffer can repay - the smack delay it inserts. The horizon is the tick
-	// the smack RESOLVES on (13 commands after the press, the 14th counting it), not a
-	// short 6-tick feeler: the ring has to be primed BEFORE the hit becomes possible, and
-	// a shorter horizon primed it too late to stamp the press at the perfect tick.
+	// Same straight-line model the reach prune uses, for BOTH players. The horizon is
+	// TWO smack resolves: one to know the target will be in reach at tick R, and one more
+	// to have the buffer already hold the full stamp depth by then. The stamp has to be
+	// placed on the tick the hit becomes possible, backdated by the whole windup, so the
+	// ring must be primed a full windup BEFORE R - priming at R (or one resolve ahead of
+	// it) always arrived one tick late and the ordinary press won the race.
 	float flSmackDelay = pWeapon->GetSmackDelay();
 	if (flSmackDelay <= 0.f)
 		return false;
-	const int iHorizon = std::clamp(MeleeTiming::SmackResolveCommands(pWeapon) + 1, 2, MAX_COMMANDS);
+	const int iHorizon = std::clamp(MeleeTiming::SmackResolveCommands(pWeapon) * 2 + 1, 2, MAX_COMMANDS);
 	const float flMyTravel = MeleeReach::Travel(pLocal->m_vecVelocity().Length2D(),
 		SDK::MaxSpeed(pLocal), iHorizon, !pLocal->m_hGroundEntity());
 
@@ -1203,18 +1204,41 @@ void CPacketBuffer::RunSwingRoll(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendP
 bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, int& iSwingOffset) const
 {
 	iSwingOffset = 0;
+	// Why the buffered swing was refused, at most once per 8 ticks while the buffered
+	// path is armed. Without this, "reverse causality behaves like it is off" is
+	// indistinguishable from one sub-check silently saying no.
+	auto fReject = [&](const char* szWhy) -> bool
+	{
+		static int s_iLast = -1000;
+		const int iTick = I::GlobalVars ? I::GlobalVars->tickcount : 0;
+		if (MeleeTiming::SwingBufferAllowed() && iTick - s_iLast >= 8)
+		{
+			s_iLast = iTick;
+			g_CombatTelemetry.LogEvent("MELEE_BUFFER_REJECT", std::format(
+				"{{\"why\":\"{}\",\"tick\":{},\"roll\":{},\"depth\":{},\"size\":{},\"choked\":{},\"smack\":{:.3f},\"nextPri\":{:.3f},\"canPri\":{},\"shift\":{},\"goal\":{},\"dt\":{},\"warp\":{}}}",
+				szWhy, iTick, m_bSwingRoll ? 1 : 0, m_iRollingDepth,
+				m_tRollingWindow.Active() ? int(m_tRollingWindow.Size()) : -1,
+				I::ClientState ? I::ClientState->chokedcommands : -1,
+				pWeapon ? pWeapon->m_flSmackTime() : -1.f,
+				pWeapon ? pWeapon->m_flNextPrimaryAttack() : -1.f,
+				G::CanPrimaryAttack ? 1 : 0, F::Ticks.m_iShiftedTicks, F::Ticks.m_iShiftedGoal,
+				F::Ticks.m_bDoubletap ? 1 : 0, F::Ticks.m_bWarp ? 1 : 0));
+		}
+		return false;
+	};
+
 	if (!MeleeTiming::SwingBufferAllowed() || F::AntiCheatCompatibility.Active())
 		return false;
 	if (!pLocal || !pLocal->IsAlive() || !pWeapon || pWeapon->GetSlot() != SLOT_MELEE || pWeapon->GetWeaponID() == TF_WEAPON_KNIFE)
-		return false;
+		return fReject("weapon");
 	if (pWeapon->m_flSmackTime() > 0.f || !G::CanPrimaryAttack)
-		return false;
+		return fReject("notready");
 	if (F::Ticks.m_bDoubletap || F::Ticks.m_bWarp || F::Ticks.m_bRecharge || F::Ticks.m_iShiftedTicks != F::Ticks.m_iShiftedGoal)
-		return false;
+		return fReject("transport");
 
 	const float flSmackDelay = pWeapon->GetSmackDelay();
 	if (flSmackDelay <= 0.f)
-		return false;
+		return fReject("delay");
 
 	// One convention (MeleeTiming), copied from the reference implementation:
 	//   simulate/stamp 13 ticks back (SwingTicks), attack resolves on the 14th command.
@@ -1232,28 +1256,30 @@ bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 		// we send. If the ring cannot retain that far back, the stamp clamps to its oldest
 		// retained command and the hit resolves one command into the next packet (~15ms).
 		if (m_iRollingDepth < 3)
-			return false;
+			return fReject("depth");
 		iSwingOffset = MeleeTiming::ClampStampOffset(iSwingOffset, m_iRollingDepth);
 		if (!iSwingOffset || m_tRollingWindow.Size() <= size_t(iSwingOffset))
-			return false;
+			return fReject("size");
 
 		const int iNowCmd = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
 		const int iInjectCmd = iNowCmd - iSwingOffset;
 		if (iInjectCmd < m_tRollingWindow.At(0)->sequence)
-			return false;
+			return fReject("floor");
 
 		const float flPastCurTime = TICKS_TO_TIME(pLocal->m_nTickBase() - iSwingOffset);
 		if (pWeapon->m_flNextPrimaryAttack() > flPastCurTime)
-			return false;
+			return fReject("cooldown");
 
 		for (std::size_t i = 0; i < m_tRollingWindow.Size(); i++)
 		{
 			const auto* pEntry = m_tRollingWindow.At(i);
 			if (pEntry && (pEntry->original.buttons & IN_ATTACK))
-				return false;
+				return fReject("attack_held");
 		}
 
-		return Get(iInjectCmd) != nullptr;
+		if (!Get(iInjectCmd))
+			return fReject("no_cmd");
+		return true;
 	}
 
 	if (!BufferedSwingFitsFor(F::Ticks.m_iMaxUsrCmdProcessTicks, I::ClientState->chokedcommands, m_iChokedRun, iSwingOffset))

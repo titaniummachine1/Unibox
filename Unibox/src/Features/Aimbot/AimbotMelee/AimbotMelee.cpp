@@ -2643,6 +2643,12 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		const bool bKnifeHold = pWeapon->GetWeaponID() == TF_WEAPON_KNIFE && F::AutoTrickstab.ShouldSuppressPress();
 		if (Vars::Aimbot::General::AutoShoot.Value && bTrickstabAttackAllowed && bKnifeStabLegal && !bKnifeHold
 			&& pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack
+			// While the melee buffer is armed, the trigger belongs to it: the press is
+			// written into an unsent command so the smack resolves when the target is
+			// actually reachable. An ordinary press here starts the 13-tick windup first
+			// and then blocks the stamp (smack in flight), which is why reverse causality
+			// could never fire. Aim only; do not fire.
+			&& !F::PacketBuffer.IsMeleeBufferArmed()
 			&& (Vars::Aimbot::General::AimType.Value != Vars::Aimbot::General::AimTypeEnum::LegitForBots
 				|| F::BotUtils.IsLegitAimReady(tTarget.m_pEntity->entindex())))
 		{

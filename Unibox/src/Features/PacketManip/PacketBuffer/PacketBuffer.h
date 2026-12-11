@@ -147,6 +147,10 @@ public:
 	bool ShouldWarpBack() const { return m_bPeekCommitted && Vars::AutoPeek::FakePeek.Value; }
 	int GetChokedRun() const { return m_iChokedRun; }
 	bool IsRollingActive() const { return m_tRollingWindow.Active(); }
+	// The melee buffer specifically (not a fake peek / cloak roll): while this is armed,
+	// the ordinary press must not fire, or it starts the smack 13 ticks before the stamp
+	// can be placed and the buffered path can never win the race.
+	bool IsMeleeBufferArmed() const { return m_bSwingRoll && m_tRollingWindow.Active(); }
 	bool RollingShouldSend() const;
 	int RollingDepth() const { return m_iRollingDepth; }
 	void PrePrediction(CTFPlayer* pLocal, CUserCmd* pCmd);
