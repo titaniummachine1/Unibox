@@ -86,6 +86,12 @@ private:
 	// backdated press with the old camera yaw is a whiff no matter how good the aim was when
 	// the swing was requested.
 	Vec3 m_vPendingSwingAim = {};
+	// Minimal melee hold state (see PrimeMeleeHold/RunMeleeHold).
+	bool m_bMeleeHold = false;
+	int m_iMeleeHoldDepth = 0;
+	int m_iMeleeHoldStart = 0;
+	int m_iMeleeEditSeq = 0;
+	Vec3 m_vMeleeEditAim = {};
 	// Proof trail for the buffered melee swing: which command carries the retroactive
 	// attack, and the tick it was written, so the damage event can be matched to it.
 	int m_iBufferedSwingCmd = 0;
@@ -145,7 +151,7 @@ public:
 
 	bool PeekWantsChoke(CTFPlayer* pLocal) const;
 	bool MeleeWantsChoke(CTFPlayer* pLocal, CTFWeaponBase* pWeapon) const;
-	bool CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, int& iSwingOffset) const;
+	bool CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, int& iSwingOffset);
 	void RequestMeleeSwing(int iInjectCommandNumber, const Vec3& vAimAngles);
 	// A consumer stages its mutation against a ring slot role; the buffer applies it
 	// when it builds the batch and then forgets it. The buffer itself never decides
@@ -166,6 +172,14 @@ public:
 	// the ordinary press must not fire, or it starts the smack 13 ticks before the stamp
 	// can be placed and the buffered path can never win the race.
 	bool IsMeleeBufferArmed() const { return m_bSwingRoll && m_tRollingWindow.Active(); }
+	// Minimal melee hold: retain N unsent commands, accept ONE staged edit, release, and
+	// re-simulate the client before the release leaves. It owns nothing else - no pose, no
+	// anchor, no zoom, no commit - which is exactly what the fake-peek rolling machine did
+	// and why reusing it deadlocked and teleported.
+	bool MeleeHoldActive() const { return m_bMeleeHold; }
+	bool PrimeMeleeHold(int iNeed);
+	void RequestMeleeHoldSwing(int iSequence, const Vec3& vAimAngles);
+	void RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket);
 	// History-modification protocol, in the order a consumer must use it:
 	//   edit ... edit   -> MarkHistoryDirty (done by PatchVerifiedCmd, never by hand)
 	//   SyncClientToHistory()   <- "I am finished editing": the client is re-simulated from

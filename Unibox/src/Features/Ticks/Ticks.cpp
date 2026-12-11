@@ -1029,6 +1029,15 @@ void CTicks::ManagePacket(CUserCmd* pCmd)
 {
 	if (F::PacketBuffer.IsRollingActive())
 		return;
+	// The melee hold owns the send decision while it is open: it must be able to hold a
+	// command (no send) and to release on the tick it is due, before any other branch here
+	// forces a send. It can never starve the stream - it aborts and sends when stale.
+	if (F::PacketBuffer.MeleeHoldActive())
+	{
+		F::PacketBuffer.RunMeleeHold(pCmd, &G::SendPacket);
+		if (!G::SendPacket)
+			return;
+	}
 	if (!m_bDoubletap && !m_bWarp)
 	{
 		static bool bWasSet = false;

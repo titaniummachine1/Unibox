@@ -413,6 +413,98 @@ static bool PatchVerifiedCmd(int iSequence, Fn&& fnEdit)
 	return true;
 }
 
+// ---------------------------------------------------------------------------
+// Minimal melee hold. Owns the hold only: open, retain, one staged edit, release, sync.
+// ---------------------------------------------------------------------------
+bool CPacketBuffer::PrimeMeleeHold(int iNeed)
+{
+	if (m_bMeleeHold)
+		return true;
+	if (!Vars::Fakelag::AllowBuffer.Value || !Vars::Aimbot::Melee::ReverseCausality.Value)
+		return false;
+	if (!I::ClientState || I::ClientState->chokedcommands != 0)
+		return false;   // the stream must be clean to start a window
+	const int iDepth = PacketTiming::DepthFor(iNeed);
+	if (iDepth < 2)
+		return false;
+	m_bMeleeHold = true;
+	m_iMeleeHoldDepth = iDepth;
+	m_iMeleeHoldStart = I::GlobalVars ? I::GlobalVars->tickcount : 0;
+	m_iMeleeEditSeq = 0;
+	m_vMeleeEditAim = {};
+	g_CombatTelemetry.LogEvent("MELEE_HOLD_OPEN", std::format(
+		"{{\"need\":{},\"depth\":{},\"cap\":{}}}", iNeed, iDepth, PacketTiming::Capacity()));
+	return true;
+}
+
+void CPacketBuffer::RequestMeleeHoldSwing(int iSequence, const Vec3& vAimAngles)
+{
+	if (!m_bMeleeHold || iSequence <= 0)
+		return;
+	m_iMeleeEditSeq = iSequence;
+	m_vMeleeEditAim = vAimAngles;
+}
+
+void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
+{
+	if (!m_bMeleeHold || !pCmd || !pSendPacket)
+		return;
+
+	auto fClose = [this]
+	{
+		m_bMeleeHold = false;
+		m_iMeleeHoldDepth = 0;
+		m_iMeleeEditSeq = 0;
+		m_vMeleeEditAim = {};
+	};
+
+	// A window must never outlive its usefulness: toggles off, dead player, or held far
+	// longer than its depth. Abort always sends, so the stream can never be starved.
+	const bool bStale = !Vars::Fakelag::AllowBuffer.Value
+		|| !Vars::Aimbot::Melee::ReverseCausality.Value
+		|| !I::GlobalVars || !I::ClientState
+		|| I::GlobalVars->tickcount - m_iMeleeHoldStart > m_iMeleeHoldDepth * 3 + 30;
+	if (bStale)
+	{
+		fClose();
+		*pSendPacket = true;
+		g_CombatTelemetry.LogEvent("MELEE_HOLD_ABORT", "{}");
+		return;
+	}
+
+	const int iHeld = I::ClientState->chokedcommands;
+	if (iHeld < m_iMeleeHoldDepth && iHeld < PacketTiming::MaxHeld())
+	{
+		*pSendPacket = false;   // hold this tick
+		return;
+	}
+
+	// Due: apply the staged press to the command the consumer asked for, re-simulate the
+	// client so it follows the patched history, then let the packet go.
+	if (m_iMeleeEditSeq > I::ClientState->lastoutgoingcommand
+		&& m_iMeleeEditSeq <= I::ClientState->lastoutgoingcommand + iHeld)
+	{
+		const int iSeq = m_iMeleeEditSeq;
+		const Vec3 vAim = m_vMeleeEditAim;
+		if (PatchVerifiedCmd(iSeq, [vAim](CUserCmd* pCmd)
+		{
+			const Vec3 vOld = pCmd->viewangles;
+			pCmd->buttons |= IN_ATTACK;
+			pCmd->viewangles = vAim;
+			SDK::FixMovement(pCmd, vOld, pCmd->viewangles);
+		}))
+		{
+			if (I::Prediction)
+				I::Prediction->m_nCommandsPredicted = 0;
+			g_CombatTelemetry.LogEvent("MELEE_HOLD_STAMP", std::format(
+				"{{\"cmd\":{},\"aimYaw\":{:.2f},\"held\":{}}}", iSeq, vAim.y, iHeld));
+		}
+	}
+
+	fClose();
+	*pSendPacket = true;
+}
+
 void CPacketBuffer::SyncClientToHistory()
 {
 	if (!m_bHistoryDirty)
@@ -1387,7 +1479,7 @@ void CPacketBuffer::RunSwingRoll(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendP
 	*pSendPacket = RollingShouldSend();
 }
 
-bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, int& iSwingOffset) const
+bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, int& iSwingOffset)
 {
 	iSwingOffset = 0;
 	// Why the buffered swing was refused, at most once per 8 ticks while the buffered
@@ -1444,68 +1536,34 @@ bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 	// also has an active window but is not the melee buffer, so the ordinary path must
 	// be used then - gating on IsRollingActive() made swing prediction take the ring
 	// branch during rolls it did not own, and fail.
-	if (m_bSwingRoll)
+	// The melee hold owns the window (no peek machine involved). Prime it here; a stamp is
+	// only allowed once the window is deep enough to hold the whole windup.
+	if (!m_bMeleeHold)
 	{
-		// One convention: press + resolve-commands lands the smack on the newest command
-		// we send. If the ring cannot retain that far back, the stamp clamps to its oldest
-		// retained command and the hit resolves one command into the next packet (~15ms).
-		if (m_iRollingDepth < 3)
-			return fReject("depth");
-		iSwingOffset = MeleeTiming::ClampStampOffset(iSwingOffset, m_iRollingDepth);
-		if (!iSwingOffset || m_tRollingWindow.Size() <= size_t(iSwingOffset))
-			return fReject("size");
-
-		const int iNowCmd = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
-		const int iInjectCmd = iNowCmd - iSwingOffset;
-		if (iInjectCmd < m_tRollingWindow.At(0)->sequence)
-			return fReject("floor");
-
-		const float flPastCurTime = TICKS_TO_TIME(pLocal->m_nTickBase() - iSwingOffset);
-		if (pWeapon->m_flNextPrimaryAttack() > flPastCurTime)
-			return fReject("cooldown");
-
-		for (std::size_t i = 0; i < m_tRollingWindow.Size(); i++)
-		{
-			const auto* pEntry = m_tRollingWindow.At(i);
-			if (pEntry && (pEntry->original.buttons & IN_ATTACK))
-				return fReject("attack_held");
-		}
-
-		if (!Get(iInjectCmd))
-			return fReject("no_cmd");
-		return true;
+		PrimeMeleeHold(iSwingOffset + 1);
+		return fReject("priming");
 	}
-
-	if (!BufferedSwingFitsFor(F::Ticks.m_iMaxUsrCmdProcessTicks, I::ClientState->chokedcommands, m_iChokedRun, iSwingOffset))
-		return false;
+	if (m_iMeleeHoldDepth < iSwingOffset + 1)
+		return fReject("depth");
 
 	const int iNowCmd = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
 	const int iInjectCmd = iNowCmd - iSwingOffset;
-	if (iInjectCmd < m_iRunStart)
-		return false;
+	if (iInjectCmd <= I::ClientState->lastoutgoingcommand)
+		return fReject("gone");
 
 	const float flPastCurTime = TICKS_TO_TIME(pLocal->m_nTickBase() - iSwingOffset);
 	if (pWeapon->m_flNextPrimaryAttack() > flPastCurTime)
-		return false;
-
-	for (int i = m_iRunStart; i < iNowCmd; i++)
-	{
-		if (const auto* pBuf = Get(i))
-		{
-			if (pBuf->iButtons & IN_ATTACK)
-				return false;
-		}
-	}
-
-	return Get(iInjectCmd) != nullptr;
+		return fReject("cooldown");
+	return true;
 }
 
 void CPacketBuffer::RequestMeleeSwing(int iInjectCommandNumber, const Vec3& vAimAngles)
 {
-	// Second gate behind CanMeleeBufferSwing: the ring is transport, and it will
-	// not carry a swing it is not allowed to carry.
+	// Second gate behind CanMeleeBufferSwing: the hold is transport, and it will not carry
+	// a swing it is not allowed to carry.
 	if (!MeleeTiming::SwingBufferAllowed())
 		return;
+	RequestMeleeHoldSwing(iInjectCommandNumber, vAimAngles);
 	m_iPendingSwingCmd = iInjectCommandNumber;
 	m_vPendingSwingAim = vAimAngles;
 	m_iBufferedSwingCmd = iInjectCommandNumber;
