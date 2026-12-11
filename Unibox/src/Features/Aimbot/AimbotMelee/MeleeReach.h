@@ -2,6 +2,8 @@
 #include "../../../SDK/SDK.h"
 #include "../../Ticks/Ticks.h"
 #include "../../Aimbot/AimbotMelee/CombatTelemetry.h"
+#include "../../PacketManip/PacketTiming.h"
+#include "MeleeTiming.h"
 
 // Theoretical melee reach, computed from the sequence we are actually able to run in
 // the CURRENT configuration and state - not a flat constant.
@@ -86,6 +88,19 @@ namespace MeleeReach
 		const bool bWarp = Vars::Aimbot::Melee::AutoWarp.Value || Vars::Aimbot::Melee::AutoTrickstab.Value;
 		if (bWarp)
 			t.m_flWarp = Travel(flSpeed0, flMaxSpeed, iTicks, bAir);
+
+		// Reverse causality acquires on its forecast horizon, independent of warp
+		// state: the primer needs the target in the list while predicted contact is
+		// still ResolveCommands..depth ticks out - up to a full hold window of travel
+		// beyond swing range. Without this the radius collapses to bare swing range
+		// whenever auto warp/trickstab are off, the target only enters the list
+		// already in reach, and the primer band is unreachable by construction.
+		const bool bRC = Vars::Fakelag::FakeLagBuffer.Value && Vars::Aimbot::Melee::ReverseCausality.Value;
+		if (bRC)
+		{
+			const int iHorizon = std::max({ iTicks, PacketTiming::MaxHeld() - 1, MeleeTiming::ResolveCommands(pWeapon) });
+			t.m_flWarp = std::max(t.m_flWarp, Travel(flSpeed0, flMaxSpeed, iHorizon, bAir));
+		}
 
 		// Charge reach is a switch AND a state: no shield, no meter or not grounded
 		// means the charge cannot be in this sequence at all.

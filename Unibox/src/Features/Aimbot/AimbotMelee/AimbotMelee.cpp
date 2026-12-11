@@ -2605,8 +2605,10 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 
 	// ── Reverse causality primer ────────────────────────────────────────────────
 	// Open the window on exactly the tick whose windup ends when the swing trace first
-	// connects - not when the target is merely near, and not permanently. Until this
-	// fires, nothing is held: RC is inert and the ordinary aimbot owns the swing.
+	// connects - not when the target is merely near, and not permanently. The ring
+	// then runs (commands held, server never sees them) until the standard aimbot
+	// swing check connects, and the press is written back into the held set so the
+	// smack finalizes on the newest command.
 	if (!m_iDoubletapTicks && Vars::Aimbot::General::AutoShoot.Value
 		&& MeleeTiming::SwingBufferAllowed() && !F::PacketBuffer.MeleeHoldActive())
 	{
@@ -2631,10 +2633,11 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				int iContact = -1;
 				if (!MeleeContactIn(pLocal, pWeapon, tTarget.m_pEntity, iDepth, &iContact))
 					continue;
-				// iContact < iLead means the target is already in reach (0) or the fill cannot
-				// complete in time: press normally, there is nothing to backdate into.
-				if (iContact < iLead)
-					continue;
+				// Any predicted contact inside the horizon arms the ring - including
+				// contact 0 (target acquired already in reach): the ordinary press is
+				// suppressed for players while RC is armed, so the stamp is the only
+				// press that can fire. A late arm just fills the window at closer
+				// range; it must never fall back to a normal swing.
 				if (F::PacketBuffer.PrimeMeleeHold(iDepth))
 					g_CombatTelemetry.LogEvent("MELEE_HOLD_PRIME", std::format(
 						"{{\"ent\":{},\"lead\":{},\"depth\":{},\"gap\":{:.1f},\"contact\":{}}}",
@@ -2647,11 +2650,9 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 
 	int iSwingOffset = 0;
 	bool bCanBuffer = false;
-	bool bStampWindowRan = false;
 	if (!m_iDoubletapTicks && Vars::Aimbot::General::AutoShoot.Value
 		&& (bCanBuffer = F::PacketBuffer.CanMeleeBufferSwing(pLocal, pWeapon, iSwingOffset)))
 	{
-		bStampWindowRan = true;
 		m_mRecordMap.clear(); m_mPaths.clear();
 		m_vEyePos = pLocal->GetShootPos();
 		m_flRange = pWeapon->GetSwingRange();
@@ -2804,13 +2805,15 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		const bool bKnifeHold = pWeapon->GetWeaponID() == TF_WEAPON_KNIFE && F::AutoTrickstab.ShouldSuppressPress();
 		if (Vars::Aimbot::General::AutoShoot.Value && bTrickstabAttackAllowed && bKnifeStabLegal && !bKnifeHold
 			&& pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack
-			// The RC stamp gets first refusal every tick (the block above returns when
-			// it fires). If it did not fire - window still filling, buffer gate refused,
-			// no stampable record - the ordinary press runs THIS tick and cancels the
-			// window, exactly like plain swing prediction. So RC's worst case is swing
-			// prediction, never a delayed press or a depth-release whiff.
-			&& (!F::PacketBuffer.MeleeHoldActive() || !bCanBuffer || bStampWindowRan
-				|| !I::ClientState || I::ClientState->chokedcommands < MeleeTiming::ResolveCommands(pWeapon))
+			// Reverse causality owns the trigger for players: while it is armed the
+			// ordinary press never fires - not while the window is open, and not
+			// before it. Letting the normal aimbot swing here would spend the windup
+			// in the present instead of stamping the press into the held set, where
+			// the server (which has never seen those commands) resolves the smack on
+			// the newest command right now. Anything that is not a player target
+			// keeps its ordinary press.
+			&& !F::PacketBuffer.MeleeHoldActive()
+			&& !(MeleeTiming::SwingBufferAllowed() && tTarget.m_iTargetType == TargetEnum::Player)
 			&& (Vars::Aimbot::General::AimType.Value != Vars::Aimbot::General::AimTypeEnum::LegitForBots
 				|| F::BotUtils.IsLegitAimReady(tTarget.m_pEntity->entindex())))
 		{
