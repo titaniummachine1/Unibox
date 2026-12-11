@@ -264,14 +264,14 @@ std::vector<int> CAimbotMelee::GetTimeMods()
 	return vTimeMods;
 }
 
-// One source of truth (MeleeTiming): the knife has no smack windup in this design, and
-// every other melee resolves through the dynamic smack-delay conversion. The old
-// SwingTicks override and the ceilf here are gone: two ways to compute the same number
-// is exactly what produced the off-by-one argument.
+// One source (MeleeTiming), two named horizons: sim = 13 (how far ahead we simulate),
+// resolve = 14 (the command the smack processes on). bVar selects which.
 static inline int GetSwingTime(CTFWeaponBase* pWeapon, bool bVar = true)
 {
-	(void)bVar;
-	return pWeapon->GetWeaponID() == TF_WEAPON_KNIFE ? 0 : MeleeTiming::SmackResolveCommands(pWeapon);
+	if (pWeapon->GetWeaponID() == TF_WEAPON_KNIFE)
+		return 0;
+	const auto tTiming = MeleeTiming::GetSwingTiming(pWeapon);
+	return bVar ? tTiming.m_iSimTicks : tTiming.m_iResolveTicks;
 }
 
 static bool SwingCancelsShieldCharge(CTFPlayer* pLocal)

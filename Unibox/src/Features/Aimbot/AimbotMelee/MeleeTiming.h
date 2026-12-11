@@ -60,6 +60,33 @@ namespace MeleeTiming
 		return iPressTick + SmackResolveCommands(pWeapon);
 	}
 
+	// Two named outputs of the same delay, which is what the reference calls
+	// GetSwingTime(w, true) / GetSwingTime(w, false):
+	//   m_iSimTicks     — rounded tick count, how far ahead we simulate        13
+	//   m_iResolveTicks — ceiling tick count, the attack horizon we validate   14
+	// They differ because a 0.2 s delay is 13.33 ticks: rounding down simulates 13, and
+	// the swing can still land on the 14th, so validation/aim must look one further.
+	// Collapsing them into one number is what stopped swing prediction from engaging.
+	struct SwingTiming_t
+	{
+		int m_iSimTicks = 1;
+		int m_iResolveTicks = 2;
+	};
+
+	inline SwingTiming_t GetSwingTiming(CTFWeaponBase* pWeapon)
+	{
+		SwingTiming_t t = {};
+		t.m_iSimTicks = SmackResolveCommands(pWeapon);
+		const float flDelay = SmackDelay(pWeapon);
+		if (flDelay <= 0.f || !I::GlobalVars || TICK_INTERVAL <= 0.f)
+		{
+			t.m_iResolveTicks = t.m_iSimTicks;
+			return t;
+		}
+		t.m_iResolveTicks = std::max(static_cast<int>(std::ceil(flDelay / TICK_INTERVAL)), 1);
+		return t;
+	}
+
 	// Ticks left until an in-flight swing resolves; 0 when nothing is pending. Use this
 	// instead of recomputing smack-remaining anywhere.
 	inline int RemainingTicks(CTFWeaponBase* pWeapon)
