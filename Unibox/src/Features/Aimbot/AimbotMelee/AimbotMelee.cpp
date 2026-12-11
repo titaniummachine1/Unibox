@@ -2454,9 +2454,10 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			// written into history.
 			const int iInjectCmd = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1 - iSwingOffset;
 			g_CombatTelemetry.LogEvent("REVERSE_CAUSALITY_STAMP", std::format(
-				"{{\"cmd\":{},\"now\":{},\"age\":{},\"ent\":{},\"yaw\":{:.2f}}}",
+				"{{\"cmd\":{},\"now\":{},\"age\":{},\"resolveCmd\":{},\"smackTicks\":{},\"ent\":{},\"yaw\":{:.2f}}}",
 				iInjectCmd, I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1,
-				iSwingOffset, tTarget.m_pEntity->entindex(), tTarget.m_vAngleTo.y));
+				iSwingOffset, iInjectCmd + iSmackTicks, iSmackTicks,
+				tTarget.m_pEntity->entindex(), tTarget.m_vAngleTo.y));
 			F::PacketBuffer.RequestMeleeSwing(iInjectCmd);
 			G::SendPacket = true;
 			return;
