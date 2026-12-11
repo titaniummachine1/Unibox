@@ -894,6 +894,31 @@ bool CPacketBuffer::PrepareRollingSend()
 		// carry the REAL movement: the ring exists to rewrite the ATTACK bit, never the
 		// movement. Every command keeps the movement it was recorded with, so the
 		// server sees the same path it would have seen anyway.
+		//
+		// The press itself has to be written HERE, on the way out: this branch used to
+		// carry no stamp at all, and ApplyPendingMeleeSwing was only reachable from the
+		// fake-peek Release() path, so a swing roll sent 14 unmodified commands (choke
+		// pinned at 14, MELEE_SWING_APPLIED never logged). PatchVerifiedCmd updates the
+		// verified command + CRC and resets prediction, so the client re-simulates the
+		// modified history instead of diverging from it.
+		if (m_iPendingSwingCmd > 0)
+		{
+			const int iInject = m_iPendingSwingCmd;
+			m_iPendingSwingCmd = 0;
+			const int iNowSeq = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
+			const int iFloor = m_tRollingWindow.Size() ? m_tRollingWindow.At(0)->sequence : 0;
+			if (iInject >= iFloor && iInject < iNowSeq)
+			{
+				if (!PatchVerifiedCmd(iInject, [](CUserCmd* pCmd) { pCmd->buttons |= IN_ATTACK; }))
+				{
+					m_bRollingSendPrepared = true;
+					CancelRollingSend();
+					return false;
+				}
+				g_CombatTelemetry.LogEvent("MELEE_SWING_APPLIED", std::format(
+					"{{\"cmd\":{},\"now\":{},\"age\":{}}}", iInject, iNowSeq, iNowSeq - iInject));
+			}
+		}
 	}
 	else if (!m_tRollingBatch.commit)
 	{
