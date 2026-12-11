@@ -1210,7 +1210,7 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 
 	// Fallback only: if a shift can already land the smack (doubletap / auto warp with
 	// enough bank), the ring must not add latency on top of an instant hit.
-	const int iSmackTicks = std::max(int(ceilf(pWeapon->GetSmackDelay() / TICK_INTERVAL)), 1);
+	const int iSmackTicks = std::max(TIME_TO_TICKS(pWeapon->GetSmackDelay()), 1);
 	if ((Vars::Doubletap::Doubletap.Value || Vars::Aimbot::Melee::AutoWarp.Value
 		|| Vars::Aimbot::Melee::AutoTrickstab.Value)
 		&& F::Ticks.m_iShiftedTicks >= iSmackTicks && F::Ticks.m_iShiftedTicks > 0)
@@ -1225,12 +1225,9 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 		|| pNetChan->m_nOutSequenceNr != I::ClientState->lastoutgoingcommand + 1)
 		return;
 
-	// If the window cannot hold the press far enough back, the ring can never produce a
-	// swing: CanMeleeBufferSwing requires iSwingOffset <= depth. Priming anyway only
-	// bought lag with no hit (telemetry: smack 14 -> offset 15 vs depth 14, so nothing
-	// ever engaged and every prime was pure delay). Refuse instead.
-	const int iSwingOffset = iSmackTicks + 1;
-	if (iSwingOffset > NewCommandChokeLimitFor(F::Ticks.m_iMaxUsrCmdProcessTicks))
+	// The stamp lands on the oldest retained command, so the ring only needs to exist with
+	// at least a couple of slots; the offset itself is clamped in CanMeleeBufferSwing.
+	if (NewCommandChokeLimitFor(F::Ticks.m_iMaxUsrCmdProcessTicks) < 3)
 		return;
 
 	// The ring only needs to be deep enough to hold the smack delay it is buying. Using
@@ -1295,7 +1292,10 @@ bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 	if (flSmackDelay <= 0.f)
 		return false;
 
-	const int iSmackTicks = std::max(int(ceilf(flSmackDelay / TICK_INTERVAL)), 1);
+	// Rounded, not ceil: at 0.2s that is 13 commands, which is what both the engine's
+	// per-command curtime advance and in-game measurement give. ceil() said 14 and made
+	// the stamp one tick deeper than the smack actually needs.
+	const int iSmackTicks = std::max(TIME_TO_TICKS(flSmackDelay), 1);
 	iSwingOffset = iSmackTicks + 1;
 
 	// Ring present FOR THIS FEATURE: it is the buffer, so the fit test and the floor
@@ -1305,7 +1305,15 @@ bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 	// branch during rolls it did not own, and fail.
 	if (m_bSwingRoll)
 	{
-		if (iSwingOffset > m_iRollingDepth || m_tRollingWindow.Size() <= size_t(iSwingOffset))
+		// A 0.2s smack delay wants the press 14 ticks back, but the ring can only retain
+		// 13 (server packet limit 15 minus the current command). Stamp on the oldest
+		// retained command instead of refusing: the warmup then covers 13 of the 14
+		// ticks and the smack resolves one command into the next packet - ~15ms, still
+		// "now" in any practical sense, and it actually engages.
+		if (m_iRollingDepth < 3)
+			return false;
+		iSwingOffset = std::min(iSwingOffset, m_iRollingDepth - 1);
+		if (m_tRollingWindow.Size() <= size_t(iSwingOffset))
 			return false;
 
 		const int iNowCmd = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
