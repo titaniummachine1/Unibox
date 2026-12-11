@@ -2465,7 +2465,15 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			const auto* pStored = F::PacketBuffer.Get(iInjectCmd);
 			if (pStored)
 				iStampSmackTick = MeleeTiming::ResolveTick(pWeapon, pStored->iTickCount);
-			g_CombatTelemetry.LogEvent("REVERSE_CAUSALITY_STAMP", std::format(
+			// Buffered swing: the press lands in a command the server never saw. Arm the
+		// capture here too, before the stamp is logged, so the whole roll is in-session
+		// even if the swing never lands (that is the case worth diagnosing).
+		g_CombatTelemetry.Trigger("MELEE_STAMP", std::format(
+			"{{\"cmd\":{},\"now\":{},\"age\":{},\"ent\":{},\"sim\":{},\"resolve\":{},\"choke\":{}}}",
+			iInjectCmd, I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1,
+			iSwingOffset, tTarget.m_pEntity->entindex(), m_iSimulatedTicks, m_iSwingTicks,
+			I::ClientState->chokedcommands));
+		g_CombatTelemetry.LogEvent("REVERSE_CAUSALITY_STAMP", std::format(
 				"{{\"cmd\":{},\"now\":{},\"age\":{},\"pressTick\":{},\"smackTick\":{},\"resolveCmd\":{},\"smackTicks\":{},\"ent\":{},\"yaw\":{:.2f}}}",
 				iInjectCmd, I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1,
 				iSwingOffset, pStored ? pStored->iTickCount : 0, iStampSmackTick,
@@ -2540,9 +2548,18 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			&& (Vars::Aimbot::General::AimType.Value != Vars::Aimbot::General::AimTypeEnum::LegitForBots
 				|| F::BotUtils.IsLegitAimReady(tTarget.m_pEntity->entindex())))
 		{
-			pCmd->buttons |= IN_ATTACK;
-			m_bAimbotSwing = true;
-			bPressedSwing = true;
+			// Arm a capture session on the press itself, not only on a successful commit:
+		// a broken swing must still leave the 66 pre-ticks and 66 post-ticks with all
+		// per-tick state (view angle, choke, shift, smack time) for diagnosis.
+		// A fresh press is exactly when m_flSmackTime < 0, so this fires once per swing.
+		g_CombatTelemetry.Trigger("MELEE_PRESS", std::format(
+			"{{\"cmd\":{},\"tick\":{},\"ent\":{},\"sim\":{},\"resolve\":{},\"range\":{:.1f},\"choke\":{},\"shift\":{}}}",
+			pCmd->command_number, I::GlobalVars->tickcount, tTarget.m_pEntity->entindex(),
+			m_iSimulatedTicks, m_iSwingTicks, m_flRange,
+			I::ClientState ? I::ClientState->chokedcommands : 0, F::Ticks.m_iShiftedTicks));
+		pCmd->buttons |= IN_ATTACK;
+		m_bAimbotSwing = true;
+		bPressedSwing = true;
 			F::AutoTrickstab.NotePressed();
 			m_flPressRange = m_flRange;
 			G::AimTarget = { tTarget.m_pEntity->entindex(), I::GlobalVars->tickcount, 0 };
