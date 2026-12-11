@@ -2446,20 +2446,17 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			G::AimTarget = { tTarget.m_pEntity->entindex(), I::GlobalVars->tickcount, 0 };
 			G::AimPoint = { tTarget.m_vPos, I::GlobalVars->tickcount };
 			DrawVisuals(pLocal, pWeapon, pCmd, tTarget, m_mPaths);
-			// Reverse causality: the hit is proven first (CanHit above, lag-comp resolved),
-			// then the swing is written into the command the server never saw. That command
-			// gets the SAME proven aim, so the server resolves the swing at an angle that
-			// hits - a historical angle would be a different, unproven shot.
+			// Reverse causality: the hit is proven first (CanHit, lag-comp resolved), then the
+			// swing is written into the command the server never saw, so the warmup happens
+			// inside the blind window and the smack resolves at the newest command - where
+			// the aim IS the proven one. The aim is therefore NOT retroactive: melee resolves
+			// at smack time, so the current aim is the one that matters. Only the button is
+			// written into history.
 			const int iInjectCmd = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1 - iSwingOffset;
-			const Vec3 vProvenAim = tTarget.m_vAngleTo;
-			F::PacketBuffer.StageRingEditExact(iInjectCmd, [vProvenAim](CUserCmd& tCmd)
-			{
-				tCmd.viewangles = vProvenAim;
-			});
 			g_CombatTelemetry.LogEvent("REVERSE_CAUSALITY_STAMP", std::format(
 				"{{\"cmd\":{},\"now\":{},\"age\":{},\"ent\":{},\"yaw\":{:.2f}}}",
 				iInjectCmd, I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1,
-				iSwingOffset, tTarget.m_pEntity->entindex(), vProvenAim.y));
+				iSwingOffset, tTarget.m_pEntity->entindex(), tTarget.m_vAngleTo.y));
 			F::PacketBuffer.RequestMeleeSwing(iInjectCmd);
 			G::SendPacket = true;
 			return;
