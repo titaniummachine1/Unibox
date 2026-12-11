@@ -434,6 +434,35 @@ bool MeleeHoldReleasedThisTick()
 		&& I::GlobalVars->tickcount == s_iMeleeReleaseTick;
 }
 
+// The released window, remembered so the tickbase-fix machinery can leave it alone.
+// A melee hold is pure fakelag: it delays sending, it does NOT shift ticks. But dumping
+// the whole choke at once disturbs the send-clock / server-ack offset estimate, so the
+// FIRST command after the batch gets an ArrivalTick far ahead of the client tickbase and
+// AdjustTickbase "corrects" m_nTickBase forward by ~the batch size - a real position warp.
+// Exempt the hold, the batch, and the disturbed settling window after it.
+static int s_iMeleeBatchFirst = -1;
+static int s_iMeleeBatchLast = -1;
+static int s_iMeleeBatchDepth = 0;
+static int s_iMeleeBatchTick = -1;
+void NoteMeleeBatch(int iFirst, int iLast, int iDepth)
+{
+	s_iMeleeBatchFirst = iFirst;
+	s_iMeleeBatchLast = iLast;
+	s_iMeleeBatchDepth = iDepth;
+	s_iMeleeBatchTick = I::GlobalVars ? I::GlobalVars->tickcount : -1;
+}
+bool MeleeHoldTickbaseExempt(int iCommand)
+{
+	if (F::PacketBuffer.MeleeHoldActive())
+		return true;
+	if (s_iMeleeBatchTick < 0 || !I::GlobalVars)
+		return false;
+	const int iSettle = s_iMeleeBatchDepth + 6;
+	if (I::GlobalVars->tickcount - s_iMeleeBatchTick > iSettle)
+		return false;   // the offset estimate has re-stabilised; normal correction resumes
+	return iCommand >= s_iMeleeBatchFirst && iCommand <= s_iMeleeBatchLast + iSettle;
+}
+
 bool CPacketBuffer::PrimeMeleeHold(int iNeed)
 {
 	if (m_bMeleeHold)

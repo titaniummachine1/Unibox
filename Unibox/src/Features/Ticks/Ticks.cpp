@@ -13,6 +13,8 @@
 
 // Defined in PacketBuffer.cpp. True on the tick the melee hold released its window.
 bool MeleeHoldReleasedThisTick();
+void NoteMeleeBatch(int iFirst, int iLast, int iDepth);
+bool MeleeHoldTickbaseExempt(int iCommand);
 #include "../Createmove/Createmove.h"
 #include "../ImGui/IndicatorPanel.h"
 #include "../Misc/Misc.h"
@@ -210,6 +212,12 @@ bool CTicks::AdjustTickbase(CTFPlayer* pPlayer, int iCommand)
 	if (iCommand < 0)
 		return false;
 
+	// A melee hold is pure fakelag, not a tick shift. Its batch dump disturbs the
+	// server-ack offset estimate, so correcting the tickbase here would warp the local
+	// player forward by ~the batch size. Leave the hold / batch / settling window alone.
+	if (MeleeHoldTickbaseExempt(iCommand))
+		return false;
+
 	auto& tFix = m_aFixes[iCommand % MULTIPLAYER_BACKUP];
 	if (tFix.m_iCommand != iCommand || GroupStart(iCommand) < iCommand)
 		return false;
@@ -233,6 +241,10 @@ bool CTicks::AdjustTickbase(CTFPlayer* pPlayer, int iCommand)
 	const int iBefore = pPlayer->m_nTickBase();
 	const int iAfter = tGroup.AdjustedTick(iBefore);
 	pPlayer->m_nTickBase() = iAfter;
+	if (iAfter != iBefore)
+		g_CombatTelemetry.LogEvent("TICKBASE_ADJUST", std::format(
+			"{{\"cmd\":{},\"before\":{},\"after\":{},\"delta\":{},\"simTicks\":{},\"sent\":{}}}",
+			iCommand, iBefore, iAfter, iAfter - iBefore, tGroup.m_iSimulationTicks, tGroup.m_bSent ? 1 : 0));
 	return iAfter != iBefore;
 }
 
@@ -276,6 +288,8 @@ void CTicks::OnMoveSent(int iCommand, int iCommands)
 	// player. Skip the fix machinery for this batch entirely.
 	const bool bMeleeBatch = MeleeHoldReleasedThisTick();
 	const bool bChanged = bMeleeBatch ? false : RecordFix(iFirst, iCommands);
+	if (bMeleeBatch)
+		NoteMeleeBatch(iFirst, iCommand, iCommands);
 	auto& tSent = m_aFixes[iFirst % MULTIPLAYER_BACKUP];
 	if (tSent.m_iCommand == iFirst)
 		tSent.m_bSent = true;
