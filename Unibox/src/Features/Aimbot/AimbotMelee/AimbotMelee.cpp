@@ -2646,9 +2646,12 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 	}
 
 	int iSwingOffset = 0;
+	bool bCanBuffer = false;
+	bool bStampWindowRan = false;
 	if (!m_iDoubletapTicks && Vars::Aimbot::General::AutoShoot.Value
-		&& F::PacketBuffer.CanMeleeBufferSwing(pLocal, pWeapon, iSwingOffset))
+		&& (bCanBuffer = F::PacketBuffer.CanMeleeBufferSwing(pLocal, pWeapon, iSwingOffset)))
 	{
+		bStampWindowRan = true;
 		m_mRecordMap.clear(); m_mPaths.clear();
 		m_vEyePos = pLocal->GetShootPos();
 		m_flRange = pWeapon->GetSwingRange();
@@ -2801,16 +2804,13 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		const bool bKnifeHold = pWeapon->GetWeaponID() == TF_WEAPON_KNIFE && F::AutoTrickstab.ShouldSuppressPress();
 		if (Vars::Aimbot::General::AutoShoot.Value && bTrickstabAttackAllowed && bKnifeStabLegal && !bKnifeHold
 			&& pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack
-			// While the reverse-causality window is open it owns the trigger. The window only opens
-			// when contact is predicted inside its own depth, so "already hittable now" never
-			// has a window (iContact == 0 refuses to arm); an open window therefore means the
-			// next hit is imminent and waiting for the stamp is strictly better than a fresh
-			// windup. When no window is open this is false and the ordinary press runs.
-			&& !F::PacketBuffer.MeleeHoldActive()
-			// The trigger belongs to the reverse-causality window only while that window
-			// can actually stamp (full depth + an eligible backdated slot). While it is
-			// still filling, an ordinary press wins outright and the window gets out of
-			// its way, so nothing sits on a swing the player could already throw.
+			// The RC stamp gets first refusal every tick (the block above returns when
+			// it fires). If it did not fire - window still filling, buffer gate refused,
+			// no stampable record - the ordinary press runs THIS tick and cancels the
+			// window, exactly like plain swing prediction. So RC's worst case is swing
+			// prediction, never a delayed press or a depth-release whiff.
+			&& (!F::PacketBuffer.MeleeHoldActive() || !bCanBuffer || bStampWindowRan
+				|| !I::ClientState || I::ClientState->chokedcommands < MeleeTiming::ResolveCommands(pWeapon))
 			&& (Vars::Aimbot::General::AimType.Value != Vars::Aimbot::General::AimTypeEnum::LegitForBots
 				|| F::BotUtils.IsLegitAimReady(tTarget.m_pEntity->entindex())))
 		{

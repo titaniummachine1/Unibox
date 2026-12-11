@@ -115,13 +115,13 @@ namespace MeleeTiming
 		return Vars::Fakelag::FakeLagBuffer.Value && Vars::Aimbot::Melee::ReverseCausality.Value;
 	}
 
-	// TEMPORARY DEBUG SWITCH. True: the melee hold is armed on EVERY tick the stream is
-	// clean and a swing is legal, instead of only on the predicted-contact tick. The window
-	// then cycles permanently, so the stamp path can be exercised without the trace
-	// forecast being the thing under test. Flip to false to restore production behaviour.
-	// Forecast is NOT trusted yet (it armed too late in testing); while this is true the
-	// window runs continuously and RC is the only press the melee aimbot can make.
-	inline constexpr bool MeleeHoldAlways = true;
+	// Production: the hold is armed by the trace forecast (MeleeContactIn) on the tick
+	// whose windup ends at first contact, inside the [ResolveCommands, depth] band.
+	// A permanent window was only for exercising the stamp path during debugging; it
+	// also forced the 14-tick fill on every approach, which is what made the player
+	// walk into hug range before a stamp was even eligible. Forecast misses degrade
+	// to the ordinary press (see the fallback in AimbotMelee), never to a whiff.
+	inline constexpr bool MeleeHoldAlways = false;
 
 	// How far back the press may be stamped: the resolve command must still be inside
 	// the packet we are about to send, and the oldest retained command is the floor.
