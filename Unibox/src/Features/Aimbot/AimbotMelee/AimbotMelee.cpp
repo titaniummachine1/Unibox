@@ -339,13 +339,12 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	if (pWeapon->m_flSmackTime() > 0.f && F::Ticks.m_bDoubletap)
 		m_flRange = std::max(m_flRange, m_flPressRange);
 
-	// Reverse causality owns the swing. It writes the press into a command the server
-	// has not seen yet, so the smack resolves on the newest command with no forecast
-	// needed - the only limit is the swing delay itself. Simulating 13 ticks alongside
-	// it adds a SECOND opinion about the same hit, and the two disagree often enough to
-	// miss swings the buffered path would have landed. Prediction is therefore off while
-	// the buffered path is armed: one owner, no simulation.
-	if (MeleeTiming::SwingBufferAllowed())
+	// Reverse causality owns the swing ONLY when its window is actually armed. The toggle
+	// alone must not turn prediction off: with no window there is nothing to stamp into, so
+	// prediction stays on and the aimbot at least presses a windup ahead. Gating this on the
+	// toggle made the worst of both - no forecast and no backdate - which is exactly "it hits
+	// as if it was disabled, just later".
+	if (F::PacketBuffer.IsMeleeBufferArmed())
 	{
 		m_iSimulatedTicks = m_iSwingTicks = m_iDoubletapTicks = 0;
 		m_bShouldSwing = m_bSimulatedLocal = false;
