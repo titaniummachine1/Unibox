@@ -1133,19 +1133,24 @@ bool CPacketBuffer::MeleeBufferReachable(CTFPlayer* pLocal, CTFWeaponBase* pWeap
 	if (!pLocal || !pWeapon)
 		return false;
 
-	// Same straight-line model the reach prune uses, for BOTH players: over the
-	// sequence the local player closes with the engine's acceleration rule and the
-	// target closes at its own speed. A swing is possible when that closing distance
-	// brings the gap inside swing range before the sequence ends.
-	const int iSeq = MeleeReach::SequenceTicks();
+	// Same straight-line model the reach prune uses, for BOTH players, but over the
+	// window the buffer can actually repay - the smack delay it inserts - not the whole
+	// sequence. Holding for the full sequence meant the ring stayed primed the entire
+	// time you walked at an enemy (13 ticks of permanent choke = the movement that
+	// felt completely broken). The buffer only pays for itself if the hit becomes
+	// possible within the delay it adds, so that is the horizon it may look ahead.
+	float flSmackDelay = pWeapon->GetSmackDelay();
+	if (flSmackDelay <= 0.f)
+		return false;
+	const int iHorizon = std::clamp(int(ceilf(flSmackDelay / TICK_INTERVAL)) + 1, 2, 6);
 	const float flMyTravel = MeleeReach::Travel(pLocal->m_vecVelocity().Length2D(),
-		SDK::MaxSpeed(pLocal), iSeq, !pLocal->m_hGroundEntity());
+		SDK::MaxSpeed(pLocal), iHorizon, !pLocal->m_hGroundEntity());
 
 	float flRange = SDK::AttribHookValue(pWeapon->GetSwingRange(), "melee_range_multiplier", pWeapon);
 	if (pLocal->m_flModelScale() > 1.f)
 		flRange *= pLocal->m_flModelScale();
 
-	const float flSeqTime = TICKS_TO_TIME(iSeq);
+	const float flSeqTime = TICKS_TO_TIME(iHorizon);
 	const Vec3 vEye = pLocal->GetShootPos();
 	for (auto pEntity : H::Entities.GetGroup(EntityEnum::PlayerEnemy))
 	{
@@ -1203,7 +1208,11 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 		|| pNetChan->m_nOutSequenceNr != I::ClientState->lastoutgoingcommand + 1)
 		return;
 
-	const std::size_t iDepth = static_cast<std::size_t>(NewCommandChokeLimitFor(F::Ticks.m_iMaxUsrCmdProcessTicks));
+	// The ring only needs to be deep enough to hold the smack delay it is buying. Using
+	// the full 14-command window meant a permanent 13-tick lag while walking at
+	// someone; the delay the swing can repay is the depth that is worth paying.
+	const std::size_t iDepth = static_cast<std::size_t>(std::clamp(iSmackTicks + 1, 2,
+		NewCommandChokeLimitFor(F::Ticks.m_iMaxUsrCmdProcessTicks)));
 	if (!iDepth || !m_tRollingWindow.Begin(I::ClientState->lastoutgoingcommand, iDepth))
 		return;
 	m_bSwingRoll = true;
