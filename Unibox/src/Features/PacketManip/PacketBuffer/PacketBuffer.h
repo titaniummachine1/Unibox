@@ -59,6 +59,13 @@ private:
 	// this is pure history: the client predicts normally, the server sees the same
 	// movement, and only the attack flag differs.
 	bool m_bSwingRoll = false;
+	// Who owns the active rolling window. The peek's history rewrite (BuildShifted) is the
+	// peek's own capability, so it is granted by OWNERSHIP, not by "is it a swing roll?".
+	// Every consumer that starts a roll must name itself here; anything that forgets gets
+	// no rewrite at all instead of silently inheriting the peek's movement projection -
+	// which is exactly how a swing roll ended up rewriting 14 commands of real movement.
+	enum class ERollOwner { None, Peek, Swing };
+	ERollOwner m_eRollOwner = ERollOwner::None;
 	bool m_bRollingCommitPending = false;
 	bool m_bRollingDrainPending = false;
 	bool m_bSuppressBackupAfterCommit = false;

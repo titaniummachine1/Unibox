@@ -501,6 +501,7 @@ void CPacketBuffer::StartRolling(CTFPlayer* pLocal)
 	m_bRollingZoomPending = false;
 	m_iRollingScopeLead = 7;
 	m_bSwingRoll = false;
+	m_eRollOwner = ERollOwner::Peek;   // the ring's history rewrite is the peek's capability
 	// Capture the pre-command state once: the rewritten window is simulated from
 	// here, and CanStartRolling already guarantees the player is at the anchor and
 	// near-stationary, so this is the anchor state.
@@ -531,7 +532,7 @@ void CPacketBuffer::AbortRollingForWarp()
 	m_bPeekBudgetExhausted = false;
 	m_bPeekOwnsMovement = false;
 	m_iPeekMovementTicks = 0;
-	m_bSwingRoll = false;
+	m_bSwingRoll = false, m_eRollOwner = ERollOwner::None;
 	// The warp replays the path and rewinds it, so a pending peek commit or
 	// return has nothing left to do.
 	m_bPeekCommitted = false;
@@ -823,7 +824,7 @@ bool CPacketBuffer::PrepareRollingSend()
 	// are NOT touched: the live input is converted to a world direction using the
 	// current yaw, then re-projected into each slot's own yaw, so every slot walks
 	// the same world line while each command keeps its own aim angles.
-	if (bShiftPath && !m_bSwingRoll)
+	if (bShiftPath && m_eRollOwner == ERollOwner::Peek)
 	{
 		if (!m_tRollingWindow.BuildShifted(m_aRollingShifted.data(), iPatchCount - 1,
 			[this](const CUserCmd&, CUserCmd& tTo)
@@ -877,7 +878,7 @@ bool CPacketBuffer::PrepareRollingSend()
 	for (std::size_t i = 0; i < iPatchCount; ++i)
 	{
 		const int iSequence = m_tRollingBatch.firstSequence + static_cast<int>(i);
-		const CUserCmd tStaged = (bShiftPath && !m_bSwingRoll && i) ? m_aRollingShifted[i - 1].command : m_tRollingBatch.commands[i];
+		const CUserCmd tStaged = (bShiftPath && m_eRollOwner == ERollOwner::Peek && i) ? m_aRollingShifted[i - 1].command : m_tRollingBatch.commands[i];
 		if (!PatchVerifiedCmd(iSequence, [&](CUserCmd* pCmd) { *pCmd = tStaged; }))
 		{
 			// The whole range was validated above. Restore every original if
@@ -958,7 +959,7 @@ void CPacketBuffer::ConfirmRollingSend()
 	const bool bCommit = m_tRollingBatch.commit;
 	const bool bEndSession = m_tRollingBatch.endSession;
 	const bool bShiftPath = !bCommit && !bEndSession;
-	const std::size_t iShiftedCount = (bShiftPath && !m_bSwingRoll) ? m_iRollingPatchedCount - 1 : 0;
+	const std::size_t iShiftedCount = (bShiftPath && m_eRollOwner == ERollOwner::Peek) ? m_iRollingPatchedCount - 1 : 0;
 	if (!m_tRollingWindow.ConfirmSent(m_tRollingBatch))
 	{
 		CancelRollingSend();
@@ -981,7 +982,7 @@ void CPacketBuffer::ConfirmRollingSend()
 		{
 			// Nothing peek-shaped happened: no pose was faked, so nothing to warp back
 			// to and no backup to suppress.
-			m_bSwingRoll = false;
+			m_bSwingRoll = false, m_eRollOwner = ERollOwner::None;
 		}
 		else
 		{
@@ -993,7 +994,7 @@ void CPacketBuffer::ConfirmRollingSend()
 	{
 		m_bRollingCommitPending = m_bRollingDrainPending = false;
 		m_iRollingDepth = 0;
-		m_bSwingRoll = false;
+		m_bSwingRoll = false, m_eRollOwner = ERollOwner::None;
 		ClearRingEdits();
 	}
 }
@@ -1232,7 +1233,7 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 		fWhy("begin");
 		return;
 	}
-	m_bSwingRoll = true;
+	m_bSwingRoll = true, m_eRollOwner = ERollOwner::Swing;
 	m_iRollingDepth = static_cast<int>(iDepth);
 	m_bRollingSendPrepared = m_bRollingCommitPending = m_bRollingDrainPending = false;
 	m_bRollingForceSend = false;
@@ -1247,6 +1248,42 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 
 void CPacketBuffer::RunSwingRoll(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket)
 {
+	// Failsafe first: a roll that holds commands and never releases them freezes the
+	// connection - every packet stops, movement dies, and the game is unplayable until
+	// the DLL is unloaded. If the choke has been pinned at the window depth for longer
+	// than the window can legitimately hold, force the drain; if it is still pinned after
+	// that, drop the window entirely and hand the stream back to the client.
+	if (m_tRollingWindow.Active())
+	{
+		static int s_iPinned = 0;
+		const int iDepth = std::max(m_iRollingDepth, 1);
+		if (I::ClientState && I::ClientState->chokedcommands >= iDepth)
+			++s_iPinned;
+		else
+			s_iPinned = 0;
+
+		if (s_iPinned == iDepth + 8)
+		{
+			m_bRollingDrainPending = true;
+			m_bRollingForceSend = true;
+		}
+		if (s_iPinned > iDepth * 2 + 16)
+		{
+			s_iPinned = 0;
+			g_CombatTelemetry.LogEvent("MELEE_BUFFER_STALL_ABORT", std::format(
+				"{{\"depth\":{},\"choked\":{},\"lastOut\":{}}}", iDepth,
+				I::ClientState ? I::ClientState->chokedcommands : -1,
+				I::ClientState ? I::ClientState->lastoutgoingcommand : -1));
+			m_tRollingWindow = {};
+			m_iRollingDepth = 0;
+			m_bSwingRoll = false, m_eRollOwner = ERollOwner::None;
+			m_bRollingSendPrepared = m_bRollingCommitPending = m_bRollingDrainPending = false;
+			m_bRollingForceSend = false;
+			*pSendPacket = true;
+			return;
+		}
+	}
+
 	CTFWeaponBase* pWeapon = H::Entities.GetWeapon();
 	const bool bKeep = MeleeTiming::SwingBufferAllowed() && !F::AntiCheatCompatibility.Active()
 		&& pLocal && pLocal->IsAlive() && pWeapon && pWeapon->GetSlot() == SLOT_MELEE
@@ -1259,7 +1296,7 @@ void CPacketBuffer::RunSwingRoll(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendP
 		{
 			m_tRollingWindow.StopEmpty();
 			m_iRollingDepth = 0;
-			m_bSwingRoll = false;
+			m_bSwingRoll = false, m_eRollOwner = ERollOwner::None;
 			*pSendPacket = true;
 			return;
 		}
@@ -1475,7 +1512,7 @@ void CPacketBuffer::RunPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket
 			m_bPeekBudgetExhausted = m_bPeekOwnsMovement = false;
 			m_bPeekCommitted = m_bPeekReturning = m_bPeekRun = false;
 			m_iPeekMovementTicks = m_iPeekTicks = 0;
-			m_bSwingRoll = false;
+			m_bSwingRoll = false, m_eRollOwner = ERollOwner::None;
 			g_CombatTelemetry.LogEvent("BUFFER_DISALLOWED_ABORT", std::format(
 				"{{\"choked\":{},\"pending\":{}}}",
 				I::ClientState ? I::ClientState->chokedcommands : 0, RollingPendingCount()));
