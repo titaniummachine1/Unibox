@@ -1,6 +1,7 @@
 #include "AimbotMelee.h"
 #include "AutoTrickstab.h"
 #include "MeleeSwingTrace.h"
+#include "MeleeReach.h"
 #include "CombatTelemetry.h"
 #include "MeleePlanPolicy.h"
 #include "MeleePlanningCapture.h"
@@ -152,6 +153,12 @@ static inline std::vector<Target_t> GetTargets(CTFPlayer* pLocal, CTFWeaponBase*
 		for (auto pEntity : H::Entities.GetGroup(eGroup))
 		{
 			if (F::AimbotGlobal.ShouldIgnore(pEntity, pLocal, pWeapon))
+				continue;
+
+			// Theoretical melee reach sphere: if the closest point of his AABB is
+			// further than any sequence can ever cover, the model is not acquired at
+			// all - no record pass, no swing trace, no warp solve.
+			if (!MeleeReach::Within(pLocal, pWeapon, pEntity, vLocalPos))
 				continue;
 
 			float flFOVTo; Vec3 vPos, vAngleTo;
@@ -753,6 +760,15 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		const Vec3 vBodyClosest = m_vEyePos.Clamp(vBoxMins, vBoxMaxs);
 		const Vec3 vEpsilon = { 0.03125f, 0.03125f, 0.03125f };
 		const Vec3 vExpClosest = m_vEyePos.Clamp(vBoxMins - vSwingMaxs + vEpsilon, vBoxMaxs - vSwingMins - vEpsilon);
+		// Wall-blind reachability: the swing hull has to be able to touch this record
+		// inside the whole sequence a warp may simulate. Anything further is impossible
+		// for every plan, so it never earns a swing trace or a record pose swap.
+		{
+			const float flSeqReach = float(std::min(F::Ticks.m_iMaxUsrCmdProcessTicks, MAX_COMMANDS))
+				* SDK::MaxSpeed(pLocal) * TICK_INTERVAL;
+			if ((m_vEyePos - vExpClosest).Length() > flSeqReach + flRange + 2.f)
+				continue;
+		}
 
 		Vec3 vPoints[3] = { vBodyClosest, {}, {} };
 		int iPoints = 1;

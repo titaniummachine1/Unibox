@@ -1,4 +1,5 @@
 #include "AutoTrickstab.h"
+#include "MeleeReach.h"
 #include "MeleePreview.h"
 #include "AimbotMelee.h"
 #include "CombatTelemetry.h"
@@ -1170,6 +1171,10 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 			continue;
 		if (F::AimbotGlobal.ShouldIgnore(pEntity, pLocal, pWeapon))
 			continue;
+		// Same reach sphere as the melee aimbot: nothing beyond the theoretical
+		// maximum is a candidate, so the planner never simulates him.
+		if (!MeleeReach::Within(pLocal, pWeapon, pEnemy, pLocal->GetShootPos()))
+			continue;
 		vCands.push_back(pEnemy);
 	}
 	auto fnLogSearch = [&](const char* szReason)
@@ -1543,8 +1548,22 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 			// record through the warp; only our commands shift ticks.
 
 			const Vec3 vEyeInit = vMyPos + pLocal->m_vecViewOffset();
-			const Vec3 vLeadExpClosest = vEyeInit.Clamp(vLead + pTarget->m_vecMins() - vSwingMaxs, vLead + pTarget->m_vecMaxs() - vSwingMins);
-			if ((vEyeInit - vLeadExpClosest).Length() > flWarpReach + flRange + 2.f && (vMyPos - vLead).Length2D() > flMaxReach)
+			// Wall-blind reachability on the CLOSEST point of the swing-hull-expanded
+			// AABB. The budget is the whole sequence a warp may simulate (packet limit x
+			// max speed), not just the current bank, so a target that is walkable inside
+			// the sequence is never pruned - only positions no plan could ever touch are.
+			// Walls are deliberately ignored here: this decides who is worth simulating,
+			// and the path sim (which does collide) decides who is actually reachable.
+			const float flSeqReach = std::max(flWarpReach,
+				float(std::min(F::Ticks.m_iMaxUsrCmdProcessTicks, MAX_COMMANDS)) * SDK::MaxSpeed(pLocal) * TICK_INTERVAL);
+			const float flPruneReach = flSeqReach + flRange + 2.f;
+			const auto fnReachable = [&](const Vec3& vOrg) -> bool
+			{
+				const Vec3 vClosest = vEyeInit.Clamp(vOrg + pTarget->m_vecMins() - vSwingMaxs,
+					vOrg + pTarget->m_vecMaxs() - vSwingMins);
+				return (vEyeInit - vClosest).Length() <= flPruneReach;
+			};
+			if (!fnReachable(vLead))
 				continue;
 
 			struct RecWalk_t { Vec3 vPos, vEye; float flYaw, flDeltaYaw; };
@@ -1564,6 +1583,11 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 						continue;
 					const float flGhostBudget = 0.12f - float(iDrain) * TICK_INTERVAL;
 					if (flGhostBudget <= 0.02f || I::GlobalVars->curtime - pR->m_flSimTime > flGhostBudget)
+						continue;
+					// Backtrack/ghost ticks get the same wall-blind prune as the lead, on
+					// their own closest AABB point: a ghost that no sequence could reach
+					// never earns a simulation.
+					if (!fnReachable(pR->m_vOrigin))
 						continue;
 					const Vec3 vREye = pR->m_bHasAngles ? pR->m_vEyePos : (pR->m_vOrigin + pTarget->m_vecViewOffset());
 					const float flRYaw = pR->m_bHasAngles ? pR->m_vEyeAngles.y : flFoeYaw;
