@@ -1,5 +1,6 @@
 #include "PacketBuffer.h"
 
+#include "../PacketTiming.h"
 #include "../../Ticks/Ticks.h"
 #include "../../Aimbot/AimbotMelee/AutoTrickstab.h"
 #include "../../Aimbot/AimbotMelee/MeleeReach.h"
@@ -691,8 +692,9 @@ bool CPacketBuffer::RollingShouldSend() const
 	// prepares, patches and serialises the batch, there is no window in which a consumer
 	// could still modify a command that is about to reach the server. Deciding this in
 	// CreateMove would leave exactly that race for the last tick.
-	if (I::ClientState
-		&& I::ClientState->chokedcommands >= std::min(F::Ticks.m_iMaxUsrCmdProcessTicks, MAX_COMMANDS) - 1)
+	// PacketTiming owns the arithmetic (sv_maxusrcmdprocessticks, the server's time budget,
+	// and the engine's one-command headroom) so no caller keeps its own copy of it.
+	if (PacketTiming::MustRelease())
 		return true;
 	return m_bRollingForceSend || m_bRollingCommitPending || m_bRollingDrainPending
 		|| m_tRollingWindow.Size() >= static_cast<std::size_t>(m_iRollingDepth);
@@ -1205,21 +1207,9 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 
 	if (m_tRollingWindow.Active() || !pLocal || !pWeapon)
 		return;
-	// HARD DISABLED until the buffer-as-utility refactor lands. In practice the roll could
-	// still pin the connection (every packet held, opponent walking through you) and its
-	// teardown restored an anchor a swing roll never captured (teleport to 0,0,0, broken
-	// third-person model, crash). With no window there is nothing for reverse causality to
-	// stamp into, so it does nothing and the aimbot presses normally, like swing prediction.
-	// Re-enable from THIS one place after the refactor - not by re-adding conditions.
-	{
-		static bool s_bLogged = false;
-		if (!s_bLogged && MeleeTiming::SwingBufferAllowed())
-		{
-			s_bLogged = true;
-			g_CombatTelemetry.LogEvent("MELEE_BUFFER_DISABLED", "{\"reason\":\"pending_refactor\"}");
-		}
-	}
-	return;
+	// The roll is enabled: the hold is bounded by PacketTiming (release at the server's
+	// own limit), the release is forced by the stall failsafe, a swing roll never rewrites
+	// movement, and it stamps exactly one press.
 	// The toggle is checked HERE, not only in RunSwingRoll. Without it the ring still
 	// started and drained every tick with the feature off, and CanMeleeBufferSwing saw
 	// an active window and took its ring branch instead of the ordinary buffered-swing
@@ -1275,12 +1265,20 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 		return;
 	}
 
-	// The ring only needs to be deep enough to hold the smack delay it is buying. Using
-	// the full 14-command window meant a permanent 13-tick lag while walking at
-	// someone; the delay the swing can repay is the depth that is worth paying.
-	const std::size_t iDepth = static_cast<std::size_t>(std::clamp(iSmackTicks + 1, 2,
-		NewCommandChokeLimitFor(F::Ticks.m_iMaxUsrCmdProcessTicks)));
-	if (!iDepth || !m_tRollingWindow.Begin(I::ClientState->lastoutgoingcommand, iDepth))
+	// The ring is sized by what the swing NEEDS, not by what the window could hold. Holding is
+	// pure added latency (the commands are simply late to the server), so the only reason to
+	// hold is to place the press a windup into the past: SmackResolveCommands + 1 commands.
+	// The full capacity (PacketTiming::Capacity(), sv_maxusrcmdprocessticks - 1) is the
+	// ceiling, never the request - asking for it would buy nothing and delay everything.
+	const int iNeed = iSmackTicks + 1;
+	const int iDepthWanted = PacketTiming::DepthFor(iNeed);
+	if (iDepthWanted < 2)
+	{
+		fWhy("depth");
+		return;
+	}
+	const std::size_t iDepth = static_cast<std::size_t>(iDepthWanted);
+	if (!m_tRollingWindow.Begin(I::ClientState->lastoutgoingcommand, iDepth))
 	{
 		fWhy("begin");
 		return;
@@ -1294,8 +1292,9 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 	m_iPeekMovementTicks = 0;
 	m_bSnapValid = false;
 	g_CombatTelemetry.LogEvent("MELEE_BUFFER_ROLL_START", std::format(
-		"{{\"seq\":{},\"depth\":{},\"smack\":{}}}",
-		I::ClientState->lastoutgoingcommand + 1, m_iRollingDepth, iSmackTicks));
+		"{{\"seq\":{},\"need\":{},\"depth\":{},\"cap\":{},\"smack\":{}}}",
+		I::ClientState->lastoutgoingcommand + 1, iNeed, m_iRollingDepth,
+		PacketTiming::Capacity(), iSmackTicks));
 }
 
 void CPacketBuffer::RunSwingRoll(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket)
