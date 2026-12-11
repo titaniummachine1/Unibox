@@ -128,4 +128,18 @@ void CFakeLag::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 	}
 
 	G::SendPacket = false;
+	if (!g_CombatTelemetry.IsCapturing())
+	{
+		static int s_iLastLog = -1000;
+		const int iTick = I::GlobalVars ? I::GlobalVars->tickcount : 0;
+		if (iTick - s_iLastLog >= 8)
+		{
+			s_iLastLog = iTick;
+			g_CombatTelemetry.LogEvent("FAKELAG_CHOKE", std::format(
+				"{{\"goal\":{},\"preserve\":{},\"unduck\":{},\"lag\":{},\"choke\":{},\"shift\":{},\"goalShift\":{},\"dt\":{},\"warp\":{},\"cmd\":{}}}",
+				m_iGoal, m_bPreservingBlast ? 1 : 0, m_bUnducking ? 1 : 0, Vars::Fakelag::Fakelag.Value,
+				I::ClientState->chokedcommands, F::Ticks.m_iShiftedTicks, F::Ticks.m_iShiftedGoal,
+				F::Ticks.m_bDoubletap ? 1 : 0, F::Ticks.m_bWarp ? 1 : 0, pCmd->command_number));
+		}
+	}
 }

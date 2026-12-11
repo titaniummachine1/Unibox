@@ -3,6 +3,7 @@
 #include "../Visuals/FakeAngle/FakeAngle.h"
 #include "../Ticks/Ticks.h"
 #include "../Misc/Misc.h"
+#include "../Aimbot/AimbotMelee/CombatTelemetry.h"
 #include "PacketBuffer/PacketBuffer.h"
 
 static inline bool AntiAimCheck(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
@@ -31,7 +32,30 @@ void CPacketManip::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 
 	G::SendPacket = true;
 	F::FakeLag.Run(pLocal, pWeapon, pCmd);
-	if (AntiAimCheck(pLocal, pWeapon, pCmd))
+	const bool bFakeLag = !G::SendPacket;
+	const bool bAntiAim = AntiAimCheck(pLocal, pWeapon, pCmd);
+	if (bAntiAim)
 		G::SendPacket = false;
+	const bool bBeforePeek = G::SendPacket;
 	F::PacketBuffer.RunPeek(pLocal, pCmd, &G::SendPacket);
+	const bool bPeek = bBeforePeek && !G::SendPacket;
+
+	// Name the packet writer that is holding commands. The tickbase indicator
+	// shows shifted + choked, so "it jumps to 14" always means someone held
+	// packets; this records which one, unaided by any capture session.
+	if (!G::SendPacket && !g_CombatTelemetry.IsCapturing())
+	{
+		static int s_iLastHoldLog = -1000;
+		const int iTick = I::GlobalVars ? I::GlobalVars->tickcount : 0;
+		if (iTick - s_iLastHoldLog >= 8)
+		{
+			s_iLastHoldLog = iTick;
+			g_CombatTelemetry.LogEvent("PACKET_HOLD", std::format(
+				"{{\"fakelag\":{},\"antiaim\":{},\"peek\":{},\"lag\":{},\"choke\":{},\"shift\":{},\"goal\":{},\"dt\":{},\"warp\":{},\"recharge\":{},\"rolling\":{},\"cmd\":{}}}",
+				bFakeLag ? 1 : 0, bAntiAim ? 1 : 0, bPeek ? 1 : 0, Vars::Fakelag::Fakelag.Value,
+				I::ClientState->chokedcommands, F::Ticks.m_iShiftedTicks, F::Ticks.m_iShiftedGoal,
+				F::Ticks.m_bDoubletap ? 1 : 0, F::Ticks.m_bWarp ? 1 : 0, F::Ticks.m_bRecharge ? 1 : 0,
+				F::PacketBuffer.IsRollingActive() ? 1 : 0, pCmd->command_number));
+		}
+	}
 }

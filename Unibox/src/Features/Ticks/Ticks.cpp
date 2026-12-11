@@ -972,6 +972,24 @@ void CTicks::Move(float accumulated_extra_samples, bool bFinalTick)
 			&& I::ClientState->chokedcommands < std::min(m_iMaxUsrCmdProcessTicks, MAX_COMMANDS) - !CanSendMove(bFinalTick))
 			MoveFunc(accumulated_extra_samples, bFinalTick);
 	}
+
+	// Tickbase watcher: with doubletap/warp/fakelag all off nothing should ever
+	// bank more than one command. Log any burst state so the owner is named
+	// instead of guessed (always on, not gated on a capture session).
+	if (!g_CombatTelemetry.IsCapturing() && (m_iShiftedTicks >= 6 || m_bWarp || m_bDoubletap))
+	{
+		static int s_iLastBurstLog = -1000;
+		const int iTick = I::GlobalVars ? I::GlobalVars->tickcount : 0;
+		if (iTick - s_iLastBurstLog >= 8)
+		{
+			s_iLastBurstLog = iTick;
+			g_CombatTelemetry.LogEvent("SHIFT_BURST", std::format(
+				"{{\"shift\":{},\"goal\":{},\"shiftStart\":{},\"choke\":{},\"send\":{},\"dt\":{},\"warp\":{},\"recharge\":{},\"owner\":{},\"shifted\":{},\"max\":{},\"cmd\":{}}}",
+				m_iShiftedTicks, m_iShiftedGoal, m_iShiftStart, I::ClientState->chokedcommands,
+				G::SendPacket ? 1 : 0, m_bDoubletap ? 1 : 0, m_bWarp ? 1 : 0, m_bRecharge ? 1 : 0,
+				static_cast<int>(m_eWarpOwner), m_bShifted ? 1 : 0, m_iMaxUsrCmdProcessTicks, m_iSendTick));
+		}
+	}
 }
 
 void CTicks::MoveManage()
