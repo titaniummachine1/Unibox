@@ -59,6 +59,13 @@ private:
 	// this roll only delays the button, so the server sees the real path, just late.
 	bool m_bCloakRoll = false;
 	bool m_bCloakToInvisible = false;
+	// Melee swing buffer as a roll: the ring is held only while the 1-D reach test
+	// says the gap can be closed inside the sequence, and the ring itself is what
+	// makes the attack bit retroactive (ApplyPendingMeleeSwing stamps IN_ATTACK into
+	// an already-recorded command). Movement is never frozen or rewritten here, so
+	// this is pure history: the client predicts normally, the server sees the same
+	// movement, and only the attack flag differs.
+	bool m_bSwingRoll = false;
 	bool m_bRollingCommitPending = false;
 	bool m_bRollingDrainPending = false;
 	bool m_bSuppressBackupAfterCommit = false;
@@ -83,6 +90,9 @@ private:
 	bool CanStartCloakRolling(CTFPlayer* pLocal, const CUserCmd* pCmd) const;
 	void StartCloakRolling(CTFPlayer* pLocal, CUserCmd* pCmd);
 	void RunCloakRoll(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket);
+	bool MeleeBufferReachable(CTFPlayer* pLocal, CTFWeaponBase* pWeapon) const;
+	void StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon);
+	void RunSwingRoll(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket);
 	void CancelRollingSend();
 
 public:

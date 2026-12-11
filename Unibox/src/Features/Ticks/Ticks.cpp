@@ -293,9 +293,14 @@ void CTicks::Recharge(CTFPlayer* pLocal)
 				|| F::PacketBuffer.ShouldWarpBack()) && !F::AntiCheatCompatibility.Active());
 		if (!bConsumer)
 		{
+			// Keep the counter itself at zero as well. It increments unconditionally in
+			// MoveFunc, so leaving it alone made the bank bar fill to max and look like
+			// a charge that was being accumulated for nothing - and anything read from
+			// it later (dt, warp, melee) would have found a full bank waiting.
 			m_bRecharge = m_bRechargeQueue = false;
 			m_iDeficit = 0;
-			m_iShiftedGoal = m_iShiftedTicks;
+			m_iShiftedTicks = m_iShiftedGoal = 0;
+			m_bShifted = false;
 			return;
 		}
 	}

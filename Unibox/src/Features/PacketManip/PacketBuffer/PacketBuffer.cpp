@@ -2,6 +2,7 @@
 
 #include "../../Ticks/Ticks.h"
 #include "../../Aimbot/AimbotMelee/AutoTrickstab.h"
+#include "../../Aimbot/AimbotMelee/MeleeReach.h"
 #include "../../AntiCheatCompatibility/AntiCheatCompatibility.h"
 #include "../../Aimbot/AimbotMelee/CombatTelemetry.h"
 #include "../../Aimbot/AimbotHitscan/AimbotHitscan.h"
@@ -479,6 +480,7 @@ void CPacketBuffer::StartRolling(CTFPlayer* pLocal)
 	m_bRollingZoomPending = false;
 	m_iRollingScopeLead = 7;
 	m_bCloakRoll = m_bCloakToInvisible = false;
+	m_bSwingRoll = false;
 	// Capture the pre-command state once: the rewritten window is simulated from
 	// here, and CanStartRolling already guarantees the player is at the anchor and
 	// near-stationary, so this is the anchor state.
@@ -605,6 +607,7 @@ void CPacketBuffer::AbortRollingForWarp()
 	m_bPeekOwnsMovement = false;
 	m_iPeekMovementTicks = 0;
 	m_bCloakRoll = m_bCloakToInvisible = false;
+	m_bSwingRoll = false;
 	// The warp replays the path and rewinds it, so a pending peek commit or
 	// return has nothing left to do.
 	m_bPeekCommitted = false;
@@ -638,6 +641,11 @@ void CPacketBuffer::PrePrediction(CTFPlayer* pLocal, CUserCmd* pCmd)
 	// decided after the peek (which owns the same window when it is on).
 	if (!m_tRollingWindow.Active())
 		StartCloakRolling(pLocal, pCmd);
+	// Melee swing buffer: the ring is primed only when the 1-D reach test says the gap
+	// can close inside the sequence, and only as a fallback when no shift can already
+	// deliver an instant smack.
+	if (!m_tRollingWindow.Active())
+		StartSwingRoll(pLocal, H::Entities.GetWeapon());
 	// Only freeze on the tick a roll really started. The old mirror of the
 	// pre-start predicate also fired when StartRolling had refused (wrong
 	// weapon, channel busy), freezing movement that no roll owned.
@@ -889,6 +897,12 @@ bool CPacketBuffer::PrepareRollingSend()
 		// movement: neutralising it (as the peek does) would hold the server at the
 		// old spot and turn the release into a teleport.
 	}
+	else if (m_bSwingRoll)
+	{
+		// Same rule for the swing buffer: the ring exists to make the ATTACK bit
+		// retroactive, never the movement. Every command keeps the movement it was
+		// recorded with, so the server sees the same path it would have seen anyway.
+	}
 	else if (!m_tRollingBatch.commit)
 	{
 		// Aged speculative input, and every command in a drain, are converted
@@ -946,11 +960,12 @@ void CPacketBuffer::ConfirmRollingSend()
 	m_iChokedRun = static_cast<int>(m_tRollingWindow.Size());
 	if (bCommit)
 	{
-		if (m_bCloakRoll)
+		if (m_bCloakRoll || m_bSwingRoll)
 		{
 			// Nothing peek-shaped happened: no pose was faked, so nothing to warp back
 			// to and no backup to suppress.
 			m_bCloakRoll = m_bCloakToInvisible = false;
+			m_bSwingRoll = false;
 		}
 		else
 		{
@@ -963,6 +978,7 @@ void CPacketBuffer::ConfirmRollingSend()
 		m_bRollingCommitPending = m_bRollingDrainPending = false;
 		m_iRollingDepth = 0;
 		m_bCloakRoll = m_bCloakToInvisible = false;
+		m_bSwingRoll = false;
 	}
 }
 
@@ -1055,43 +1071,120 @@ bool CPacketBuffer::PeekWantsChoke(CTFPlayer* pLocal) const
 	return false;
 }
 
-bool CPacketBuffer::MeleeWantsChoke(CTFPlayer* pLocal, CTFWeaponBase* pWeapon) const
+// The reach test on its own, so the choke decision and the roll decision can never
+// disagree about whether the swing is physically possible.
+bool CPacketBuffer::MeleeBufferReachable(CTFPlayer* pLocal, CTFWeaponBase* pWeapon) const
 {
-	if (!Vars::Fakelag::MeleeSwingBuffer.Value || F::AntiCheatCompatibility.Active())
-		return false;
-	if (!pLocal || !pLocal->IsAlive() || !pWeapon || pWeapon->GetSlot() != SLOT_MELEE || pWeapon->GetWeaponID() == TF_WEAPON_KNIFE)
+	if (!pLocal || !pWeapon)
 		return false;
 
-	if (HasPendingMeleeSwing() || pWeapon->m_flSmackTime() > 0.f || G::Attacking == 1)
-		return false;
+	// Same straight-line model the reach prune uses, for BOTH players: over the
+	// sequence the local player closes with the engine's acceleration rule and the
+	// target closes at its own speed. A swing is possible when that closing distance
+	// brings the gap inside swing range before the sequence ends.
+	const int iSeq = MeleeReach::SequenceTicks();
+	const float flMyTravel = MeleeReach::Travel(pLocal->m_vecVelocity().Length2D(),
+		SDK::MaxSpeed(pLocal), iSeq, !pLocal->m_hGroundEntity());
 
-	// The earlier swing must be a new command in the eventual packet. Backups
-	// are normally run only to recover packet loss, not as extra swing history.
-	const int iCap = NewCommandChokeLimitFor(F::Ticks.m_iMaxUsrCmdProcessTicks);
-	if (m_iChokedRun >= iCap || I::ClientState->chokedcommands >= iCap)
-		return false;
-
-	// Hold the buffer ONLY when a swing could actually land inside its own delay.
-	// Choking whenever a melee weapon is out made the player look permanently laggy
-	// for a payoff that was geometrically impossible - the window only buys iCap
-	// ticks, so the target has to be reachable within that time, not merely on the
-	// map. This is the whole point of the buffer: latency the buffer cannot repay
-	// must never be paid.
 	float flRange = SDK::AttribHookValue(pWeapon->GetSwingRange(), "melee_range_multiplier", pWeapon);
 	if (pLocal->m_flModelScale() > 1.f)
 		flRange *= pLocal->m_flModelScale();
-	// A target closing at sprint speed still arrives inside the window.
-	const float flLead = 300.f * TICKS_TO_TIME(std::max(iCap, 1));
+
+	const float flSeqTime = TICKS_TO_TIME(iSeq);
 	const Vec3 vEye = pLocal->GetShootPos();
 	for (auto pEntity : H::Entities.GetGroup(EntityEnum::PlayerEnemy))
 	{
 		const auto pPlayer = pEntity->As<CTFPlayer>();
 		if (!pPlayer->IsAlive() || pPlayer->IsAGhost() || pPlayer->IsInvulnerable())
 			continue;
-		if (vEye.DistTo(pPlayer->GetCenter()) <= flRange + flLead)
+		const Vec3 vClosest = vEye.Clamp(pPlayer->m_vecOrigin() + pPlayer->m_vecMins(),
+			pPlayer->m_vecOrigin() + pPlayer->m_vecMaxs());
+		const float flGap = vEye.DistTo(vClosest);
+		const float flTheirTravel = pPlayer->m_vecVelocity().Length2D() * flSeqTime;
+		if (flGap <= flRange + flMyTravel + flTheirTravel)
 			return true;
 	}
 	return false;
+}
+
+bool CPacketBuffer::MeleeWantsChoke(CTFPlayer* pLocal, CTFWeaponBase* pWeapon) const
+{
+	// The swing buffer is a roll now (StartSwingRoll), not an ordinary choke: choking
+	// through fakelag delayed every command for a payoff the ring already provides
+	// without touching movement.
+	return false;
+}
+
+void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
+{
+	if (m_tRollingWindow.Active() || !pLocal || !pWeapon)
+		return;
+	if (F::AntiCheatCompatibility.Active() || !pLocal->IsAlive())
+		return;
+	if (pWeapon->GetSlot() != SLOT_MELEE || pWeapon->GetWeaponID() == TF_WEAPON_KNIFE)
+		return;
+	if (!MeleeBufferReachable(pLocal, pWeapon))
+		return;
+
+	// Fallback only: if a shift can already land the smack (doubletap / auto warp with
+	// enough bank), the ring must not add latency on top of an instant hit.
+	const int iSmackTicks = std::max(int(ceilf(pWeapon->GetSmackDelay() / TICK_INTERVAL)), 1);
+	if ((Vars::Doubletap::Doubletap.Value || Vars::Aimbot::Melee::AutoWarp.Value
+		|| Vars::Aimbot::Melee::AutoTrickstab.Value)
+		&& F::Ticks.m_iShiftedTicks >= iSmackTicks && F::Ticks.m_iShiftedTicks > 0)
+		return;
+
+	auto pNetChan = I::ClientState ? I::ClientState->m_NetChannel : nullptr;
+	const int iLimit = std::min(F::Ticks.m_iMaxUsrCmdProcessTicks, MAX_NEW_COMMANDS);
+	if (iLimit < 2 || !I::ClientState || I::ClientState->chokedcommands != 0
+		|| m_iChokedRun != 0 || F::Ticks.m_iShiftedTicks != F::Ticks.m_iShiftedGoal
+		|| F::Ticks.m_bWarp || F::Ticks.m_bDoubletap
+		|| !pNetChan || pNetChan->m_nChokedPackets != 0
+		|| pNetChan->m_nOutSequenceNr != I::ClientState->lastoutgoingcommand + 1)
+		return;
+
+	const std::size_t iDepth = static_cast<std::size_t>(NewCommandChokeLimitFor(F::Ticks.m_iMaxUsrCmdProcessTicks));
+	if (!iDepth || !m_tRollingWindow.Begin(I::ClientState->lastoutgoingcommand, iDepth))
+		return;
+	if (m_bSnapValid && !m_bPeekCommitted)
+		RestoreAnchorPose(pLocal);
+	m_bSwingRoll = true;
+	m_iRollingDepth = static_cast<int>(iDepth);
+	m_bRollingSendPrepared = m_bRollingCommitPending = m_bRollingDrainPending = false;
+	m_bRollingForceSend = false;
+	m_bRollingZoomPending = false;
+	m_iRollingScopeLead = 7;
+	m_iPeekMovementTicks = 0;
+	m_bSnapValid = false;
+	g_CombatTelemetry.LogEvent("MELEE_BUFFER_ROLL_START", std::format(
+		"{{\"seq\":{},\"depth\":{},\"smack\":{}}}",
+		I::ClientState->lastoutgoingcommand + 1, m_iRollingDepth, iSmackTicks));
+}
+
+void CPacketBuffer::RunSwingRoll(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket)
+{
+	CTFWeaponBase* pWeapon = H::Entities.GetWeapon();
+	const bool bKeep = Vars::Fakelag::MeleeSwingBuffer.Value && !F::AntiCheatCompatibility.Active()
+		&& pLocal && pLocal->IsAlive() && pWeapon && pWeapon->GetSlot() == SLOT_MELEE
+		&& pWeapon->GetWeaponID() != TF_WEAPON_KNIFE
+		&& (HasPendingMeleeSwing() || MeleeBufferReachable(pLocal, pWeapon));
+
+	if (!bKeep)
+	{
+		if (!m_tRollingWindow.Size())
+		{
+			m_tRollingWindow.StopEmpty();
+			m_iRollingDepth = 0;
+			m_bSwingRoll = false;
+			*pSendPacket = true;
+			return;
+		}
+		// Release what we hold. The pending attack (if any) is stamped by
+		// ApplyPendingMeleeSwing into the oldest command, which is what makes the
+		// swing retroactive instead of predicted.
+		m_bRollingDrainPending = true;
+	}
+	*pSendPacket = RollingShouldSend();
 }
 
 bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, int& iSwingOffset) const
@@ -1236,6 +1329,11 @@ void CPacketBuffer::RunPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket
 	if (m_bCloakRoll)
 	{
 		RunCloakRoll(pLocal, pCmd, pSendPacket);
+		return;
+	}
+	if (m_bSwingRoll)
+	{
+		RunSwingRoll(pLocal, pCmd, pSendPacket);
 		return;
 	}
 
