@@ -52,6 +52,23 @@ namespace MeleeTiming
 		return iPressCommand + SmackResolveCommands(pWeapon);
 	}
 
+	// Absolute tick on which a press at iPressTick resolves. This is THE tick: the aimbot
+	// aims for it, swing prediction runs to it, auto warp and auto trickstab press so
+	// that their smack lands on it. One function, so nothing can disagree.
+	inline int ResolveTick(CTFWeaponBase* pWeapon, int iPressTick)
+	{
+		return iPressTick + SmackResolveCommands(pWeapon);
+	}
+
+	// Ticks left until an in-flight swing resolves; 0 when nothing is pending. Use this
+	// instead of recomputing smack-remaining anywhere.
+	inline int RemainingTicks(CTFWeaponBase* pWeapon)
+	{
+		if (!pWeapon || !I::GlobalVars || pWeapon->m_flSmackTime() <= 0.f)
+			return 0;
+		return std::max(TIME_TO_TICKS(pWeapon->m_flSmackTime() - I::GlobalVars->curtime), 0);
+	}
+
 	// How far back the press may be stamped: the resolve command must still be inside
 	// the packet we are about to send, and the oldest retained command is the floor.
 	inline int ClampStampOffset(int iResolveCommands, int iRollingDepth)
