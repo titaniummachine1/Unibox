@@ -26,13 +26,16 @@ namespace MeleeTiming
 	}
 
 	// Commands between the press command and the command on which Smack() runs.
-	// Matches the reference implementation: ceil(delay / tick) — 14 at 0.2s.
+	// Same single conversion the reference uses (melee_aimbot.cpp:425):
+	//     swing_ticks = max(1, time_to_ticks(smack_delay))     → 13 at 0.2s
+	// It is both the prediction horizon and the stamp depth; the attack resolves on the
+	// 14th command counting the press tick itself, which is why 13 is the number.
 	inline int SmackResolveCommands(CTFWeaponBase* pWeapon)
 	{
 		const float flDelay = SmackDelay(pWeapon);
 		if (flDelay <= 0.f)
 			return 1;
-		return int(ceilf(flDelay / TICK_INTERVAL));
+		return std::max(TIME_TO_TICKS(flDelay), 1);
 	}
 
 	// How far ahead we simulate / how far back the press is stamped. The reference uses
