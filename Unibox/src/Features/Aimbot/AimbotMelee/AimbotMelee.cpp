@@ -2517,11 +2517,19 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		{
 			if (CanHit(tTarget, pLocal, pWeapon) != 1)
 				continue;
+			// Reverse causality only commits to a record the SERVER has. A forecast can be
+			// proven client-side and still be refused server-side, which is exactly how a
+			// buffered swing turns into a whiff. No real record, no hold.
+			if (!tTarget.m_bBacktrack || !tTarget.m_pRecord)
+				continue;
 
 			if (Vars::Aimbot::General::AimType.Value == Vars::Aimbot::General::AimTypeEnum::LegitForBots
 				&& !F::BotUtils.IsLegitAimReady(tTarget.m_pEntity->entindex()))
 				continue;
 
+			// The command's own view before any aim code touches it: the hold needs it to
+			// re-express the same world-space wish after it writes the proven aim.
+			const Vec3 vCmdAngles = pCmd->viewangles;
 			pCmd->buttons &= ~IN_ATTACK;
 			if (tTarget.m_bBacktrack && tTarget.m_pRecord)
 				PlantAttackTick(pCmd, tTarget.m_pRecord->m_flSimTime);
@@ -2547,7 +2555,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			// at smack time, so the current aim is the one that matters. Only the button is
 			// written into history.
 			const int iInjectCmd = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1 - iSwingOffset;
-			const int iStampSmackTicks = MeleeTiming::SmackResolveCommands(pWeapon);
+			const int iStampSmackTicks = MeleeTiming::ResolveCommands(pWeapon);
 			// Exact tick the smack processes: the stored command's own tick_count (not the
 			// command number) plus the resolve count. That is the tick the server's curtime
 			// passes m_flSmackTime on.
@@ -2569,7 +2577,10 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				iSwingOffset, pStored ? pStored->iTickCount : 0, iStampSmackTick,
 				iInjectCmd + iStampSmackTicks, iStampSmackTicks,
 				tTarget.m_pEntity->entindex(), tTarget.m_vAngleTo.y));
-			F::PacketBuffer.RequestMeleeSwing(iInjectCmd, tTarget.m_vAngleTo);
+			const int iStampTick = tTarget.m_pRecord
+				? TIME_TO_TICKS(tTarget.m_pRecord->m_flSimTime) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp())
+				: 0;
+			F::PacketBuffer.RequestMeleeSwing(iInjectCmd, tTarget.m_vAngleTo, iStampTick, vCmdAngles);
 			G::SendPacket = true;
 			return;
 		}
@@ -2641,16 +2652,14 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		const bool bKnifeHold = pWeapon->GetWeaponID() == TF_WEAPON_KNIFE && F::AutoTrickstab.ShouldSuppressPress();
 		if (Vars::Aimbot::General::AutoShoot.Value && bTrickstabAttackAllowed && bKnifeStabLegal && !bKnifeHold
 			&& pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack
-			// While the melee buffer is armed, the trigger belongs to it: the press is
-			// written into an unsent command so the smack resolves when the target is
-			// actually reachable. An ordinary press here starts the 13-tick windup first
-			// and then blocks the stamp (smack in flight), which is why reverse causality
-			// could never fire. Aim only; do not fire. Gone on the toggle, not on the live
-			// window, so the very first tick cannot pre-empt the hold.
-			&& !MeleeTiming::SwingBufferAllowed()
+			// The trigger belongs to the reverse-causality window only while that window
+			// can actually stamp (full depth + an eligible backdated slot). While it is
+			// still filling, an ordinary press wins outright and the window gets out of
+			// its way, so nothing sits on a swing the player could already throw.
 			&& (Vars::Aimbot::General::AimType.Value != Vars::Aimbot::General::AimTypeEnum::LegitForBots
 				|| F::BotUtils.IsLegitAimReady(tTarget.m_pEntity->entindex())))
 		{
+			F::PacketBuffer.CancelMeleeHold("press");
 			// Arm a capture session on the press itself, not only on a successful commit:
 		// a broken swing must still leave the 66 pre-ticks and 66 post-ticks with all
 		// per-tick state (view angle, choke, shift, smack time) for diagnosis.

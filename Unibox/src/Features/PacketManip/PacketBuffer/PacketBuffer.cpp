@@ -424,25 +424,47 @@ bool CPacketBuffer::PrimeMeleeHold(int iNeed)
 		return false;
 	if (!I::ClientState || I::ClientState->chokedcommands != 0)
 		return false;   // the stream must be clean to start a window
+	if (!I::GlobalVars)
+		return false;
+	// Buffering during cooldown or mid-smack buys nothing: those slots can never accept
+	// a valid IN_ATTACK, so filling them only adds latency to the swing that follows.
+	// The window may only open on a tick where a swing could legally start.
+	const auto pWeapon = H::Entities.GetWeapon();
+	if (!pWeapon || pWeapon->GetSlot() != SLOT_MELEE || pWeapon->GetWeaponID() == TF_WEAPON_KNIFE)
+		return false;
+	if (!G::CanPrimaryAttack || pWeapon->m_flSmackTime() > 0.f
+		|| pWeapon->m_flNextPrimaryAttack() > I::GlobalVars->curtime)
+		return false;
 	const int iDepth = PacketTiming::DepthFor(iNeed);
-	if (iDepth < 2)
+	// A window that cannot hold the whole windup cannot place the press where it belongs.
+	// Opening anyway would choke the stream for a stamp that is guaranteed to be refused.
+	if (iDepth < iNeed || iDepth < 2)
 		return false;
 	m_bMeleeHold = true;
 	m_iMeleeHoldDepth = iDepth;
 	m_iMeleeHoldStart = I::GlobalVars ? I::GlobalVars->tickcount : 0;
 	m_iMeleeEditSeq = 0;
 	m_vMeleeEditAim = {};
+	m_vMeleeEditOld = {};
+	m_iMeleeEditTick = 0;
+	for (auto& slot : m_aMeleeHoldSlots)
+		slot = {};
 	g_CombatTelemetry.LogEvent("MELEE_HOLD_OPEN", std::format(
 		"{{\"need\":{},\"depth\":{},\"cap\":{}}}", iNeed, iDepth, PacketTiming::Capacity()));
 	return true;
 }
 
-void CPacketBuffer::RequestMeleeHoldSwing(int iSequence, const Vec3& vAimAngles)
+void CPacketBuffer::RequestMeleeHoldSwing(int iSequence, const Vec3& vAimAngles, int iTickCount, const Vec3& vOriginalAngles)
 {
 	if (!m_bMeleeHold || iSequence <= 0)
 		return;
 	m_iMeleeEditSeq = iSequence;
 	m_vMeleeEditAim = vAimAngles;
+	m_vMeleeEditOld = vOriginalAngles;
+	m_iMeleeEditTick = iTickCount;
+	// Release in the same tick the stamp is placed: the hold exists to make ONE command
+	// editable, not to add latency. Held() >= 1 is always true, so the sender releases.
+	m_iMeleeHoldDepth = 1;
 }
 
 void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
@@ -456,6 +478,9 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 		m_iMeleeHoldDepth = 0;
 		m_iMeleeEditSeq = 0;
 		m_vMeleeEditAim = {};
+		m_vMeleeEditOld = {};
+		m_iMeleeEditTick = 0;
+		m_iPendingSwingCmd = 0;
 	};
 
 	// A window must never outlive its usefulness: toggles off, dead player, or held far
@@ -472,37 +497,123 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 		return;
 	}
 
+	// A press is NEVER held. If a swing is going out this tick (ours, or the user's own
+	// click) it has to leave on its own tick: holding it delays the windup by the whole
+	// window, which is pure latency, not reverse causality. This is also the under-
+	// buffered fallback - while the window is still filling, an ordinary press simply
+	// wins and the window gets out of its way.
+	if ((pCmd->buttons & IN_ATTACK) && m_iMeleeEditSeq <= 0)
+	{
+		fClose();
+		*pSendPacket = true;
+		g_CombatTelemetry.LogEvent("MELEE_HOLD_RELEASE", std::format(
+			"{{\"why\":\"press\",\"held\":{}}}", I::ClientState->chokedcommands));
+		return;
+	}
+
 	const int iHeld = I::ClientState->chokedcommands;
 	if (iHeld < m_iMeleeHoldDepth && iHeld < PacketTiming::MaxHeld())
 	{
+		// Record this command's attack eligibility while it is still the present tick.
+		// The press is written into a command this old later, so the only honest moment
+		// to ask "could we have swung here?" is now.
+		const auto pWeapon = H::Entities.GetWeapon();
+		auto& slot = m_aMeleeHoldSlots[pCmd->command_number % MELEE_HOLD_SLOTS];
+		slot.m_iSequence = pCmd->command_number;
+		slot.m_iWeapon = pWeapon ? pWeapon->entindex() : 0;
+		slot.m_bCanPrimary = pWeapon
+			&& pWeapon->GetSlot() == SLOT_MELEE && pWeapon->GetWeaponID() != TF_WEAPON_KNIFE
+			&& G::CanPrimaryAttack
+			&& pWeapon->m_flSmackTime() <= 0.f
+			&& pWeapon->m_flNextPrimaryAttack() <= I::GlobalVars->curtime;
 		*pSendPacket = false;   // hold this tick
 		return;
 	}
 
 	// Due: apply the staged press to the command the consumer asked for, re-simulate the
 	// client so it follows the patched history, then let the packet go.
-	if (m_iMeleeEditSeq > I::ClientState->lastoutgoingcommand
-		&& m_iMeleeEditSeq <= I::ClientState->lastoutgoingcommand + iHeld)
+	// Two different commands, two different jobs:
+	//   T - R (backdated)  -> the BUTTON only. PrimaryAttack on that command just sets
+	//                         m_flSmackTime = curtime + 0.2; it does not trace. Editing its
+	//                         viewangles does nothing for Smack() and only risks drift.
+	//   T (leaving now)    -> the AIM and the record tick_count. R commands later
+	//                         ItemPostFrame -> Smack -> DoSwingTrace runs lag compensation
+	//                         with THIS command's angles and tick (player_lagcompensation.cpp:385).
+	const int iResolveSeq = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
+	if (m_iMeleeEditSeq > 0)
 	{
 		const int iSeq = m_iMeleeEditSeq;
 		const Vec3 vAim = m_vMeleeEditAim;
-		if (PatchVerifiedCmd(iSeq, [vAim](CUserCmd* pCmd)
+		const Vec3 vOld = m_vMeleeEditOld;
+		if (PatchVerifiedCmd(iSeq, [](CUserCmd* pCmd) { pCmd->buttons |= IN_ATTACK; }))
 		{
-			const Vec3 vOld = pCmd->viewangles;
-			pCmd->buttons |= IN_ATTACK;
+			// The press is in history; exactly one consumer owns it, so the legacy
+			// pending-stamp path must not patch it a second time on release.
+			m_iPendingSwingCmd = 0;
+
+			pCmd->buttons &= ~IN_ATTACK;          // the press lives in the backdated slot only
 			pCmd->viewangles = vAim;
+			if (m_iMeleeEditTick > 0)
+				pCmd->tick_count = m_iMeleeEditTick;
+			// The original angles were captured BEFORE the consumer wrote its aim onto this
+			// command. Using pCmd's current value here would be aim->aim, and the wish
+			// direction would rotate with the aim - the player would walk at the target.
 			SDK::FixMovement(pCmd, vOld, pCmd->viewangles);
-		}))
-		{
+			G::PSilentAngles = true;
 			if (I::Prediction)
 				I::Prediction->m_nCommandsPredicted = 0;
 			g_CombatTelemetry.LogEvent("MELEE_HOLD_STAMP", std::format(
-				"{{\"cmd\":{},\"aimYaw\":{:.2f},\"held\":{}}}", iSeq, vAim.y, iHeld));
+				"{{\"cmd\":{},\"resolve\":{},\"aimYaw\":{:.2f},\"tick\":{},\"held\":{}}}",
+				iSeq, iResolveSeq, vAim.y, m_iMeleeEditTick, iHeld));
 		}
+		else
+		{
+			// The slot was refused. Never leave a proven-record angle without a press on
+			// the command that will actually resolve: restore the player's own view and
+			// fall back to an ordinary swing.
+			pCmd->viewangles = vOld;
+			pCmd->buttons |= IN_ATTACK;
+			g_CombatTelemetry.LogEvent("MELEE_HOLD_STAMP_FAILED", std::format(
+				"{{\"cmd\":{},\"resolve\":{},\"held\":{}}}", iSeq, iResolveSeq, iHeld));
+		}
+	}
+	else
+	{
+		g_CombatTelemetry.LogEvent("MELEE_HOLD_RELEASE", std::format(
+			"{{\"why\":\"depth\",\"held\":{},\"depth\":{}}}", iHeld, m_iMeleeHoldDepth));
 	}
 
 	fClose();
 	*pSendPacket = true;
+}
+
+bool CPacketBuffer::MeleeHoldSlotEligible(int iSequence) const
+{
+	if (iSequence <= 0)
+		return false;
+	const auto& slot = m_aMeleeHoldSlots[iSequence % MELEE_HOLD_SLOTS];
+	if (slot.m_iSequence != iSequence || !slot.m_bCanPrimary)
+		return false;
+	// Same weapon as the retained command: a swap mid-window would make the server
+	// process PrimaryAttack on a different weapon than the one this stamp was proven with.
+	const auto pWeapon = H::Entities.GetWeapon();
+	return pWeapon && pWeapon->entindex() == slot.m_iWeapon;
+}
+
+void CPacketBuffer::CancelMeleeHold(const char* szWhy)
+{
+	if (!m_bMeleeHold)
+		return;
+	const int iHeld = I::ClientState ? I::ClientState->chokedcommands : 0;
+	m_bMeleeHold = false;
+	m_iMeleeHoldDepth = 0;
+	m_iMeleeEditSeq = 0;
+	m_vMeleeEditAim = {};
+	m_vMeleeEditOld = {};
+	m_iMeleeEditTick = 0;
+	m_iPendingSwingCmd = 0;
+	g_CombatTelemetry.LogEvent("MELEE_HOLD_RELEASE", std::format(
+		"{{\"why\":\"{}\",\"held\":{}}}", szWhy ? szWhy : "cancel", iHeld));
 }
 
 void CPacketBuffer::SyncClientToHistory()
@@ -1239,15 +1350,15 @@ bool CPacketBuffer::MeleeBufferReachable(CTFPlayer* pLocal, CTFWeaponBase* pWeap
 		return false;
 
 	// Same straight-line model the reach prune uses, for BOTH players. The horizon is
-	// TWO smack resolves: one to know the target will be in reach at tick R, and one more
-	// to have the buffer already hold the full stamp depth by then. The stamp has to be
-	// placed on the tick the hit becomes possible, backdated by the whole windup, so the
-	// ring must be primed a full windup BEFORE R - priming at R (or one resolve ahead of
-	// it) always arrived one tick late and the ordinary press won the race.
+	// the FILL TIME and nothing more: the hold gains one command per tick, so a window
+	// opened ResolveCommands() ticks before contact is exactly full on the tick the hit
+	// becomes possible. A longer horizon primed far too early - the stream stayed choked
+	// while the gap was still closing, and the window had to recycle before the enemy
+	// ever arrived.
 	float flSmackDelay = pWeapon->GetSmackDelay();
 	if (flSmackDelay <= 0.f)
 		return false;
-	const int iHorizon = std::clamp(MeleeTiming::SmackResolveCommands(pWeapon) * 2 + 1, 2, MAX_COMMANDS);
+	const int iHorizon = std::clamp(MeleeTiming::ResolveCommands(pWeapon), 2, MAX_COMMANDS);
 	const float flMyTravel = MeleeReach::Travel(pLocal->m_vecVelocity().Length2D(),
 		SDK::MaxSpeed(pLocal), iHorizon, !pLocal->m_hGroundEntity());
 
@@ -1511,13 +1622,17 @@ bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 		return fReject("weapon");
 	if (pWeapon->m_flSmackTime() > 0.f || !G::CanPrimaryAttack)
 		return fReject("notready");
+	// A held mouse button is the player's own swing, not something to buffer: it must leave
+	// on its own tick. Priming under it would open and close a window every tick.
+	if (G::CurrentUserCmd && (G::CurrentUserCmd->buttons & IN_ATTACK))
+		return fReject("userpress");
 	// One press per swing. Locally the weapon still reads smack < 0 until the server's
 	// update arrives, so without this latch every tick re-stamped a NEW command: the log
 	// showed 1090 stamps in seconds, the server received an attack on every command (the
 	// attack-sound spam) and prediction never agreed a swing was in progress. Hold until
 	// the resolve window passes or the damage event clears the latch.
 	if (m_iBufferedSwingCmd > 0 && I::GlobalVars
-		&& I::GlobalVars->tickcount - m_iBufferedSwingTick <= MeleeTiming::SmackResolveCommands(pWeapon) + 2)
+		&& I::GlobalVars->tickcount - m_iBufferedSwingTick <= MeleeTiming::ResolveCommands(pWeapon) + 2)
 		return fReject("inflight");
 	if (F::Ticks.m_bDoubletap || F::Ticks.m_bWarp || F::Ticks.m_bRecharge || F::Ticks.m_iShiftedTicks != F::Ticks.m_iShiftedGoal)
 		return fReject("transport");
@@ -1526,30 +1641,36 @@ bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 	if (flSmackDelay <= 0.f)
 		return fReject("delay");
 
-	// One convention (MeleeTiming), copied from the reference implementation:
-	//   simulate/stamp 13 ticks back (SwingTicks), attack resolves on the 14th command.
-	const int iSmackTicks = MeleeTiming::SmackResolveCommands(pWeapon);
-	iSwingOffset = MeleeTiming::SwingTicksAhead();
+	// One convention (MeleeTiming): the press is written exactly ResolveCommands() back, so
+	// the smack resolves on the command leaving THIS tick - the only one that can carry the
+	// proven aim and the record tick_count. That distance is the delay in ticks PLUS ONE
+	// (strict '>' in tf_weaponbase_melee.cpp:382): 14 at 0.2 s, not 13. One command short
+	// and the smack runs on the next packet's first command, with live angles.
+	const int iResolveCommands = MeleeTiming::ResolveCommands(pWeapon);
+	iSwingOffset = iResolveCommands;
 
-	// Ring present FOR THIS FEATURE: it is the buffer, so the fit test and the floor
-	// come from the window instead of the ordinary choked run. A peek or cloak roll
-	// also has an active window but is not the melee buffer, so the ordinary path must
-	// be used then - gating on IsRollingActive() made swing prediction take the ring
-	// branch during rolls it did not own, and fail.
-	// The melee hold owns the window (no peek machine involved). Prime it here; a stamp is
-	// only allowed once the window is deep enough to hold the whole windup.
+	// The melee hold owns the window (no peek machine involved). Prime it during the
+	// approach; a stamp is only offered once the window can hold the whole windup.
 	if (!m_bMeleeHold)
 	{
-		PrimeMeleeHold(iSwingOffset + 1);
+		if (MeleeBufferReachable(pLocal, pWeapon))
+			PrimeMeleeHold(iSwingOffset);
 		return fReject("priming");
 	}
-	if (m_iMeleeHoldDepth < iSwingOffset + 1)
+	if (m_iMeleeHoldDepth < iSwingOffset)
 		return fReject("depth");
 
+	// The backdated slot must be a command the server has never seen, and it must have
+	// been attack-eligible when it was created (review fix 3). Under-buffered windows are
+	// refused here and the ordinary press is allowed to win that tick.
+	if (I::ClientState->chokedcommands < iSwingOffset)
+		return fReject("filling");
 	const int iNowCmd = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
 	const int iInjectCmd = iNowCmd - iSwingOffset;
 	if (iInjectCmd <= I::ClientState->lastoutgoingcommand)
 		return fReject("gone");
+	if (!MeleeHoldSlotEligible(iInjectCmd))
+		return fReject("slot");
 
 	const float flPastCurTime = TICKS_TO_TIME(pLocal->m_nTickBase() - iSwingOffset);
 	if (pWeapon->m_flNextPrimaryAttack() > flPastCurTime)
@@ -1557,13 +1678,13 @@ bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 	return true;
 }
 
-void CPacketBuffer::RequestMeleeSwing(int iInjectCommandNumber, const Vec3& vAimAngles)
+void CPacketBuffer::RequestMeleeSwing(int iInjectCommandNumber, const Vec3& vAimAngles, int iTickCount, const Vec3& vOriginalAngles)
 {
 	// Second gate behind CanMeleeBufferSwing: the hold is transport, and it will not carry
 	// a swing it is not allowed to carry.
 	if (!MeleeTiming::SwingBufferAllowed())
 		return;
-	RequestMeleeHoldSwing(iInjectCommandNumber, vAimAngles);
+	RequestMeleeHoldSwing(iInjectCommandNumber, vAimAngles, iTickCount, vOriginalAngles);
 	m_iPendingSwingCmd = iInjectCommandNumber;
 	m_vPendingSwingAim = vAimAngles;
 	m_iBufferedSwingCmd = iInjectCommandNumber;

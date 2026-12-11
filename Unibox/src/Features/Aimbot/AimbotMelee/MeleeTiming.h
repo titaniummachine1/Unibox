@@ -7,17 +7,22 @@
 // The engine sets, on the command that carries IN_ATTACK:
 //     m_flSmackTime = curtime + m_flSmackDelay            (tf_weaponbase_melee.cpp:324)
 // and resolves when
-//     curtime > m_flSmackTime                             (tf_weaponbase_melee.cpp:379)
-// while the server advances curtime by exactly TICK_INTERVAL per processed command.
+//     curtime > m_flSmackTime                             (tf_weaponbase_melee.cpp:382, STRICT >)
+// while the server advances curtime by exactly TICK_INTERVAL per processed command
+// (player_command.cpp:341 sets curtime = m_nTickBase * TICK_INTERVAL, :467 increments it).
 //
-// So the number of commands AFTER the press-command until the swing resolves is
-// floor(delay / TICK_INTERVAL) + 1 (strict '>'), NOT a rounded tick count. That means
-// one position in the batch resolves the hit, and it is knowable in advance:
+// The delay is 0.2 s for every melee weapon: no weapon script overrides SmackDelay, so
+// tf_weapon_parse.cpp:96's default applies. TIME_TO_TICKS(0.2) = 13, but 13 * TICK_INTERVAL
+// is 0.195, which is NOT > 0.2. The smack therefore cannot run on the 13th command; it runs
+// on the 14th. The resolve COMMAND distance is the delay in ticks PLUS ONE, and those are
+// two different numbers:
 //
-//     resolveCommand = pressCommand + SmackResolveCommands()
+//     SmackResolveCommands() = 13  -> the delay measured in ticks (simulation horizon)
+//     ResolveCommands()      = 14  -> commands between the press command and Smack()
 //
-// Because GetSmackDelay() already folds in mult_smack_delay attributes, this is
-// per-weapon and per-loadout, not a constant.
+// Any code that places a command index (a stamp, a hold depth, a resolve tick) must use
+// ResolveCommands(). Using 13 there puts the press one command too late: the smack then
+// runs on the first command of the NEXT packet, with live angles and a live tick_count.
 namespace MeleeTiming
 {
 	inline float SmackDelay(CTFWeaponBase* pWeapon)
@@ -25,11 +30,8 @@ namespace MeleeTiming
 		return pWeapon ? pWeapon->GetSmackDelay() : 0.f;
 	}
 
-	// Commands between the press command and the command on which Smack() runs.
-	// Same single conversion the reference uses (melee_aimbot.cpp:425):
-	//     swing_ticks = max(1, time_to_ticks(smack_delay))     → 13 at 0.2s
-	// It is both the prediction horizon and the stamp depth; the attack resolves on the
-	// 14th command counting the press tick itself, which is why 13 is the number.
+	// The smack delay measured in ticks. This is the simulation horizon (how far ahead a
+	// prediction looks), NOT the command distance to the resolve command.
 	inline int SmackResolveCommands(CTFWeaponBase* pWeapon)
 	{
 		const float flDelay = SmackDelay(pWeapon);
@@ -38,9 +40,17 @@ namespace MeleeTiming
 		return std::max(TIME_TO_TICKS(flDelay), 1);
 	}
 
-	// How far ahead we simulate / how far back the press is stamped. The reference uses
-	// SwingTicks (default 13): the current tick is already simulated by the game, so 13
-	// forward ticks reach the 14th command, which is the one the attack resolves on.
+	// Commands between the press command and the command on which ItemPostFrame runs
+	// Smack(). Derived from the strict '>' above: floor(delay / TICK_INTERVAL) + 1.
+	// 0.2 s -> 13 + 1 = 14.
+	inline int ResolveCommands(CTFWeaponBase* pWeapon)
+	{
+		return SmackResolveCommands(pWeapon) + 1;
+	}
+
+	// How far ahead we simulate. The reference uses SwingTicks (default 13): the current
+	// tick is already simulated by the game, so 13 forward ticks reach the command the
+	// smack resolves on (press + 14 counting the press itself).
 	inline int SwingTicksAhead()
 	{
 		return std::max(Vars::Aimbot::Melee::SwingTicks.Value, 1);
@@ -49,7 +59,7 @@ namespace MeleeTiming
 	// The command number on which the swing started at iPressCommand resolves.
 	inline int ResolveCommand(int iPressCommand, CTFWeaponBase* pWeapon)
 	{
-		return iPressCommand + SmackResolveCommands(pWeapon);
+		return iPressCommand + ResolveCommands(pWeapon);
 	}
 
 	// Absolute tick on which a press at iPressTick resolves. This is THE tick: the aimbot
@@ -57,7 +67,7 @@ namespace MeleeTiming
 	// that their smack lands on it. One function, so nothing can disagree.
 	inline int ResolveTick(CTFWeaponBase* pWeapon, int iPressTick)
 	{
-		return iPressTick + SmackResolveCommands(pWeapon);
+		return iPressTick + ResolveCommands(pWeapon);
 	}
 
 	// Two named outputs of the same delay, which is what the reference calls

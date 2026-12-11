@@ -92,6 +92,21 @@ private:
 	int m_iMeleeHoldStart = 0;
 	int m_iMeleeEditSeq = 0;
 	Vec3 m_vMeleeEditAim = {};
+	Vec3 m_vMeleeEditOld = {};
+	int m_iMeleeEditTick = 0;
+	// Per-command attack eligibility for the backdated press. Writing IN_ATTACK into
+	// cmd[T - R] only arms m_flSmackTime on the server if the player could legally
+	// primary-attack on THAT command: same melee weapon, cooldown already elapsed, no
+	// smack in flight. Those are properties of a past tick, so they are recorded while
+	// the command is retained, never guessed at stamp time.
+	static constexpr int MELEE_HOLD_SLOTS = 32;
+	struct MeleeHoldSlot_t
+	{
+		int m_iSequence = 0;
+		int m_iWeapon = 0;
+		bool m_bCanPrimary = false;
+	};
+	MeleeHoldSlot_t m_aMeleeHoldSlots[MELEE_HOLD_SLOTS] = {};
 	// Proof trail for the buffered melee swing: which command carries the retroactive
 	// attack, and the tick it was written, so the damage event can be matched to it.
 	int m_iBufferedSwingCmd = 0;
@@ -152,7 +167,7 @@ public:
 	bool PeekWantsChoke(CTFPlayer* pLocal) const;
 	bool MeleeWantsChoke(CTFPlayer* pLocal, CTFWeaponBase* pWeapon) const;
 	bool CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, int& iSwingOffset);
-	void RequestMeleeSwing(int iInjectCommandNumber, const Vec3& vAimAngles);
+	void RequestMeleeSwing(int iInjectCommandNumber, const Vec3& vAimAngles, int iTickCount, const Vec3& vOriginalAngles);
 	// A consumer stages its mutation against a ring slot role; the buffer applies it
 	// when it builds the batch and then forgets it. The buffer itself never decides
 	// what an edit means.
@@ -178,8 +193,14 @@ public:
 	// and why reusing it deadlocked and teleported.
 	bool MeleeHoldActive() const { return m_bMeleeHold; }
 	bool PrimeMeleeHold(int iNeed);
-	void RequestMeleeHoldSwing(int iSequence, const Vec3& vAimAngles);
+	void RequestMeleeHoldSwing(int iSequence, const Vec3& vAimAngles, int iTickCount, const Vec3& vOriginalAngles);
 	void RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket);
+	// The backdated slot is legal only if the recorded command was attack-eligible with
+	// the same melee weapon. Consumed by CanMeleeBufferSwing before it offers a stamp.
+	bool MeleeHoldSlotEligible(int iSequence) const;
+	// Give the stream back (a normal press must never wait for the window). Sends on the
+	// next ManagePacket because a melee slot never chokes.
+	void CancelMeleeHold(const char* szWhy);
 	// History-modification protocol, in the order a consumer must use it:
 	//   edit ... edit   -> MarkHistoryDirty (done by PatchVerifiedCmd, never by hand)
 	//   SyncClientToHistory()   <- "I am finished editing": the client is re-simulated from
