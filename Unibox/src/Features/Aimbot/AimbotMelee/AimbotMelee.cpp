@@ -1323,6 +1323,11 @@ struct MeleeWarpPlan_t
     int iBestLen = -1;
     float flBestSimTime = 0.f, flBestRange = 0.f;
     bool bBestBacktrack = false, bBestPreCapture = false, bBestCharge = false, bBestEarly = false;
+    // NOPLAN diagnostics: why the search failed, when it did.
+    float flNoPlanDist = -1.f;   // closest arrival-eye -> target-centre over all candidates
+    int iNoPlanSolveFail = 0;    // SolveWarpAim refused every candidate
+    int iNoPlanHitFail = 0;      // WarpHitAt (closest-AABB trace) refused every candidate
+    int iNoPlanStepFail = 0;     // movement sim failed (collision/blocked) before a candidate existed
     MoveStorage tBestInit{};
     int iBestSeq = 0, iBestPre = 0;
     bool bHasBestInit = false;
@@ -1388,6 +1393,7 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
     bool bFbBacktrack = false, bFbPreCapture = false;
     bool bFbCharge = false, bFbEarly = false;
     float flFbRange = flRange;
+    int iSolveFail = 0, iHitFail = 0, iStepFail = 0;
 
     for (int iPhase = 0; iPhase < 2 && !bFound; ++iPhase)
     {
@@ -1420,7 +1426,10 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
             const Vec3 vCenter = pTarget->GetCenter();
             Target_t tCand{ pTarget, TargetEnum::Player, vCenter, Math::CalcAngle(vEye, vCenter), 0.f, vEye.DistToSqr(vCenter), 0 };
             if (!F::AimbotMelee.SolveWarpAimPub(tCand, pLocal, pWeapon, vEye, flUseRange))
+            {
+                iSolveFail++;
                 return false;
+            }
             const TickRecord* pHitRec = tCand.m_bBacktrack ? tCand.m_pRecord : nullptr;
             const Vec3 vFeetH = pHitRec ? pHitRec->m_vOrigin : pTarget->m_vecOrigin();
             const Vec3 vMinH = pHitRec ? pHitRec->m_vMins : vTMin;
@@ -1450,7 +1459,10 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
                 flFbRange = flUseRange;
             }
             if (!bHitClosest)
+            {
+                iHitFail++;
                 return false;
+            }
             tCand.m_vAngleTo = vVerifyAim;
 
             bFound = true;
@@ -1493,7 +1505,10 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
             tCharge.m_iCacheSlot = -1;
             for (int k = 0; k < kEarlyChargePressStep + 1; k++)
                 if (!fStepToward(tCharge, pTarget, false, vChargePath, vChargeMoves, vChargeYaws))
+                {
+                    iStepFail++;
                     return false;
+                }
             const Vec3 vCoastC = MeleeRcsCoastNoCollision(tCharge);
             const Vec3 vFeetC = pTarget->m_vecOrigin();
             Vec3 vToC = vCoastC.Clamp(vFeetC + pTarget->m_vecMins(), vFeetC + pTarget->m_vecMaxs()) - vCoastC;
@@ -1508,7 +1523,10 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
             fStartChargeSim(tCharge);
             for (int k = kEarlyChargePressStep + 1; k <= iSmackTicks; k++)
                 if (!fStepToward(tCharge, pTarget, true, vChargePath, vChargeMoves, vChargeYaws))
+                {
+                    iStepFail++;
                     return false;
+                }
             flPlannedImpactYaw = tCharge.m_flViewYaw;
             return fTryHit(tCharge.m_MoveData.m_vecAbsOrigin, iPreTicks + iSmackTicks + 1, vChargePath, vChargeMoves, vChargeYaws);
         };
@@ -1537,7 +1555,10 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
                     fStartChargeSim(tL);
                 }
                 if (!fStepToward(tL, pTarget, bChargeTick, vPath, vMoves, vYaws))
+                {
+                    iStepFail++;
                     return false;
+                }
             }
             flPlannedImpactYaw = tL.m_flViewYaw;
             return fTryHit(tL.m_MoveData.m_vecAbsOrigin, iPreTicks + iSmackTicks + 1, vPath, vMoves, vYaws);
@@ -1587,6 +1608,10 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
     tPlan.bBestPreCapture = bBestPreCapture;
     tPlan.bBestCharge = bBestCharge;
     tPlan.bBestEarly = bBestEarly;
+    tPlan.flNoPlanDist = pFbEnt ? flFbDist : -1.f;
+    tPlan.iNoPlanSolveFail = iSolveFail;
+    tPlan.iNoPlanHitFail = iHitFail;
+    tPlan.iNoPlanStepFail = iStepFail;
     tPlan.tBestInit = tBestInit;
     tPlan.iBestSeq = iBestSeq;
     tPlan.iBestPre = iBestPre;
@@ -2020,9 +2045,10 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		{
 			s_iLastNoPlanLog = iTickNow;
 			g_CombatTelemetry.LogEvent("AUTOWARP_NOPLAN", std::format(
-				"{{\"maxPacket\":{},\"bank\":{},\"targets\":{},\"preview\":{},\"smackT\":{},\"canPri\":{}}}",
+				"{{\"maxPacket\":{},\"bank\":{},\"targets\":{},\"preview\":{},\"smackT\":{},\"canPri\":{},\"dist\":{:.1f},\"solveFail\":{},\"hitFail\":{},\"stepFail\":{}}}",
 				iMaxPacket, F::Ticks.m_iShiftedTicks, int(vTargets.size()),
-				tPlan.vPreviewPath.empty() ? 0 : 1, iSmackTicks, G::CanPrimaryAttack ? 1 : 0));
+				tPlan.vPreviewPath.empty() ? 0 : 1, iSmackTicks, G::CanPrimaryAttack ? 1 : 0,
+				tPlan.flNoPlanDist, tPlan.iNoPlanSolveFail, tPlan.iNoPlanHitFail, tPlan.iNoPlanStepFail));
 		}
 		return false;
 	}
