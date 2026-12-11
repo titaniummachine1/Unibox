@@ -528,6 +528,9 @@ void CPacketBuffer::StartCloakRolling(CTFPlayer* pLocal, CUserCmd* pCmd)
 		NewCommandChokeLimitFor(F::Ticks.m_iMaxUsrCmdProcessTicks));
 	if (!iDepth || !m_tRollingWindow.Begin(I::ClientState->lastoutgoingcommand, iDepth))
 		return;
+	// Fast cloak: the consumer stages its own press against the ring's oldest slot at
+	// the moment it starts. The buffer does not know or care that this is a cloak.
+	StageRingEditOldest([](CUserCmd& tCmd) { tCmd.buttons |= IN_ATTACK2; });
 	m_bCloakRoll = true;
 	m_bCloakToInvisible = !pLocal->InCond(TF_COND_STEALTHED);
 	m_iRollingDepth = static_cast<int>(iDepth);
@@ -758,6 +761,62 @@ void CPacketBuffer::CancelRollingSend()
 	m_iRollingPatchedCount = 0;
 	m_tRollingBatch = {};
 	m_bRollingForceSend = false;
+	ClearRingEdits();
+}
+
+void CPacketBuffer::StageRingEditOldest(std::function<void(CUserCmd&)> fnEdit)
+{
+	for (auto& tEdit : m_aRingEdits)
+	{
+		if (tEdit.m_bActive)
+			continue;
+		tEdit = { RingEditSlot::Oldest, 0, std::move(fnEdit), true };
+		return;
+	}
+}
+
+void CPacketBuffer::StageRingEditNewest(std::function<void(CUserCmd&)> fnEdit)
+{
+	for (auto& tEdit : m_aRingEdits)
+	{
+		if (tEdit.m_bActive)
+			continue;
+		tEdit = { RingEditSlot::Newest, 0, std::move(fnEdit), true };
+		return;
+	}
+}
+
+void CPacketBuffer::ClearRingEdits()
+{
+	for (auto& tEdit : m_aRingEdits)
+		tEdit = {};
+}
+
+// Apply the staged edits onto the batch the caller is about to stage into the ring.
+// Slot roles are resolved here because only now is "the oldest retained command" known.
+void CPacketBuffer::ApplyRingEdits(FakePeekWindow_t::Edit* pEdits, std::size_t iCount)
+{
+	if (!pEdits || !iCount)
+		return;
+	for (auto& tEdit : m_aRingEdits)
+	{
+		if (!tEdit.m_bActive || !tEdit.m_fnEdit)
+			continue;
+		std::size_t iIndex = iCount;
+		if (tEdit.m_eSlot == RingEditSlot::Oldest)
+			iIndex = 0;
+		else if (tEdit.m_eSlot == RingEditSlot::Newest)
+			iIndex = iCount - 1;
+		else
+		{
+			for (std::size_t i = 0; i < iCount; ++i)
+				if (pEdits[i].sequence == tEdit.m_iSequence)
+					iIndex = i;
+		}
+		if (iIndex < iCount)
+			tEdit.m_fnEdit(pEdits[iIndex].command);
+	}
+	ClearRingEdits();
 }
 
 bool CPacketBuffer::PrepareRollingSend()
@@ -779,20 +838,10 @@ bool CPacketBuffer::PrepareRollingSend()
 			return false;
 		for (std::size_t i = 0; i < iCount; ++i)
 			aEdits[i] = { m_tRollingWindow.At(i)->sequence, m_tRollingWindow.At(i)->original };
-		// Fast cloak: the window is released oldest-first, one tick of curtime per
-		// command, so a single press on the OLDEST command starts the transition
-		// iCount-1 ticks before the release command. Every other slot stays clear or
-		// the server would latch a second edge and toggle straight back.
-		if (m_bCloakRoll)
-		{
-			for (std::size_t i = 0; i < iCount; ++i)
-			{
-				if (i == 0)
-					aEdits[i].command.buttons |= IN_ATTACK2;
-				else
-					aEdits[i].command.buttons &= ~IN_ATTACK2;
-			}
-		}
+		// Fast cloak used to be written here, by the buffer, because only the buffer
+		// knew which command was oldest. It is now a consumer-staged edit applied by
+		// ApplyRingEdits, so nothing in this file knows what IN_ATTACK2 means.
+		ApplyRingEdits(aEdits.data(), iCount);
 		bPrepared = m_tRollingWindow.PrepareCommit(aEdits.data(), iCount, m_tRollingBatch);
 	}
 	else if (m_bRollingDrainPending)
@@ -984,6 +1033,7 @@ void CPacketBuffer::ConfirmRollingSend()
 		m_iRollingDepth = 0;
 		m_bCloakRoll = m_bCloakToInvisible = false;
 		m_bSwingRoll = false;
+		ClearRingEdits();
 	}
 }
 

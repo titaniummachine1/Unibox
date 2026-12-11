@@ -1,6 +1,7 @@
 #pragma once
 #include "../../../SDK/SDK.h"
 #include "FakePeekRollingState.h"
+#include <functional>
 
 struct BufferedCmd_t
 {
@@ -85,6 +86,22 @@ private:
 
 	bool DropChokedRun(int iRunStart, int iCommandNumber);
 	void ApplyPendingMeleeSwing(int iReleaseCommandNumber);
+	// Consumer-staged ring edits. The buffer stores commands and releases them; it
+	// never decides what an edit means. A feature (cloak press, swing, zoom) stages a
+	// mutation against a slot role and the buffer applies it at prepare time, then
+	// forgets it. Slot is resolved when the batch is built, because "the oldest
+	// retained command" is only known then.
+	enum class RingEditSlot : uint8_t { Oldest, Newest, Exact };
+	struct RingEdit_t
+	{
+		RingEditSlot m_eSlot = RingEditSlot::Exact;
+		int m_iSequence = 0;
+		std::function<void(CUserCmd&)> m_fnEdit = {};
+		bool m_bActive = false;
+	};
+	std::array<RingEdit_t, MAX_NEW_COMMANDS> m_aRingEdits = {};
+	void ApplyRingEdits(FakePeekWindow_t::Edit* pEdits, std::size_t iCount);
+	void ClearRingEdits();
 	bool CanStartRolling(CTFPlayer* pLocal) const;
 	void StartRolling(CTFPlayer* pLocal);
 	bool CanStartCloakRolling(CTFPlayer* pLocal, const CUserCmd* pCmd) const;
@@ -126,6 +143,11 @@ public:
 	bool MeleeWantsChoke(CTFPlayer* pLocal, CTFWeaponBase* pWeapon) const;
 	bool CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, int& iSwingOffset) const;
 	void RequestMeleeSwing(int iInjectCommandNumber);
+	// A consumer stages its mutation against a ring slot role; the buffer applies it
+	// when it builds the batch and then forgets it. The buffer itself never decides
+	// what an edit means.
+	void StageRingEditOldest(std::function<void(CUserCmd&)> fnEdit);
+	void StageRingEditNewest(std::function<void(CUserCmd&)> fnEdit);
 	bool HasPendingMeleeSwing() const { return m_iPendingSwingCmd > 0; }
 	// End-to-end proof for the buffered swing: the damage event that follows a
 	// retroactively placed attack is matched back to the command that carried it.
