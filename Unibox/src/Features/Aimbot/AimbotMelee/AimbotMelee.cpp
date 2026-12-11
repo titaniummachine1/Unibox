@@ -339,6 +339,19 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	if (pWeapon->m_flSmackTime() > 0.f && F::Ticks.m_bDoubletap)
 		m_flRange = std::max(m_flRange, m_flPressRange);
 
+	// Reverse causality owns the swing. It writes the press into a command the server
+	// has not seen yet, so the smack resolves on the newest command with no forecast
+	// needed - the only limit is the swing delay itself. Simulating 13 ticks alongside
+	// it adds a SECOND opinion about the same hit, and the two disagree often enough to
+	// miss swings the buffered path would have landed. Prediction is therefore off while
+	// the buffered path is armed: one owner, no simulation.
+	if (MeleeTiming::SwingBufferAllowed())
+	{
+		m_iSimulatedTicks = m_iSwingTicks = m_iDoubletapTicks = 0;
+		m_bShouldSwing = m_bSimulatedLocal = false;
+		return;
+	}
+
 	m_iSimulatedTicks = GetSwingTime(pWeapon), m_iSwingTicks = GetSwingTime(pWeapon, false);
 	m_iDoubletapTicks = MeleeAvailableShiftTicks(pWeapon);
 
