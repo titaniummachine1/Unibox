@@ -59,13 +59,16 @@ private:
 	// this is pure history: the client predicts normally, the server sees the same
 	// movement, and only the attack flag differs.
 	bool m_bSwingRoll = false;
-	// Who owns the active rolling window. The peek's history rewrite (BuildShifted) is the
+	// The peek's history rewrite (BuildShifted) is the
 	// peek's own capability, so it is granted by OWNERSHIP, not by "is it a swing roll?".
 	// Every consumer that starts a roll must name itself here; anything that forgets gets
 	// no rewrite at all instead of silently inheriting the peek's movement projection -
 	// which is exactly how a swing roll ended up rewriting 14 commands of real movement.
 	enum class ERollOwner { None, Peek, Swing };
 	ERollOwner m_eRollOwner = ERollOwner::None;
+	// Set by any successful PatchVerifiedCmd; cleared only by SyncClientToHistory, which
+	// re-simulates the client before anything is serialised.
+	bool m_bHistoryDirty = false;
 	bool m_bRollingCommitPending = false;
 	bool m_bRollingDrainPending = false;
 	bool m_bSuppressBackupAfterCommit = false;
@@ -158,6 +161,15 @@ public:
 	// the ordinary press must not fire, or it starts the smack 13 ticks before the stamp
 	// can be placed and the buffered path can never win the race.
 	bool IsMeleeBufferArmed() const { return m_bSwingRoll && m_tRollingWindow.Active(); }
+	// History-modification protocol, in the order a consumer must use it:
+	//   edit ... edit   -> MarkHistoryDirty (done by PatchVerifiedCmd, never by hand)
+	//   SyncClientToHistory()   <- "I am finished editing": the client is re-simulated from
+	//                              the patched commands so the local player follows the
+	//                              history the server is about to process
+	//   release/unchoke         <- the buffer refuses to serialise before the sync ran
+	void MarkHistoryDirty() { m_bHistoryDirty = true; }
+	void SyncClientToHistory();
+	bool HistoryDirty() const { return m_bHistoryDirty; }
 	bool RollingShouldSend() const;
 	int RollingDepth() const { return m_iRollingDepth; }
 	void PrePrediction(CTFPlayer* pLocal, CUserCmd* pCmd);

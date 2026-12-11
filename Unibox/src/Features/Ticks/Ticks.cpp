@@ -757,7 +757,11 @@ void CTicks::MoveFunc(float accumulated_extra_samples, bool bFinalTick)
 		// the remaining owner.
 		const bool bRollingFakePeek = F::PacketBuffer.IsRollingActive();
 		if (bRollingFakePeek)
-			G::SendPacket = bCanSendPacket && F::PacketBuffer.RollingShouldSend();
+			// A roll may never bypass the over-choke guard: if it holds commands and its own
+			// release predicate stays false, the client stops sending entirely (frozen
+			// movement, Ticks pinned). At the cap the buffer MUST release.
+			G::SendPacket = bCanSendPacket && (F::PacketBuffer.RollingShouldSend()
+				|| I::ClientState->chokedcommands >= std::min(m_iMaxUsrCmdProcessTicks, MAX_COMMANDS) - 1);
 		else if (!bCanSendPacket)
 			G::SendPacket = false;
 		else if (I::ClientState->chokedcommands >= std::min(m_iMaxUsrCmdProcessTicks, MAX_COMMANDS) - 1)

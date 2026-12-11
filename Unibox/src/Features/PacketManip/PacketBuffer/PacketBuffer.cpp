@@ -404,11 +404,27 @@ static bool PatchVerifiedCmd(int iSequence, Fn&& fnEdit)
 	// replay unacknowledged commands instead of restoring the old prediction.
 	if (I::Prediction)
 		I::Prediction->m_nCommandsPredicted = 0;
+	F::PacketBuffer.MarkHistoryDirty();
 	if (g_CombatTelemetry.IsCapturing())
 		g_CombatTelemetry.LogEvent("BUFFERED_CMD_REPREDICT", std::format(
 			"{{\"seq\":{},\"cmd\":{},\"oldButtons\":{},\"newButtons\":{}}}",
 			iSequence, pEngine->command_number, iOldButtons, pEngine->buttons));
 	return true;
+}
+
+void CPacketBuffer::SyncClientToHistory()
+{
+	if (!m_bHistoryDirty)
+		return;
+	m_bHistoryDirty = false;
+	// Replay every unacknowledged command: the client must walk the patched history, not
+	// the one it predicted before the edit.
+	if (I::Prediction)
+		I::Prediction->m_nCommandsPredicted = 0;
+	g_CombatTelemetry.LogEvent("HISTORY_SYNC", std::format(
+		"{{\"choked\":{},\"lastOut\":{}}}",
+		I::ClientState ? I::ClientState->chokedcommands : -1,
+		I::ClientState ? I::ClientState->lastoutgoingcommand : -1));
 }
 
 bool CPacketBuffer::CanStartRolling(CTFPlayer* pLocal) const
@@ -765,6 +781,11 @@ void CPacketBuffer::ApplyRingEdits(FakePeekWindow_t::Edit* pEdits, std::size_t i
 
 bool CPacketBuffer::PrepareRollingSend()
 {
+	// Nothing may leave before the client agrees with the history it is about to send.
+	// Every consumer edit already reset prediction (PatchVerifiedCmd), and this is the
+	// declared end-of-editing point: whoever changed a held command must be re-simulated
+	// before the unchoke, or the local player walks a different path than the server.
+	SyncClientToHistory();
 	if (!m_tRollingWindow.Active() || m_bRollingSendPrepared)
 		return false;
 	auto pNetChan = I::ClientState ? I::ClientState->m_NetChannel : nullptr;
