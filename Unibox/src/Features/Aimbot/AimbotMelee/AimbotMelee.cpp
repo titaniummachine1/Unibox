@@ -2177,6 +2177,19 @@ static bool MeleeContactIn(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBaseEntit
 	return iContact >= 0;
 }
 
+// Distance from the shooter's eye to the CLOSEST POINT of the target's AABB - the same
+// clamp CanHit and the aim use. This is the distance that matters for "was the swing in
+// reach at the damage tick"; eye-to-origin (the DECIDE `dist`) is a different number.
+static float MeleeClosestGap(CTFPlayer* pLocal, CBaseEntity* pTarget)
+{
+	if (!pLocal || !pTarget)
+		return -1.f;
+	const Vec3 vEye = pLocal->GetShootPos();
+	const Vec3 vClosest = vEye.Clamp(pTarget->m_vecOrigin() + pTarget->m_vecMins(),
+		pTarget->m_vecOrigin() + pTarget->m_vecMaxs());
+	return vEye.DistTo(vClosest);
+}
+
 void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 {
 	// Effective melee toggles, once a second, so what the CODE reads can be compared
@@ -2695,11 +2708,12 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			iSwingOffset, tTarget.m_pEntity->entindex(), m_iSimulatedTicks, m_iSwingTicks,
 			I::ClientState->chokedcommands));
 		g_CombatTelemetry.LogEvent("REVERSE_CAUSALITY_STAMP", std::format(
-				"{{\"cmd\":{},\"now\":{},\"age\":{},\"pressTick\":{},\"smackTick\":{},\"resolveCmd\":{},\"smackTicks\":{},\"ent\":{},\"yaw\":{:.2f}}}",
+				"{{\"cmd\":{},\"now\":{},\"age\":{},\"pressTick\":{},\"smackTick\":{},\"resolveCmd\":{},\"smackTicks\":{},\"ent\":{},\"yaw\":{:.2f},\"gap\":{:.1f}}}",
 				iInjectCmd, I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1,
 				iSwingOffset, pStored ? pStored->iTickCount : 0, iStampSmackTick,
 				iInjectCmd + iStampSmackTicks, iStampSmackTicks,
-				tTarget.m_pEntity->entindex(), tTarget.m_vAngleTo.y));
+				tTarget.m_pEntity->entindex(), tTarget.m_vAngleTo.y,
+				MeleeClosestGap(pLocal, tTarget.m_pEntity)));
 			const int iStampTick = tTarget.m_pRecord
 				? TIME_TO_TICKS(tTarget.m_pRecord->m_flSimTime) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp())
 				: 0;
@@ -2919,7 +2933,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 	// target, and any swing you saw was your own click.
 	if (G::CanPrimaryAttack && pWeapon->m_flSmackTime() < 0.f)
 	{
-		int iNearest = 0; float flNearest = -1.f;
+		int iNearest = 0; float flNearest = -1.f; CBaseEntity* pNearest = nullptr;
 		for (const auto& tTarget : vTargets)
 		{
 			const float flD = m_vEyePos.DistTo(tTarget.m_pEntity->m_vecOrigin());
@@ -2927,15 +2941,17 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			{
 				iNearest = tTarget.m_pEntity->entindex();
 				flNearest = flD;
+				pNearest = tTarget.m_pEntity;
 			}
 		}
+		const float flNearestGap = MeleeClosestGap(pLocal, pNearest);
 		const int iRecs = iNearest ? int(m_mRecordMap[iNearest].size()) : 0;
 		g_CombatTelemetry.LogEvent("MELEE_DECIDE", std::format(
-			"{{\"cmd\":{},\"tick\":{},\"targets\":{},\"sim\":{},\"resolve\":{},\"recs\":{},\"range\":{:.1f},\"hit\":{},\"ent\":{},\"pred\":{},\"press\":{},\"dist\":{:.1f},\"smack\":{:.2f}}}",
+			"{{\"cmd\":{},\"tick\":{},\"targets\":{},\"sim\":{},\"resolve\":{},\"recs\":{},\"range\":{:.1f},\"hit\":{},\"ent\":{},\"pred\":{},\"press\":{},\"dist\":{:.1f},\"gap\":{:.1f},\"smack\":{:.2f}}}",
 			pCmd->command_number, I::GlobalVars->tickcount, int(vTargets.size()),
 			m_iSimulatedTicks, m_iSwingTicks, iRecs, m_flRange,
 			iHitResult, iHitEnt, iHitPredicted ? 1 : 0, bPressedSwing ? 1 : 0,
-			flNearest, pWeapon->m_flSmackTime()));
+			flNearest, flNearestGap, pWeapon->m_flSmackTime()));
 	}
 
 	// Swing the claim-verified direction, not a fresh guess. The StabAt at

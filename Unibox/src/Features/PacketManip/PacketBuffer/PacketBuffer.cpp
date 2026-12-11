@@ -1717,9 +1717,26 @@ void CPacketBuffer::OnMeleeDamage(int iDamage, int iVictim)
 	// attack and must not be credited to the buffered one.
 	if (iAge < 0 || iAge > 20)
 		return;
+	// Distance to the CLOSEST AABB point at the tick the damage registered, from the same
+	// eye the swing was aimed with. This is the number that says "was the hit inside the
+	// swing reach when it landed"; eye-to-origin is logged as `dist` next to it.
+	float flGap = -1.f, flDist = -1.f;
+	if (auto pLocal = H::Entities.GetLocal(); pLocal && I::ClientEntityList)
+	{
+		if (auto pCli = I::ClientEntityList->GetClientEntity(iVictim))
+		{
+			if (auto pEntity = pCli->As<CBaseEntity>())
+			{
+				const Vec3 vEye = pLocal->GetShootPos();
+				const Vec3 vOrigin = pEntity->m_vecOrigin();
+				flGap = vEye.DistTo(vEye.Clamp(vOrigin + pEntity->m_vecMins(), vOrigin + pEntity->m_vecMaxs()));
+				flDist = vEye.DistTo(vOrigin);
+			}
+		}
+	}
 	g_CombatTelemetry.LogEvent("MELEE_SWING_LANDED", std::format(
-		"{{\"cmd\":{},\"age\":{},\"dmg\":{},\"victim\":{}}}",
-		m_iBufferedSwingCmd, iAge, iDamage, iVictim));
+		"{{\"cmd\":{},\"age\":{},\"dmg\":{},\"victim\":{},\"gap\":{:.1f},\"dist\":{:.1f}}}",
+		m_iBufferedSwingCmd, iAge, iDamage, iVictim, flGap, flDist));
 	m_iBufferedSwingCmd = 0;
 }
 
