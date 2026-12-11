@@ -1070,15 +1070,14 @@ bool CPacketBuffer::MeleeBufferReachable(CTFPlayer* pLocal, CTFWeaponBase* pWeap
 		return false;
 
 	// Same straight-line model the reach prune uses, for BOTH players, but over the
-	// window the buffer can actually repay - the smack delay it inserts - not the whole
-	// sequence. Holding for the full sequence meant the ring stayed primed the entire
-	// time you walked at an enemy (13 ticks of permanent choke = the movement that
-	// felt completely broken). The buffer only pays for itself if the hit becomes
-	// possible within the delay it adds, so that is the horizon it may look ahead.
+	// window the buffer can repay - the smack delay it inserts. The horizon is the tick
+	// the smack RESOLVES on (13 commands after the press, the 14th counting it), not a
+	// short 6-tick feeler: the ring has to be primed BEFORE the hit becomes possible, and
+	// a shorter horizon primed it too late to stamp the press at the perfect tick.
 	float flSmackDelay = pWeapon->GetSmackDelay();
 	if (flSmackDelay <= 0.f)
 		return false;
-	const int iHorizon = std::clamp(int(ceilf(flSmackDelay / TICK_INTERVAL)) + 1, 2, 6);
+	const int iHorizon = std::clamp(MeleeTiming::SmackResolveCommands(pWeapon) + 1, 2, MAX_COMMANDS);
 	const float flMyTravel = MeleeReach::Travel(pLocal->m_vecVelocity().Length2D(),
 		SDK::MaxSpeed(pLocal), iHorizon, !pLocal->m_hGroundEntity());
 
@@ -1097,12 +1096,12 @@ bool CPacketBuffer::MeleeBufferReachable(CTFPlayer* pLocal, CTFWeaponBase* pWeap
 			pPlayer->m_vecOrigin() + pPlayer->m_vecMaxs());
 		const float flGap = vEye.DistTo(vClosest);
 		const float flTheirTravel = pPlayer->m_vecVelocity().Length2D() * flSeqTime;
-		// Already swingable right now: the aimbot can press immediately, so buffering
-		// would only add latency to a hit that needs none. The ring is for the case that
-		// does not exist yet - out of range, but reachable inside the sequence.
-		if (flGap <= flRange + 1.f)
-			continue;
-		if (flGap <= flRange + flMyTravel + flTheirTravel)
+		// Reachable now OR inside the resolve window: both cases want the ring. It used to
+		// skip the "already in range" case so buffering would not add latency to a hit
+		// that needed none - but the buffered path is what makes that hit resolve on the
+		// NEWEST command instead of 13 ticks later, so skipping it disabled reverse
+		// causality exactly at the moment it was worth using.
+		if (flGap <= flRange + flMyTravel + flTheirTravel + 1.f)
 			return true;
 	}
 	return false;
