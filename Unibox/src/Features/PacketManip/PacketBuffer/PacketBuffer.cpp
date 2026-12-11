@@ -659,6 +659,38 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 					pWeapon->m_flNextPrimaryAttack() = std::max(pWeapon->m_flNextPrimaryAttack(),
 						flPressTime + pWeapon->GetFireRate());
 				}
+
+				// Third-person twin of the viewmodel poke: the player's own swing is
+				// a gesture overlay started by PLAYERANIMEVENT_ATTACK_PRIMARY, which
+				// the client likewise never predicted for the backdated press. Fire
+				// the event, then resimulate ONLY the animation state over the
+				// rewritten ticks (press .. now) so model state ends exactly where
+				// a predicted swing would have left it - we only render the current
+				// frame, never the replay. Movement prediction is not touched.
+				if (const auto pLocal = H::Entities.GetLocal(); pLocal && pLocal->IsAlive()
+					&& I::Input && I::Input->CAM_IsThirdPerson())
+				{
+					if (const auto* pStoredAnim = Get(iSeq); pStoredAnim)
+					{
+						if (auto pAnimState = pLocal->m_PlayerAnimState(); pAnimState)
+						{
+							pAnimState->DoAnimationEvent(PLAYERANIMEVENT_ATTACK_PRIMARY, 0);
+							const float flOldTime = I::GlobalVars->curtime;
+							const float flOldFrame = I::GlobalVars->frametime;
+							const float flPressTime = TICKS_TO_TIME(float(pStoredAnim->iTickCount));
+							const int iSteps = MeleeTiming::ResolveCommands(pWeapon);
+							I::GlobalVars->frametime = TICK_INTERVAL;
+							for (int i = 0; i < iSteps; i++)
+							{
+								I::GlobalVars->curtime = flPressTime + (i + 1) * TICK_INTERVAL;
+								pAnimState->Update(pLocal->m_angEyeAngles().y, pLocal->m_angEyeAngles().x);
+							}
+							I::GlobalVars->curtime = flOldTime;
+							I::GlobalVars->frametime = flOldFrame;
+							pLocal->InvalidateBoneCache();
+						}
+					}
+				}
 			}
 			// No m_nCommandsPredicted reset here: the press only added a button and a seed
 			// to a command 14 ticks back. Movement was never edited, so forcing the engine
