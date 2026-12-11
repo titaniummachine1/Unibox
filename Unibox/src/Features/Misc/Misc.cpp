@@ -924,22 +924,13 @@ void SmartAvoidRun(CTFPlayer* pLocal, CUserCmd* pCmd)
 		if (auto pEnt = I::ClientEntityList->GetClientEntity(iAssist))
 			if (auto pFoe = pEnt->As<CTFPlayer>(); pFoe && pFoe->IsAlive())
 				pFocus = pFoe;
-	// No assist target (e.g. just holding W into someone): focus the nearest enemy
-	// we're walking into, so ground avoidance still slides around them.
-	if (!pFocus)
-	{
-		float flBest = 220.f * 220.f;
-		for (auto pEntity : H::Entities.GetGroup(EntityEnum::PlayerEnemy))
-		{
-			if (!pEntity || pEntity->IsDormant())
-				continue;
-			auto pFoe = pEntity->As<CTFPlayer>();
-			if (!pFoe || !pFoe->IsAlive())
-				continue;
-			const float d = pFoe->m_vecOrigin().DistToSqr(pLocal->m_vecOrigin());
-			if (d < flBest) { flBest = d; pFocus = pFoe; }
-		}
-	}
+	// Ground movement belongs to the player: this is a bhop assist, so the gate
+	// below stops it whenever we are on the ground. The ONLY ground exception is a
+	// real trickstab assist target (spy + knife, assist enabled), which is what
+	// pFocus is. It used to fall back to "nearest enemy within 220 hu" when no
+	// assist target existed, and that armed pFocus with an ordinary enemy, so this
+	// gate never fired while holding W next to someone and the assist steered the
+	// player straight at them. The fallback is gone; the gate itself is untouched.
 	if (pLocal->m_hGroundEntity() && !pFocus)
 		return;
 
@@ -1643,9 +1634,19 @@ void CMisc::FastMovement(CTFPlayer* pLocal, CUserCmd* pCmd)
 	case 1:
 	{
 		const bool bDucking = pLocal->IsDucking() || (pCmd->buttons & IN_DUCK);
+		// This trick negates forwardmove and flips the command yaw by ~180 degrees, which
+		// is only correct while the command yaw is still the CAMERA yaw. If an aim (or a
+		// swing at resolve time) already owns the command angles, the flip lands on top of
+		// that angle and the negated move sends the player along the AIM direction - the
+		// "holding W walks me at the target with my view untouched" bug. Never fake angles
+		// somebody else owns.
+		auto pWepNow = H::Entities.GetWeapon();
 		if ((bDucking ? !Vars::Misc::Movement::DuckSpeed.Value : !Vars::Misc::Movement::FastAccelerate.Value)
 			|| F::AntiCheatCompatibility.Active()
-			|| G::Attacking == 1 || F::Ticks.m_bDoubletap || F::Ticks.m_bRecharge)
+			|| G::Attacking == 1 || F::Ticks.m_bDoubletap || F::Ticks.m_bRecharge
+			|| G::PSilentAngles || G::SilentAngles
+			|| (pWepNow && pWepNow->m_flSmackTime() > 0.f)
+			|| F::AimbotMelee.m_bFiringSolution)
 			return;
 
 		if (!(pCmd->buttons & (IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT))

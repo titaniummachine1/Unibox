@@ -908,11 +908,14 @@ void CAimbotMelee::Aim(CUserCmd* pCmd, Vec3& vAngles, int iMethod)
 	case Vars::Aimbot::General::AimTypeEnum::Silent:
 		if (G::Attacking == 1 || bUnsure)
 		{
-			// Aim owns ANGLES ONLY. It must not rewrite forwardmove/sidemove:
-			// movement is the player's, except inside a feature that explicitly
-			// owns it (auto warp replay, trickstab replay). Compensating here is
-			// what made the character feel moved with every melee feature off.
+			// Angles only, but the movement basis has to be preserved: pCmd->viewangles
+			// is the frame forwardmove/sidemove are measured in, so overwriting it without
+			// FixMovement turns a held W into "walk at the aim point" while the camera
+			// stays put. FixMovement re-expresses the same world-space wish in the new
+			// frame - it never rewrites where the player wanted to go.
+			const Vec3 vCmdAngles = pCmd->viewangles;
 			pCmd->viewangles = vAngles;
+			SDK::FixMovement(pCmd, vCmdAngles, pCmd->viewangles);
 			G::PSilentAngles = true;
 		}
 		break;
@@ -2697,12 +2700,21 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		DrawVisuals(pLocal, pWeapon, pCmd, tTarget, m_mPaths);
 
 		Aim(pCmd, tTarget.m_vAngleTo);
+		// The server resolves the swing on ONE command: the one where curtime passes
+		// m_flSmackTime (RemainingTicks == 0). Only that command's viewangles decide the
+		// hit, so the forced silent angle is written there and nowhere else. Writing it
+		// across the whole windup rotated the movement basis for all 14 windup commands:
+		// the player walked wherever the aim pointed while his camera never moved.
 		if (pWeapon->m_flSmackTime() > 0.f
+			&& MeleeTiming::RemainingTicks(pWeapon) == 0
 			&& (Vars::Aimbot::General::AimType.Value == Vars::Aimbot::General::AimTypeEnum::Silent
 			|| Vars::Aimbot::General::AimType.Value == Vars::Aimbot::General::AimTypeEnum::Locking))
 		{
-			// Angles only. No FixMovement: a swing never rewrites the player's strafe.
+			// FixMovement re-expresses the SAME world-space wish direction in the rotated
+			// frame, so the aim turns the command and never drags the player's feet.
+			const Vec3 vCmdAngles = pCmd->viewangles;
 			pCmd->viewangles = tTarget.m_vAngleTo;
+			SDK::FixMovement(pCmd, vCmdAngles, pCmd->viewangles);
 			G::PSilentAngles = true;
 		}
 		// Swing truth for dt/pan melee, AFTER the solved aim is applied (logging at
