@@ -340,17 +340,15 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	if (pWeapon->m_flSmackTime() > 0.f && F::Ticks.m_bDoubletap)
 		m_flRange = std::max(m_flRange, m_flPressRange);
 
-	// Reverse causality owns the swing whenever it is armed by its own toggles, and swing
-	// prediction does not run alongside it: two consumers of one hit was the source of both
-	// the misses and the "which one pressed" confusion. It is NOT a sub-option of swing
-	// prediction - with prediction off, reverse causality runs exactly the same.
-	if (MeleeTiming::SwingBufferAllowed())
-	{
-		m_iSimulatedTicks = m_iSwingTicks = m_iDoubletapTicks = 0;
-		m_bShouldSwing = m_bSimulatedLocal = false;
-		return;
-	}
-
+	// Swing prediction is the fallback tier BELOW the RC stamp, so it must run
+	// whenever the stamp did not fire this tick. The stamp block already ran
+	// (with sim ticks zeroed, real records only) and returns on a successful
+	// stamp; reaching UpdateInfo means RC could not stamp - window still
+	// filling, buffer gate refused, backdated slot in cooldown, or no
+	// stampable (server-known) record - and the forecast sim is exactly what
+	// the fallbacks below need. Zeroing prediction merely because RC toggles
+	// are on deleted the fallback entirely and left the aimbot unable to
+	// swing at all in those states.
 	m_iSimulatedTicks = GetSwingTime(pWeapon), m_iSwingTicks = GetSwingTime(pWeapon, false);
 	m_iDoubletapTicks = MeleeAvailableShiftTicks(pWeapon);
 
@@ -2033,6 +2031,10 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	if (iLen <= 0 || iLen > iMaxPacket)
 		return false;
 
+	// A verified AutoWarp commit owns the stream outright: an RC window left
+	// open would keep delaying the replayed commands (ManagePacket hands the
+	// send decision to the hold) and desync the sequence from the plan.
+	F::PacketBuffer.CancelMeleeHold("autowarp");
 	m_bWarpCommitting = true;
 	m_iWarpEnt = tPlan.pBestEnt->entindex();
 	m_iWarpStep = 0;
@@ -2630,7 +2632,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 	// then runs (commands held, server never sees them) until the standard aimbot
 	// swing check connects, and the press is written back into the held set so the
 	// smack finalizes on the newest command.
-	if (!m_iDoubletapTicks && Vars::Aimbot::General::AutoShoot.Value
+	if (!F::Ticks.m_bDoubletap && !F::Ticks.m_bWarp && Vars::Aimbot::General::AutoShoot.Value
 		&& MeleeTiming::SwingBufferAllowed() && !F::PacketBuffer.MeleeHoldActive())
 	{
 		const int iLead = MeleeTiming::ResolveCommands(pWeapon);
@@ -2655,10 +2657,11 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				if (!MeleeContactIn(pLocal, pWeapon, tTarget.m_pEntity, iDepth, &iContact))
 					continue;
 				// Any predicted contact inside the horizon arms the ring - including
-				// contact 0 (target acquired already in reach): the ordinary press is
-				// suppressed for players while RC is armed, so the stamp is the only
-				// press that can fire. A late arm just fills the window at closer
-				// range; it must never fall back to a normal swing.
+				// contact 0 (target acquired already in reach). If the fill cannot
+				// complete before the forecast hit, the stamp is refused that tick
+				// and the ordinary press below is the fallback (DT if enabled,
+				// otherwise swing prediction) - the window never delays a swing
+				// into a hug.
 				if (F::PacketBuffer.PrimeMeleeHold(iDepth))
 					g_CombatTelemetry.LogEvent("MELEE_HOLD_PRIME", std::format(
 						"{{\"ent\":{},\"lead\":{},\"depth\":{},\"gap\":{:.1f},\"contact\":{}}}",
@@ -2671,9 +2674,14 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 
 	int iSwingOffset = 0;
 	bool bCanBuffer = false;
-	if (!m_iDoubletapTicks && Vars::Aimbot::General::AutoShoot.Value
+	bool bStampWindowRan = false;
+	// RC tier: gate on an actual DT/warp SEQUENCE owning the stream, not on
+	// banked potential (m_iDoubletapTicks) - a charging bank must not disable
+	// the stamp, since AutoWarp/DT are handled by their own earlier tiers.
+	if (!F::Ticks.m_bDoubletap && !F::Ticks.m_bWarp && Vars::Aimbot::General::AutoShoot.Value
 		&& (bCanBuffer = F::PacketBuffer.CanMeleeBufferSwing(pLocal, pWeapon, iSwingOffset)))
 	{
+		bStampWindowRan = true;
 		m_mRecordMap.clear(); m_mPaths.clear();
 		m_vEyePos = pLocal->GetShootPos();
 		m_flRange = pWeapon->GetSwingRange();
@@ -2824,17 +2832,20 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		// Only the knife commit's own hold window may suppress, and only for
 		// the knife - a pan/other melee must never be blocked by it.
 		const bool bKnifeHold = pWeapon->GetWeaponID() == TF_WEAPON_KNIFE && F::AutoTrickstab.ShouldSuppressPress();
+		// Tiered fallback: the RC stamp already had first refusal this tick
+		// (its block returns on a successful stamp). If it did not fire -
+		// window still filling, buffer gate refused (incl. the backdated
+		// slot landing in cooldown, where initiating the swing back then
+		// was physically impossible), or no stampable record - the
+		// ordinary press runs THIS tick and cancels the window: DT-armed
+		// instant hit when doubletap is enabled, otherwise the swing
+		// prediction press, otherwise (prediction off) the regular
+		// present-tick aimbot press. RC worst case is exactly that
+		// fallback, never a suppressed swing.
 		if (Vars::Aimbot::General::AutoShoot.Value && bTrickstabAttackAllowed && bKnifeStabLegal && !bKnifeHold
 			&& pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack
-			// Reverse causality owns the trigger for players: while it is armed the
-			// ordinary press never fires - not while the window is open, and not
-			// before it. Letting the normal aimbot swing here would spend the windup
-			// in the present instead of stamping the press into the held set, where
-			// the server (which has never seen those commands) resolves the smack on
-			// the newest command right now. Anything that is not a player target
-			// keeps its ordinary press.
-			&& !F::PacketBuffer.MeleeHoldActive()
-			&& !(MeleeTiming::SwingBufferAllowed() && tTarget.m_iTargetType == TargetEnum::Player)
+			&& (!F::PacketBuffer.MeleeHoldActive() || !bCanBuffer || bStampWindowRan
+				|| !I::ClientState || I::ClientState->chokedcommands < MeleeTiming::ResolveCommands(pWeapon))
 			&& (Vars::Aimbot::General::AimType.Value != Vars::Aimbot::General::AimTypeEnum::LegitForBots
 				|| F::BotUtils.IsLegitAimReady(tTarget.m_pEntity->entindex())))
 		{
@@ -2856,11 +2867,14 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			G::AimTarget = { tTarget.m_pEntity->entindex(), I::GlobalVars->tickcount, 0 };
 			// Doubletap is TRANSPORT, not a fire condition. The shift only arms on
 			// the tick the swing truly goes out (weapon ready, smack not started),
-			// and spends whatever the bank holds - full, partial, or none.
+			// and spends whatever the bank holds - full, partial, or none. This
+			// press is also the RC fallback tier: the hold was cancelled above,
+			// so a DT-enabled config gets its instant hit here instead of a
+			// stamp that was physically impossible (FakeLagOwnsStream yields
+			// while m_bDoubletap is armed, in Ticks.cpp).
 			const int iBank = F::Ticks.m_iShiftedTicks;
 			if (iBank > 0 && pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack
 				&& !IsChargeBusy() && !F::Ticks.m_bDoubletap && Vars::Doubletap::Doubletap.Value
-				&& !(Vars::Fakelag::FakeLagBuffer.Value && Vars::Aimbot::Melee::ReverseCausality.Value)
 				&& !F::Ticks.m_bWarp && !F::AutoRocketJump.IsRunning())
 			{
 				F::Ticks.m_bDoubletap = true;

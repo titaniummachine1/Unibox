@@ -19,9 +19,20 @@ bool MeleeHoldTickbaseExempt(int iCommand);
 // Fake lag owns the stream only in RC mode: the buffer toggle alone does nothing
 // (PrimeMeleeHold requires both toggles), so every no-shift gate keys on both.
 // Gating on the buffer alone killed AutoWarp/doubletap with RC merely toggled off.
+//
+// Ownership is tiered, though: an ACTIVE higher-tier sequence outranks the RC
+// toggles. RC is below AutoWarp and above swing prediction, and DT is the
+// fallback when a stamp is physically impossible - so while an AutoWarp /
+// trickstab commit is replaying, or a doubletap spend is armed, the shift
+// machinery must run normally or the sequence dies mid-flight (Recharge
+// clearing m_bWarp ended ReplayWarp on its first tick under RC toggles).
 static bool FakeLagOwnsStream()
 {
-	return Vars::Fakelag::FakeLagBuffer.Value && Vars::Aimbot::Melee::ReverseCausality.Value;
+	if (!Vars::Fakelag::FakeLagBuffer.Value || !Vars::Aimbot::Melee::ReverseCausality.Value)
+		return false;
+	if (F::AimbotMelee.IsWarpActive() || F::AutoTrickstab.IsCommitting() || F::Ticks.m_bDoubletap)
+		return false;
+	return true;
 }
 #include "../Createmove/Createmove.h"
 #include "../ImGui/IndicatorPanel.h"
@@ -327,24 +338,27 @@ void CTicks::Recharge(CTFPlayer* pLocal)
 			|| Vars::Aimbot::Melee::AutoWarp.Value || Vars::Aimbot::Melee::AutoTrickstab.Value
 			|| (Vars::AutoPeek::Enabled.Value && (Vars::AutoPeek::Warp.Value && F::Misc.IsPeekReturning()
 				|| F::PacketBuffer.ShouldWarpBack()) && !F::AntiCheatCompatibility.Active());
-		// The melee RC hold is pure packet delay, never a tick shift. While it owns the
-		// stream it must not be charged/spent by the recharge bank - even if another
-		// consumer (AutoTrickstab, etc.) is enabled - or the window turns into a warp +
-		// recharge cycle instead of a retroactive swing. Neutralise the bank for it.
-		if (!bConsumer || F::PacketBuffer.MeleeHoldActive() || FakeLagOwnsStream())
+		// No consumer at all: no bank may exist, or recharge would choke/spend
+		// ticks nobody asked for (the "doubletap with doubletap off" drift).
+		if (!bConsumer)
 		{
-			// Keep the counter itself at zero as well. It increments unconditionally in
-			// MoveFunc, so leaving it alone made the bank bar fill to max and look like
-			// a charge that was being accumulated for nothing - and anything read from
-			// it later (dt, warp, melee) would have found a full bank waiting.
-			// Fake lag buffer is pure delayed sending on a natural tickbase: while it
-			// is on there is no bank, no recharge and no shift state at all.
-			if (FakeLagOwnsStream())
-				m_bDoubletap = m_bWarp = false, m_eWarpOwner = EWarpOwner::None;
+			m_bDoubletap = m_bWarp = false, m_eWarpOwner = EWarpOwner::None;
 			m_bRecharge = m_bRechargeQueue = false;
 			m_iDeficit = 0;
 			m_iShiftedTicks = m_iShiftedGoal = 0;
 			m_bShifted = false;
+			return;
+		}
+		// The melee RC hold is pure packet delay, never a tick shift. While a hold
+		// is actually OPEN the bank pauses - kept, not zeroed: zeroing it on every
+		// primer open meant AutoWarp/DT could never finish charging in RC mode (a
+		// primer opens ~20 ticks before contact and the planner needs >=14 banked
+		// ticks to commit). Spending is separately gated on MeleeHoldActive /
+		// FakeLagOwnsStream at the Warp/Doubletap sites, so a paused bank cannot
+		// turn the hold window into a warp + recharge cycle.
+		if (F::PacketBuffer.MeleeHoldActive())
+		{
+			m_bRecharge = m_bRechargeQueue = false;
 			return;
 		}
 	}
