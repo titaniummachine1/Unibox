@@ -823,7 +823,7 @@ bool CPacketBuffer::PrepareRollingSend()
 	// are NOT touched: the live input is converted to a world direction using the
 	// current yaw, then re-projected into each slot's own yaw, so every slot walks
 	// the same world line while each command keeps its own aim angles.
-	if (bShiftPath)
+	if (bShiftPath && !m_bSwingRoll)
 	{
 		if (!m_tRollingWindow.BuildShifted(m_aRollingShifted.data(), iPatchCount - 1,
 			[this](const CUserCmd&, CUserCmd& tTo)
@@ -877,7 +877,7 @@ bool CPacketBuffer::PrepareRollingSend()
 	for (std::size_t i = 0; i < iPatchCount; ++i)
 	{
 		const int iSequence = m_tRollingBatch.firstSequence + static_cast<int>(i);
-		const CUserCmd tStaged = bShiftPath && i ? m_aRollingShifted[i - 1].command : m_tRollingBatch.commands[i];
+		const CUserCmd tStaged = (bShiftPath && !m_bSwingRoll && i) ? m_aRollingShifted[i - 1].command : m_tRollingBatch.commands[i];
 		if (!PatchVerifiedCmd(iSequence, [&](CUserCmd* pCmd) { *pCmd = tStaged; }))
 		{
 			// The whole range was validated above. Restore every original if
@@ -958,14 +958,14 @@ void CPacketBuffer::ConfirmRollingSend()
 	const bool bCommit = m_tRollingBatch.commit;
 	const bool bEndSession = m_tRollingBatch.endSession;
 	const bool bShiftPath = !bCommit && !bEndSession;
-	const std::size_t iShiftedCount = bShiftPath ? m_iRollingPatchedCount - 1 : 0;
+	const std::size_t iShiftedCount = (bShiftPath && !m_bSwingRoll) ? m_iRollingPatchedCount - 1 : 0;
 	if (!m_tRollingWindow.ConfirmSent(m_tRollingBatch))
 	{
 		CancelRollingSend();
 		m_bRollingDrainPending = true;
 		return;
 	}
-	if (bShiftPath && !m_tRollingWindow.ReplaceUnsent(m_aRollingShifted.data(), iShiftedCount))
+	if (iShiftedCount && !m_tRollingWindow.ReplaceUnsent(m_aRollingShifted.data(), iShiftedCount))
 	{
 		g_CombatTelemetry.LogEvent("FAKEPEEK_ROLLING_SHIFT_FAILED", "{}");
 		m_bRollingDrainPending = true;
@@ -1303,6 +1303,14 @@ bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 		return fReject("weapon");
 	if (pWeapon->m_flSmackTime() > 0.f || !G::CanPrimaryAttack)
 		return fReject("notready");
+	// One press per swing. Locally the weapon still reads smack < 0 until the server's
+	// update arrives, so without this latch every tick re-stamped a NEW command: the log
+	// showed 1090 stamps in seconds, the server received an attack on every command (the
+	// attack-sound spam) and prediction never agreed a swing was in progress. Hold until
+	// the resolve window passes or the damage event clears the latch.
+	if (m_iBufferedSwingCmd > 0 && I::GlobalVars
+		&& I::GlobalVars->tickcount - m_iBufferedSwingTick <= MeleeTiming::SmackResolveCommands(pWeapon) + 2)
+		return fReject("inflight");
 	if (F::Ticks.m_bDoubletap || F::Ticks.m_bWarp || F::Ticks.m_bRecharge || F::Ticks.m_iShiftedTicks != F::Ticks.m_iShiftedGoal)
 		return fReject("transport");
 
