@@ -1156,6 +1156,11 @@ bool CPacketBuffer::MeleeBufferReachable(CTFPlayer* pLocal, CTFWeaponBase* pWeap
 			pPlayer->m_vecOrigin() + pPlayer->m_vecMaxs());
 		const float flGap = vEye.DistTo(vClosest);
 		const float flTheirTravel = pPlayer->m_vecVelocity().Length2D() * flSeqTime;
+		// Already swingable right now: the aimbot can press immediately, so buffering
+		// would only add latency to a hit that needs none. The ring is for the case that
+		// does not exist yet - out of range, but reachable inside the sequence.
+		if (flGap <= flRange + 1.f)
+			continue;
 		if (flGap <= flRange + flMyTravel + flTheirTravel)
 			return true;
 	}
