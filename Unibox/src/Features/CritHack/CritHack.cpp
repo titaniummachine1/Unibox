@@ -88,7 +88,14 @@ int GetMeleeCritRandomSeed(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 	if (!pLocal || !pWeapon || pWeapon->GetSlot() != SLOT_MELEE)
 		return 0;
 	const int iMask = (pWeapon->entindex() << 16) | (I::EngineClient->GetLocalPlayer() << 8);
-	const float flChance = 0.15f * pLocal->GetCritMult()
+	// Search at the MINIMUM crit multiplier (1.0), not the client's current one.
+	// The server rolls with its own GetCritMult (1.0-4.0 from recent damage events,
+	// tf_player_shared.cpp:9100) at the moment it processes the held batch - up to
+	// a ping plus the window later - and that value decays toward 1.0 between
+	// engagements. A seed chosen against a 4x client threshold (roll < 6000) can
+	// therefore miss server-side at 1x (roll < 1500), which made the same seed
+	// crit sometimes and not others. At 1.0x the seed crits at any multiplier.
+	const float flChance = TF_DAMAGE_CRIT_CHANCE_MELEE
 		* SDK::AttribHookValue(1.f, "mult_crit_chance", pWeapon);
 	// Never hand out the same seed value twice in a row: after a crit roll the
 	// SERVER weapon's current seed is (value ^ mask), and replaying that value
