@@ -619,10 +619,12 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 			// Run CritHack's own swing initiation on the press command: bucket state,
 			// request logic (ForceCrits / AlwaysMeleeCrit / desync) and the safe seed
 			// search are exactly a normal melee swing's. PredictCmdNum returns the
-			// crit command number; Run() would renumber the command to it, which a
-			// held command cannot do - so take only its seed, written exactly as
-			// Run() writes it. The server rolls (seed ^ melee mask) into a crit by
-			// construction whenever CritHack requested one and the bucket allows.
+			// crit command number. Apply it exactly as Run() does - renumber +
+			// seed - because the server recomputes random_seed from command_number
+			// on receipt (usercmd.cpp:280, MD5_PseudoRandom(command_number)): the
+			// seed field alone never reaches the server, the NUMBER carries the
+			// crit. Batch order is unchanged; only this one held slot's number
+			// moves, same as a renumbered live swing.
 			if (const auto pLocal = H::Entities.GetLocal(); pLocal && pLocal->IsAlive()
 				&& !F::AntiCheatCompatibility.Active())
 			{
@@ -633,6 +635,7 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 					{
 						iCritSeed = MD5_PseudoRandom(iCritCmd) & std::numeric_limits<int>::max();
 						pCmd->random_seed = iCritSeed;
+						pCmd->command_number = iCritCmd;
 					}
 
 					// Does the written seed actually roll a crit server-side? Test
