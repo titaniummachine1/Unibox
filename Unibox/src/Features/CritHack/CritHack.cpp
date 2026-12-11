@@ -90,8 +90,17 @@ int GetMeleeCritRandomSeed(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 	const int iMask = (pWeapon->entindex() << 16) | (I::EngineClient->GetLocalPlayer() << 8);
 	const float flChance = 0.15f * pLocal->GetCritMult()
 		* SDK::AttribHookValue(1.f, "mult_crit_chance", pWeapon);
+	// Never hand out the same seed value twice in a row: after a crit roll the
+	// SERVER weapon's current seed is (value ^ mask), and replaying that value
+	// hits the no-reseed guard (tf_weaponbase_melee.cpp:1081) - the roll then
+	// comes off the continuing stream instead of the fresh seed we searched.
+	// The client-side m_iCurrentSeed cannot see this: it diverges from the
+	// server's the moment a cosmetic local Smack rolls with a different seed.
+	static int s_iLastSeedValue = 0;
 	for (int i = 1; i <= 512; i++)
 	{
+		if (i == s_iLastSeedValue)
+			continue;
 		const int iSeed = (i ^ iMask) & std::numeric_limits<int>::max();
 		// The server only reseeds when the computed seed differs from the weapon's
 		// current one (tf_weaponbase_melee.cpp:1081); an equal seed rolls on the
@@ -101,7 +110,10 @@ int GetMeleeCritRandomSeed(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 		SDK::RandomSeed(iSeed);
 		const int iRandom = SDK::RandomInt(0, 9999);
 		if (iRandom < flChance * 10000.f)
+		{
+			s_iLastSeedValue = i;
 			return i;
+		}
 	}
 	return 0;
 }
