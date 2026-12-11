@@ -639,6 +639,27 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 			// direction would rotate with the aim - the player would walk at the target.
 			SDK::FixMovement(pCmd, vOld, pCmd->viewangles);
 			G::PSilentAngles = true;
+			// Cosmetic sync only: recreate the local weapon state PrimaryAttack set
+			// on the press tick. m_flSmackTime is not networked, and the client never
+			// predicted the backdated press, so without this the local swing
+			// animation/impact trails the server by a round trip. With it, this
+			// tick's ItemPostFrame runs Smack() - the viewmodel jumps straight to
+			// the hit animation, in sync with the server resolve. The next-attack
+			// value mirrors the server's own press-time calculation and is
+			// overwritten by the networked var when the update arrives.
+			if (const auto pWeapon = H::Entities.GetWeapon(); pWeapon && pWeapon->GetSlot() == SLOT_MELEE
+				&& pWeapon->m_flSmackTime() <= 0.f)
+			{
+				const auto* pStored = Get(iSeq);
+				const float flDelay = pWeapon->GetSmackDelay();
+				if (pStored && flDelay > 0.f)
+				{
+					const float flPressTime = TICKS_TO_TIME(float(pStored->iTickCount));
+					pWeapon->m_flSmackTime() = flPressTime + flDelay;
+					pWeapon->m_flNextPrimaryAttack() = std::max(pWeapon->m_flNextPrimaryAttack(),
+						flPressTime + pWeapon->GetFireRate());
+				}
+			}
 			// No m_nCommandsPredicted reset here: the press only added a button and a seed
 			// to a command 14 ticks back. Movement was never edited, so forcing the engine
 			// to replay the whole choke re-simulates movement for nothing - that replay is
