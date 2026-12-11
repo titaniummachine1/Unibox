@@ -357,13 +357,13 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		const int iOutLatencyTicks = pNetChan ? std::max(TIME_TO_TICKS(std::max(pNetChan->GetLatency(FLOW_OUTGOING), 0.f)), 0) : 0;
 		const int iChokeMargin = std::max(I::ClientState ? I::ClientState->chokedcommands : 0, 1);
 		const int iChargeWindow = std::max(iOutLatencyTicks + iChokeMargin, 2);
-		const int iTicksToSmack = TIME_TO_TICKS(std::max(pWeapon->m_flSmackTime() - I::GlobalVars->curtime, 0.f));
+		const int iTicksToSmack = MeleeTiming::RemainingTicks(pWeapon);
 		m_iSimulatedTicks = std::max(iTicksToSmack, 1);
 		m_iSwingTicks = std::max(iTicksToSmack - iChargeWindow, 1);
 	}
 
 	const int iSmackLeft = pWeapon->m_flSmackTime() > 0.f
-		? TIME_TO_TICKS(std::max(pWeapon->m_flSmackTime() - I::GlobalVars->curtime, 0.f))
+		? MeleeTiming::RemainingTicks(pWeapon)
 		: m_iSwingTicks;
 	m_iSimulatedTicks = std::min(m_iSimulatedTicks, iSmackLeft);
 
@@ -2196,7 +2196,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				if (m_flLastSmackTime != pWeapon->m_flSmackTime())
 					m_iChargeTicks = 0;
 				m_iChargeTicks++;
-				const int iTicksToSmack = TIME_TO_TICKS(std::max(pWeapon->m_flSmackTime() - I::GlobalVars->curtime, 0.f));
+				const int iTicksToSmack = MeleeTiming::RemainingTicks(pWeapon);
 				const int iSmackFull = GetSwingTime(pWeapon, false);
 				const bool bEarly = Vars::Aimbot::Melee::ChargeTiming.Value == Vars::Aimbot::Melee::ChargeTimingEnum::Early;
 				const float flCurTime = I::GlobalVars->curtime;
@@ -2303,7 +2303,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 					G::SendPacket = true;
 				if (F::Ticks.m_bDoubletap && F::Ticks.GetTicks(pWeapon) > 0)
 				{
-					const int iTicksToSmack = TIME_TO_TICKS(std::max(pWeapon->m_flSmackTime() - I::GlobalVars->curtime, 0.f));
+					const int iTicksToSmack = MeleeTiming::RemainingTicks(pWeapon);
 					F::Ticks.m_bDoubletap = true;
 					F::Ticks.m_iShiftedGoal = std::min(F::Ticks.m_iShiftedGoal, std::max(F::Ticks.m_iShiftedTicks - std::max(iTicksToSmack, 1), 0));
 				}
