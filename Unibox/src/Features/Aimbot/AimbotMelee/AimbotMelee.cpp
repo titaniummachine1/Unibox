@@ -492,7 +492,11 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			m_bSimulatedLocal = true;
 		}
 
-		if (i < m_iSimulatedTicks - m_iDoubletapTicks)
+		// Step targets to the same tick the eye is captured at (iResolveAt): the
+		// sim record and the eye must describe the same tick. Gating on
+		// m_iSimulatedTicks - m_iDoubletapTicks shrank the target horizon as the
+		// bank grew, silently disabling the forecast record at full bank.
+		if (i < iResolveAt)
 		{
 			for (auto& tTarget : vTargets)
 				fStepTarget(tTarget);
@@ -2011,7 +2015,19 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 
 	// Confirmed-hit-only: commit and swing ONLY when the planner verified a hit.
 	if (!tPlan.bFound || tPlan.iBestLen < 0 || !tPlan.pBestEnt)
+	{
+		static int s_iLastNoPlanLog = -1000;
+		const int iTickNow = I::GlobalVars ? I::GlobalVars->tickcount : 0;
+		if (iTickNow - s_iLastNoPlanLog >= 66)
+		{
+			s_iLastNoPlanLog = iTickNow;
+			g_CombatTelemetry.LogEvent("AUTOWARP_NOPLAN", std::format(
+				"{{\"maxPacket\":{},\"bank\":{},\"targets\":{},\"preview\":{},\"smackT\":{},\"canPri\":{}}}",
+				iMaxPacket, F::Ticks.m_iShiftedTicks, int(vTargets.size()),
+				tPlan.vPreviewPath.empty() ? 0 : 1, iSmackTicks, G::CanPrimaryAttack ? 1 : 0));
+		}
 		return false;
+	}
 
 	const int iLen = tPlan.iBestLen;
 	if (iLen <= 0 || iLen > iMaxPacket)
@@ -2598,6 +2614,16 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		return;
 	}
 
+	// AutoWarp is the top of the melee hierarchy: it plans first, every tick, and a
+	// verified commit owns the tick outright (bypassing RC and swing prediction).
+	// Only when no plan validates - bank too small to shift the rest, target out of
+	// every plan's reach - do the consumers below get the tick: RC's primer/stamp
+	// when armed, otherwise swing prediction for the first ticks until banked
+	// ticks can shift the remainder. Planning used to run after the ordinary loop,
+	// where swing prediction's press always starved it.
+	if (RunAutoWarp(pLocal, pWeapon, pCmd, vTargets))
+		return;
+
 	// ── Reverse causality primer ────────────────────────────────────────────────
 	// Open the window on exactly the tick whose windup ends when the swing trace first
 	// connects - not when the target is merely near, and not permanently. The ring
@@ -3081,8 +3107,8 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		}
 	}
 
-	if (!bHitAny && Vars::Aimbot::General::AutoShoot.Value)
-		RunAutoWarp(pLocal, pWeapon, pCmd, vTargets);
+	// AutoWarp planning already ran at the top of Run (highest priority); a commit
+	// there owns every tick until it ends. Nothing to do at the bottom any more.
 }
 
 static inline int GetAttachment(CBaseObject* pBuilding, int i)
