@@ -697,8 +697,8 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 			// to replay the whole choke re-simulates movement for nothing - that replay is
 			// what shifted the local player. PatchVerifiedCmd already skips it for this edit.
 			g_CombatTelemetry.LogEvent("MELEE_HOLD_STAMP", std::format(
-				"{{\"cmd\":{},\"resolve\":{},\"aimYaw\":{:.2f},\"tick\":{},\"held\":{}}}",
-				iSeq, iResolveSeq, vAim.y, m_iMeleeEditTick, iHeld));
+				"{{\"cmd\":{},\"resolve\":{},\"aimYaw\":{:.2f},\"tick\":{},\"held\":{},\"seed\":{}}}",
+				iSeq, iResolveSeq, vAim.y, m_iMeleeEditTick, iHeld, iSeed));
 		}
 		else
 		{

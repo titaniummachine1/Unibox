@@ -93,6 +93,11 @@ int GetMeleeCritRandomSeed(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 	for (int i = 1; i <= 512; i++)
 	{
 		const int iSeed = (i ^ iMask) & std::numeric_limits<int>::max();
+		// The server only reseeds when the computed seed differs from the weapon's
+		// current one (tf_weaponbase_melee.cpp:1081); an equal seed rolls on the
+		// continuing RNG stream instead. Mirror IsCritSeed's guard.
+		if (iSeed == pWeapon->m_iCurrentSeed())
+			continue;
 		SDK::RandomSeed(iSeed);
 		const int iRandom = SDK::RandomInt(0, 9999);
 		if (iRandom < flChance * 10000.f)
