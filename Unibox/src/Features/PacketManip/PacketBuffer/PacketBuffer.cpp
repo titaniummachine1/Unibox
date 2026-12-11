@@ -649,10 +649,12 @@ void CPacketBuffer::PrePrediction(CTFPlayer* pLocal, CUserCmd* pCmd)
 	// Only freeze on the tick a roll really started. The old mirror of the
 	// pre-start predicate also fired when StartRolling had refused (wrong
 	// weapon, channel busy), freezing movement that no roll owned.
-	// A cloak roll owns the same window but not the movement domain: it delays a
-	// button, so the player keeps walking at full speed while the server is behind.
-	const bool bStartedNow = !m_bCloakRoll && !bWasActive && m_tRollingWindow.Active();
-	m_bPeekOwnsMovement = !m_bCloakRoll
+	// A cloak roll and a swing roll own the same window but NOT the movement domain:
+	// one delays a button, the other only makes the attack bit retroactive. Both keep
+	// walking at full speed while the server is behind - leaving them in this predicate
+	// was the freeze-in-place on contact.
+	const bool bStartedNow = !m_bCloakRoll && !m_bSwingRoll && !bWasActive && m_tRollingWindow.Active();
+	m_bPeekOwnsMovement = !m_bCloakRoll && !m_bSwingRoll
 		&& (bStartedNow || (m_tRollingWindow.Active() && (!bEnabled || m_bPeekBudgetExhausted)));
 }
 
