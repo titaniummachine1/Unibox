@@ -250,6 +250,12 @@ static void AimbotWeapons()
 		FToggle(Vars::Aimbot::Melee::AutoBackstab);
 		FToggle(Vars::Aimbot::Melee::IgnoreRazorback);
 		FToggle(Vars::Aimbot::Melee::SwingPrediction);
+		PushTransparent(!Vars::Aimbot::Melee::SwingPrediction.Value);
+		{
+			FToggle(Vars::Aimbot::Melee::ReverseCausality);
+			FTooltip("Reverse causality swing: the button is written back into the held command window so the smack resolves on the newest command instead of 13 ticks after the press. Needs Fakelag -> Allow buffer; without it nothing is buffered.");
+		}
+		PopTransparent();
 		FToggle(Vars::Aimbot::Melee::WhipTeam);
 		FToggle(Vars::Aimbot::Melee::AutoTrickstab);
 		PushTransparent(!Vars::Aimbot::Melee::AutoTrickstab.Value);
@@ -995,8 +1001,6 @@ static void HvHTicks()
 			FToggle(Vars::Doubletap::Warp);
 			FToggle(Vars::Doubletap::RechargeTicks);
 			FToggle(Vars::Doubletap::AntiWarp);
-			FToggle(Vars::Doubletap::CloakWarp);
-			FTooltip("Fast decloak warp: while a decloak is fading, spend banked ticks so the server simulates them back to back. Both the 2s fade and the 2s no-attack lockout count server time, so they end sooner. Anti-warp decides whether the skip is walked back or left as a visible warp.");
 			FSlider(Vars::Doubletap::TickLimit);
 			FSlider(Vars::Doubletap::WarpRate);
 			FSlider(Vars::Doubletap::RechargeLimit);
@@ -1041,10 +1045,8 @@ static void HvHTicks()
 			FToggle(Vars::Fakelag::UnchokeOnAttack);
 			FToggle(Vars::Fakelag::RetainBlastJump);
 			FToggle(Vars::Fakelag::FakeDuck);
-			FToggle(Vars::Fakelag::MeleeSwingBuffer);
-			FToggle(Vars::Fakelag::FastCloak);
-			FToggle(Vars::Fakelag::FastDecloak);
-			FTooltip("Fast cloak: hold the cloak key and the press is held back with the packet window, then stamped on the window's oldest command when you release, so the fade starts up to 13 ticks earlier in server time. Fast decloak does the same for the decloak press, which also starts the 2s no-attack lockout earlier. Spy only; movement keeps streaming, only the button is delayed.");
+			FToggle(Vars::Fakelag::AllowBuffer);
+			FTooltip("Master switch for the packet buffer: may the rolling window hold commands at all. Nothing is buffered without it - auto peek and the melee reverse-causality swing each still need their own toggle on top of this one.");
 		}
 		PopDisabled();
 	} EndSection();

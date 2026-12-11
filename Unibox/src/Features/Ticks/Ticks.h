@@ -31,7 +31,6 @@ enum class EWarpOwner
 {
 	None,
 	Peek,
-	Cloak,
 	Generic,
 	Melee,
 	Trickstab

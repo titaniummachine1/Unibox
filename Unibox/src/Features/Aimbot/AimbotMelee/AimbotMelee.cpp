@@ -2096,7 +2096,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		{
 			s_iLastTick = I::GlobalVars->tickcount;
 			g_CombatTelemetry.LogEvent("MELEE_TOGGLES", std::format(
-				"{{\"auto\":{},\"chargeReach\":{},\"chargeBot\":{},\"trick\":{},\"trickAssist\":{},\"dt\":{},\"warp\":{},\"allowBuf\":{},\"revCaus\":{},\"cloakWarp\":{},\"swingPred\":{},\"autoShoot\":{},\"aimType\":{},\"fakelag\":{},\"wid\":{},\"sim\":{},\"resolve\":{},\"smack\":{:.3f},\"range\":{:.1f}}}",
+				"{{\"auto\":{},\"chargeReach\":{},\"chargeBot\":{},\"trick\":{},\"trickAssist\":{},\"dt\":{},\"warp\":{},\"allowBuf\":{},\"revCaus\":{},\"swingPred\":{},\"autoShoot\":{},\"aimType\":{},\"fakelag\":{},\"wid\":{},\"sim\":{},\"resolve\":{},\"smack\":{:.3f},\"range\":{:.1f}}}",
 				Vars::Aimbot::Melee::AutoWarp.Value ? 1 : 0,
 				Vars::Aimbot::Melee::ChargeReach.Value ? 1 : 0,
 				Vars::Aimbot::Melee::ChargeBot.Value ? 1 : 0,
@@ -2106,7 +2106,6 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				Vars::Doubletap::Warp.Value ? 1 : 0,
 				Vars::Fakelag::AllowBuffer.Value ? 1 : 0,
 				Vars::Aimbot::Melee::ReverseCausality.Value ? 1 : 0,
-				Vars::Doubletap::CloakWarp.Value ? 1 : 0,
 				Vars::Aimbot::Melee::SwingPrediction.Value ? 1 : 0,
 				Vars::Aimbot::General::AutoShoot.Value ? 1 : 0,
 				Vars::Aimbot::General::AimType.Value,

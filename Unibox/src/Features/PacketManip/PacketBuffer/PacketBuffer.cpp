@@ -369,6 +369,22 @@ static bool PatchVerifiedCmd(int iSequence, Fn&& fnEdit)
 {
 	if (iSequence <= 0)
 		return false;
+
+	// Hard law, not a feature toggle: a command number at or below the last one sent
+	// is already in the server's history, and the server drops anything older than the
+	// newest command it received. Backdating is therefore only physically possible for
+	// commands still held in the choke window; anything else is refused here, at the
+	// single point where a command can be rewritten.
+	if (!I::ClientState || iSequence <= I::ClientState->lastoutgoingcommand)
+	{
+		if (g_CombatTelemetry.IsCapturing())
+			g_CombatTelemetry.LogEvent("BACKDATE_REFUSED", std::format(
+				"{{\"seq\":{},\"lastSent\":{},\"choked\":{}}}",
+				iSequence, I::ClientState ? I::ClientState->lastoutgoingcommand : -1,
+				I::ClientState ? I::ClientState->chokedcommands : -1));
+		return false;
+	}
+
 	const int iSlot = iSequence % MULTIPLAYER_BACKUP;
 	if (!CanPatchBufferedCmd(iSequence))
 	{
@@ -466,6 +482,10 @@ bool CPacketBuffer::CanStartRolling(CTFPlayer* pLocal) const
 
 void CPacketBuffer::StartRolling(CTFPlayer* pLocal)
 {
+	// Master permission: no packet window may hold commands unless the buffer is
+	// allowed. The peek's own toggles decide intent, this decides transport.
+	if (!Vars::Fakelag::AllowBuffer.Value)
+		return;
 	if (m_tRollingWindow.Active() || !CanStartRolling(pLocal))
 		return;
 	const int iBase = I::ClientState->lastoutgoingcommand;
@@ -480,107 +500,12 @@ void CPacketBuffer::StartRolling(CTFPlayer* pLocal)
 	m_iPeekMovementTicks = 0;
 	m_bRollingZoomPending = false;
 	m_iRollingScopeLead = 7;
-	m_bCloakRoll = m_bCloakToInvisible = false;
 	m_bSwingRoll = false;
 	// Capture the pre-command state once: the rewritten window is simulated from
 	// here, and CanStartRolling already guarantees the player is at the anchor and
 	// near-stationary, so this is the anchor state.
 	F::MoveSim.Initialize(pLocal, s_tRollingAnchor, false, false, false);
 	m_bSnapValid = false;
-}
-
-bool CPacketBuffer::CanStartCloakRolling(CTFPlayer* pLocal, const CUserCmd* pCmd) const
-{
-	if (!pCmd || !(pCmd->buttons & IN_ATTACK2))
-		return false;
-	if (!pLocal || !pLocal->IsAlive() || pLocal->m_iClass() != TF_CLASS_SPY)
-		return false;
-	if (F::AntiCheatCompatibility.Active())
-		return false;
-
-	// Cloak and decloak are separate toggles because their fades are separate:
-	// 1.0s to go invisible (tf_spy_invis_time), 2.0s to come back
-	// (tf_spy_invis_unstealth_time) plus a 2.0s no-attack lockout
-	// (tf_spy_cloak_no_attack_time). The server toggles whichever state it last
-	// told us about, so the toggle that matters is the one for THIS transition.
-	const bool bToInvisible = !pLocal->InCond(TF_COND_STEALTHED);
-	if (bToInvisible ? !Vars::Fakelag::FastCloak.Value : !Vars::Fakelag::FastDecloak.Value)
-		return false;
-
-	// The server refuses a cloak below 10% meter (GetSpyCloakMeter() > 8.0f,
-	// tf_weapon_invis.cpp:211), so buffering it would buy lag for a no-op.
-	if (bToInvisible && pLocal->m_flCloakMeter() <= 8.f)
-		return false;
-
-	auto pNetChan = I::ClientState ? I::ClientState->m_NetChannel : nullptr;
-	const int iLimit = std::min(F::Ticks.m_iMaxUsrCmdProcessTicks, MAX_NEW_COMMANDS);
-	return iLimit >= 2 && I::ClientState && I::ClientState->chokedcommands == 0
-		&& m_iChokedRun == 0 && !m_iPendingSwingCmd && !F::Ticks.m_bWarp && !F::Ticks.m_bDoubletap
-		&& !F::Ticks.m_bRecharge && F::Ticks.m_iShiftedTicks == F::Ticks.m_iShiftedGoal
-		&& pNetChan && pNetChan->m_nChokedPackets == 0
-		&& pNetChan->m_nOutSequenceNr == I::ClientState->lastoutgoingcommand + 1;
-}
-
-void CPacketBuffer::StartCloakRolling(CTFPlayer* pLocal, CUserCmd* pCmd)
-{
-	if (m_tRollingWindow.Active() || !CanStartCloakRolling(pLocal, pCmd))
-		return;
-	const std::size_t iDepth = static_cast<std::size_t>(
-		NewCommandChokeLimitFor(F::Ticks.m_iMaxUsrCmdProcessTicks));
-	if (!iDepth || !m_tRollingWindow.Begin(I::ClientState->lastoutgoingcommand, iDepth))
-		return;
-	// Fast cloak: the consumer stages its own press against the ring's oldest slot at
-	// the moment it starts. The buffer does not know or care that this is a cloak.
-	StageRingEditOldest([](CUserCmd& tCmd) { tCmd.buttons |= IN_ATTACK2; });
-	m_bCloakRoll = true;
-	m_bCloakToInvisible = !pLocal->InCond(TF_COND_STEALTHED);
-	m_iRollingDepth = static_cast<int>(iDepth);
-	m_bRollingSendPrepared = m_bRollingCommitPending = m_bRollingDrainPending = false;
-	m_bRollingForceSend = false;
-	m_bRollingZoomPending = false;
-	m_iRollingScopeLead = 7;
-	m_iPeekMovementTicks = 0;
-	m_bSnapValid = false;
-	g_CombatTelemetry.LogEvent("FASTCLOAK_ROLL_START", std::format(
-		"{{\"seq\":{},\"toInvisible\":{},\"depth\":{}}}",
-		I::ClientState->lastoutgoingcommand + 1, m_bCloakToInvisible ? 1 : 0, m_iRollingDepth));
-}
-
-void CPacketBuffer::RunCloakRoll(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket)
-{
-	const bool bHeld = (pCmd->buttons & IN_ATTACK2) != 0;
-	// Nothing inside the window may carry the press: it is written back once, on the
-	// oldest command, at commit. Clearing it on the live command also keeps the
-	// engine's local weapon prediction from firing the press early.
-	pCmd->buttons &= ~IN_ATTACK2;
-
-	const bool bEnabled = m_bCloakToInvisible
-		? Vars::Fakelag::FastCloak.Value : Vars::Fakelag::FastDecloak.Value;
-	// Release, death, a competing attack, or the toggle being switched off all end
-	// the buffering the same way: commit, so the press the player already made is
-	// never silently swallowed.
-	if (!pLocal || !pLocal->IsAlive() || !bEnabled || !bHeld || G::Attacking == 1)
-	{
-		if (!m_tRollingWindow.Size())
-		{
-			// Nothing was captured, so there is no command to carry the press.
-			m_tRollingWindow.StopEmpty();
-			m_iRollingDepth = 0;
-			m_bCloakRoll = m_bCloakToInvisible = false;
-			m_bRollingCommitPending = false;
-			*pSendPacket = true;
-			return;
-		}
-		if (!m_bRollingCommitPending)
-		{
-			m_bRollingCommitPending = true;
-			g_CombatTelemetry.LogEvent("FASTCLOAK_COMMIT", std::format(
-				"{{\"seq\":{},\"commands\":{},\"toInvisible\":{}}}",
-				I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1,
-				m_tRollingWindow.Size(), m_bCloakToInvisible ? 1 : 0));
-		}
-	}
-	*pSendPacket = RollingShouldSend();
 }
 
 // One place writes the peek's frozen movement, so the peek can never win a
@@ -606,7 +531,6 @@ void CPacketBuffer::AbortRollingForWarp()
 	m_bPeekBudgetExhausted = false;
 	m_bPeekOwnsMovement = false;
 	m_iPeekMovementTicks = 0;
-	m_bCloakRoll = m_bCloakToInvisible = false;
 	m_bSwingRoll = false;
 	// The warp replays the path and rewinds it, so a pending peek commit or
 	// return has nothing left to do.
@@ -643,11 +567,6 @@ void CPacketBuffer::PrePrediction(CTFPlayer* pLocal, CUserCmd* pCmd)
 	if (bEnabled && !m_tRollingWindow.Active() && !m_bPeekCommitted && !m_bPeekReturning
 		&& !(pCmd->buttons & IN_ATTACK))
 		StartRolling(pLocal);
-	// Fast cloak / fast decloak: the press starts a roll that exists only to delay
-	// that one button. It never freezes movement and never snaps the pose, so it is
-	// decided after the peek (which owns the same window when it is on).
-	if (!m_tRollingWindow.Active())
-		StartCloakRolling(pLocal, pCmd);
 	// Melee swing buffer: the ring is primed only when the 1-D reach test says the gap
 	// can close inside the sequence, and only as a fallback when no shift can already
 	// deliver an instant smack.
@@ -656,12 +575,11 @@ void CPacketBuffer::PrePrediction(CTFPlayer* pLocal, CUserCmd* pCmd)
 	// Only freeze on the tick a roll really started. The old mirror of the
 	// pre-start predicate also fired when StartRolling had refused (wrong
 	// weapon, channel busy), freezing movement that no roll owned.
-	// A cloak roll and a swing roll own the same window but NOT the movement domain:
-	// one delays a button, the other only makes the attack bit retroactive. Both keep
-	// walking at full speed while the server is behind - leaving them in this predicate
-	// was the freeze-in-place on contact.
-	const bool bStartedNow = !m_bCloakRoll && !m_bSwingRoll && !bWasActive && m_tRollingWindow.Active();
-	m_bPeekOwnsMovement = !m_bCloakRoll && !m_bSwingRoll
+	// A swing roll owns the same window but NOT the movement domain: it only makes
+	// the attack bit retroactive and keeps walking at full speed while the server is
+	// behind - leaving it in this predicate was the freeze-in-place on contact.
+	const bool bStartedNow = !m_bSwingRoll && !bWasActive && m_tRollingWindow.Active();
+	m_bPeekOwnsMovement = !m_bSwingRoll
 		&& (bStartedNow || (m_tRollingWindow.Active() && (!bEnabled || m_bPeekBudgetExhausted)));
 }
 
@@ -767,6 +685,10 @@ void CPacketBuffer::CancelRollingSend()
 
 void CPacketBuffer::StageRingEditOldest(std::function<void(CUserCmd&)> fnEdit)
 {
+	// Staging into the ring is a buffer operation: disallowed means no edit is
+	// remembered at all, so nothing can be applied later.
+	if (!Vars::Fakelag::AllowBuffer.Value)
+		return;
 	for (auto& tEdit : m_aRingEdits)
 	{
 		if (tEdit.m_bActive)
@@ -778,6 +700,8 @@ void CPacketBuffer::StageRingEditOldest(std::function<void(CUserCmd&)> fnEdit)
 
 void CPacketBuffer::StageRingEditExact(int iSequence, std::function<void(CUserCmd&)> fnEdit)
 {
+	if (!Vars::Fakelag::AllowBuffer.Value)
+		return;
 	for (auto& tEdit : m_aRingEdits)
 	{
 		if (tEdit.m_bActive)
@@ -789,6 +713,8 @@ void CPacketBuffer::StageRingEditExact(int iSequence, std::function<void(CUserCm
 
 void CPacketBuffer::StageRingEditNewest(std::function<void(CUserCmd&)> fnEdit)
 {
+	if (!Vars::Fakelag::AllowBuffer.Value)
+		return;
 	for (auto& tEdit : m_aRingEdits)
 	{
 		if (tEdit.m_bActive)
@@ -810,6 +736,11 @@ void CPacketBuffer::ApplyRingEdits(FakePeekWindow_t::Edit* pEdits, std::size_t i
 {
 	if (!pEdits || !iCount)
 		return;
+	if (!Vars::Fakelag::AllowBuffer.Value)
+	{
+		ClearRingEdits();
+		return;
+	}
 	for (auto& tEdit : m_aRingEdits)
 	{
 		if (!tEdit.m_bActive || !tEdit.m_fnEdit)
@@ -957,17 +888,12 @@ bool CPacketBuffer::PrepareRollingSend()
 		}
 	}
 
-	if (m_bCloakRoll)
+	if (m_bSwingRoll)
 	{
-		// Fast cloak delays only the button. The aged release must carry the REAL
-		// movement: neutralising it (as the peek does) would hold the server at the
-		// old spot and turn the release into a teleport.
-	}
-	else if (m_bSwingRoll)
-	{
-		// Same rule for the swing buffer: the ring exists to make the ATTACK bit
-		// retroactive, never the movement. Every command keeps the movement it was
-		// recorded with, so the server sees the same path it would have seen anyway.
+		// The swing roll only makes the attack bit retroactive; the aged release must
+		// carry the REAL movement: the ring exists to rewrite the ATTACK bit, never the
+		// movement. Every command keeps the movement it was recorded with, so the
+		// server sees the same path it would have seen anyway.
 	}
 	else if (!m_tRollingBatch.commit)
 	{
@@ -1026,11 +952,10 @@ void CPacketBuffer::ConfirmRollingSend()
 	m_iChokedRun = static_cast<int>(m_tRollingWindow.Size());
 	if (bCommit)
 	{
-		if (m_bCloakRoll || m_bSwingRoll)
+		if (m_bSwingRoll)
 		{
 			// Nothing peek-shaped happened: no pose was faked, so nothing to warp back
 			// to and no backup to suppress.
-			m_bCloakRoll = m_bCloakToInvisible = false;
 			m_bSwingRoll = false;
 		}
 		else
@@ -1043,7 +968,6 @@ void CPacketBuffer::ConfirmRollingSend()
 	{
 		m_bRollingCommitPending = m_bRollingDrainPending = false;
 		m_iRollingDepth = 0;
-		m_bCloakRoll = m_bCloakToInvisible = false;
 		m_bSwingRoll = false;
 		ClearRingEdits();
 	}
@@ -1200,7 +1124,7 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 	// started and drained every tick with the feature off, and CanMeleeBufferSwing saw
 	// an active window and took its ring branch instead of the ordinary buffered-swing
 	// path - which is why swing prediction stopped engaging with the buffer disabled.
-	if (!Vars::Fakelag::MeleeSwingBuffer.Value || F::AntiCheatCompatibility.Active())
+	if (!MeleeTiming::SwingBufferAllowed() || F::AntiCheatCompatibility.Active())
 		return;
 	if (!pLocal->IsAlive())
 		return;
@@ -1254,7 +1178,7 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 void CPacketBuffer::RunSwingRoll(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket)
 {
 	CTFWeaponBase* pWeapon = H::Entities.GetWeapon();
-	const bool bKeep = Vars::Fakelag::MeleeSwingBuffer.Value && !F::AntiCheatCompatibility.Active()
+	const bool bKeep = MeleeTiming::SwingBufferAllowed() && !F::AntiCheatCompatibility.Active()
 		&& pLocal && pLocal->IsAlive() && pWeapon && pWeapon->GetSlot() == SLOT_MELEE
 		&& pWeapon->GetWeaponID() != TF_WEAPON_KNIFE
 		&& (HasPendingMeleeSwing() || MeleeBufferReachable(pLocal, pWeapon));
@@ -1280,7 +1204,7 @@ void CPacketBuffer::RunSwingRoll(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendP
 bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, int& iSwingOffset) const
 {
 	iSwingOffset = 0;
-	if (!Vars::Fakelag::MeleeSwingBuffer.Value || F::AntiCheatCompatibility.Active())
+	if (!MeleeTiming::SwingBufferAllowed() || F::AntiCheatCompatibility.Active())
 		return false;
 	if (!pLocal || !pLocal->IsAlive() || !pWeapon || pWeapon->GetSlot() != SLOT_MELEE || pWeapon->GetWeaponID() == TF_WEAPON_KNIFE)
 		return false;
@@ -1359,6 +1283,10 @@ bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 
 void CPacketBuffer::RequestMeleeSwing(int iInjectCommandNumber)
 {
+	// Second gate behind CanMeleeBufferSwing: the ring is transport, and it will
+	// not carry a swing it is not allowed to carry.
+	if (!MeleeTiming::SwingBufferAllowed())
+		return;
 	m_iPendingSwingCmd = iInjectCommandNumber;
 	m_iBufferedSwingCmd = iInjectCommandNumber;
 	m_iBufferedSwingTick = I::GlobalVars ? I::GlobalVars->tickcount : 0;
@@ -1395,6 +1323,11 @@ void CPacketBuffer::ApplyPendingMeleeSwing(int iReleaseCommandNumber)
 {
 	if (m_iPendingSwingCmd <= 0)
 		return;
+	if (!MeleeTiming::SwingBufferAllowed())
+	{
+		m_iPendingSwingCmd = 0;
+		return;
+	}
 
 	const int iInjectCmd = m_iPendingSwingCmd;
 	m_iPendingSwingCmd = 0;
@@ -1420,14 +1353,40 @@ void CPacketBuffer::RunPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket
 	if (!pLocal || !pCmd || !pSendPacket)
 		return;
 
-	// Fast cloak owns its own roll and never touches the pose or the movement, so it
-	// must run before the fake-peek enable check (which would otherwise drain the
-	// window the moment Fake peek is off).
-	if (m_bCloakRoll)
+	// ── HARD GATE ────────────────────────────────────────────────────────────
+	// Fakelag -> Allow buffer off means the packet buffer does not exist: no
+	// window may hold commands, nothing may be staged into one, no press may be
+	// stamped retroactively. Any window left over is DESTROYED (not drained) and
+	// the packet is sent, so client and server agree on the very next command.
+	if (!Vars::Fakelag::AllowBuffer.Value)
 	{
-		RunCloakRoll(pLocal, pCmd, pSendPacket);
+		if (m_tRollingWindow.Active())
+		{
+			CancelRollingSend();
+			if (m_bSnapValid && !m_bPeekCommitted)
+				RestoreAnchorPose(pLocal);
+			m_tRollingWindow = {};
+			m_iRollingDepth = 0;
+			m_bRollingSendPrepared = m_bRollingCommitPending = m_bRollingDrainPending = false;
+			m_bRollingForceSend = false;
+			m_bPeekBudgetExhausted = m_bPeekOwnsMovement = false;
+			m_bPeekCommitted = m_bPeekReturning = m_bPeekRun = false;
+			m_iPeekMovementTicks = m_iPeekTicks = 0;
+			m_bSwingRoll = false;
+			g_CombatTelemetry.LogEvent("BUFFER_DISALLOWED_ABORT", std::format(
+				"{{\"choked\":{},\"pending\":{}}}",
+				I::ClientState ? I::ClientState->chokedcommands : 0, RollingPendingCount()));
+		}
+		// Drop anything a previous session staged for the melee consumer.
+		m_iPendingSwingCmd = 0;
+		ClearRingEdits();
+		*pSendPacket = true;
 		return;
 	}
+
+	// A swing roll never touches the pose or the movement, so it must run before the
+	// fake-peek enable check (which would otherwise drain the window the moment Fake
+	// peek is off).
 	if (m_bSwingRoll)
 	{
 		RunSwingRoll(pLocal, pCmd, pSendPacket);

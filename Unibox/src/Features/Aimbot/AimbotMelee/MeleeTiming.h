@@ -96,6 +96,15 @@ namespace MeleeTiming
 		return std::max(TIME_TO_TICKS(pWeapon->m_flSmackTime() - I::GlobalVars->curtime), 0);
 	}
 
+	// The melee half of the buffered swing. The transport half is
+	// Fakelag -> Allow buffer: that toggle owns whether a packet window may
+	// hold commands at all, this one owns whether the melee consumer wants it.
+	// Both are required, so "buffer off" in one place really is off.
+	inline bool SwingBufferAllowed()
+	{
+		return Vars::Fakelag::AllowBuffer.Value && Vars::Aimbot::Melee::ReverseCausality.Value;
+	}
+
 	// How far back the press may be stamped: the resolve command must still be inside
 	// the packet we are about to send, and the oldest retained command is the floor.
 	inline int ClampStampOffset(int iResolveCommands, int iRollingDepth)

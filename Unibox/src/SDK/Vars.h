@@ -510,6 +510,11 @@ NAMESPACE_BEGIN(Vars)
 			CVar(AutoBackstab, "Auto backstab", true);
 			CVar(IgnoreRazorback, "Ignore razorback", false);
 			CVar(SwingPrediction, "Swing prediction", true);
+			// The melee half of the buffered swing. The transport half is
+			// Fakelag -> Allow buffer: that toggle owns whether a packet window may
+			// hold commands at all, this one owns whether the melee consumer wants it.
+			// Both are required, so "buffer off" in one place really is off.
+			CVar(ReverseCausality, "Reverse causality swing", false);
 			CVar(WhipTeam, "Whip team", false);
 			CVar(AutoTrickstab, "Auto trickstab", false);
 			CVar(TrickstabAssist, "Trickstab assist", false);
@@ -591,7 +596,7 @@ NAMESPACE_BEGIN(Vars)
 		// 2.0s) and the no-attack lockout (tf_spy_cloak_no_attack_time, 2.0s) both
 		// count server time, so the warp ends them sooner in wall-clock. Anti-warp
 		// above decides whether the skip is walked back or left as a visible warp.
-		CVar(CloakWarp, "Fast decloak warp", false);
+		// (cloak warp retired: see git history for the fast cloak/decloak path)
 		CVar(TickLimit, "Tick limit", 22, SLIDER_CLAMP, 2, 22);
 		CVar(WarpRate, "Warp rate", 22, SLIDER_CLAMP, 2, 22);
 		CVar(RechargeLimit, "Recharge limit", 22, SLIDER_CLAMP, 1, 22);
@@ -610,15 +615,11 @@ NAMESPACE_BEGIN(Vars)
 		CVar(UnchokeOnAttack, "Unchoke on attack", true);
 		CVar(RetainBlastJump, "Retain blastjump", false);
 		CVar(FakeDuck, "Fake duck", false);
-		CVar(MeleeSwingBuffer, "Melee buffer swing", false);
-		// Fast cloak / fast decloak: hold the cloak key and the press is withheld with
-		// the packet window; on release it is stamped on the window's OLDEST command,
-		// so the server starts the transition up to depth-1 ticks before the release
-		// command (the server advances curtime one tick per processed command).
-		// Separate toggles because the fades are separate: 1.0s to cloak, 2.0s to
-		// decloak plus a 2.0s no-attack lockout.
-		CVar(FastCloak, "Fast cloak", false);
-		CVar(FastDecloak, "Fast decloak", false);
+		// THE master switch for the packet buffer: may the rolling window hold
+		// commands at all. Every consumer (auto peek, the melee reverse-causality
+		// swing) needs this one plus its own toggle, so "buffer off" here means no
+		// window is ever begun, by anyone.
+		CVar(AllowBuffer, "Allow buffer", false);
 
 		CVar(RetainSoldierOnly, "Retain blastjump soldier only", true, NOSAVE | DEBUGVAR);
 	NAMESPACE_END(Fakelag)

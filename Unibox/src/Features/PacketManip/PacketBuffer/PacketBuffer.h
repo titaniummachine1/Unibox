@@ -52,14 +52,6 @@ private:
 	// accepted. Sniper Rifle/Decap: Zoom() pushes m_flNextPrimaryAttack by 0.1s
 	// (~7 ticks). Classic: Zoom() does not touch the primary attack, so 1 tick.
 	int m_iRollingScopeLead = 7;
-	// Fast cloak: a spy's cloak/decloak press owns a roll of its own. The press is
-	// kept out of every command the server can see and written back once, on the
-	// window's OLDEST command, when the key is released. The server advances one
-	// tick of curtime per processed command, so the transition starts up to
-	// depth-1 ticks before the release command. Movement is NOT frozen or rewritten:
-	// this roll only delays the button, so the server sees the real path, just late.
-	bool m_bCloakRoll = false;
-	bool m_bCloakToInvisible = false;
 	// Melee swing buffer as a roll: the ring is held only while the 1-D reach test
 	// says the gap can be closed inside the sequence, and the ring itself is what
 	// makes the attack bit retroactive (ApplyPendingMeleeSwing stamps IN_ATTACK into
@@ -104,9 +96,6 @@ private:
 	void ClearRingEdits();
 	bool CanStartRolling(CTFPlayer* pLocal) const;
 	void StartRolling(CTFPlayer* pLocal);
-	bool CanStartCloakRolling(CTFPlayer* pLocal, const CUserCmd* pCmd) const;
-	void StartCloakRolling(CTFPlayer* pLocal, CUserCmd* pCmd);
-	void RunCloakRoll(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket);
 	bool MeleeBufferReachable(CTFPlayer* pLocal, CTFWeaponBase* pWeapon) const;
 	void StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon);
 	void RunSwingRoll(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendPacket);
