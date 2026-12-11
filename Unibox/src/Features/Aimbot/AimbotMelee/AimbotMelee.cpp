@@ -689,8 +689,14 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	{
 		const auto vTimeMods = GetTimeMods();
 
-		for (auto& tRecord : vSimRecords)
-			vRawRecords.push_back(&tRecord);
+		// Simulated records are FUTURE-dated by construction: they are where the
+		// target will be on the tick the smack resolves. Feeding them through the
+		// lag-comp window filter dropped every one of them (future tick, has angles),
+		// so swing prediction never contributed a single hit and the aimbot only ever
+		// saw records the server already had - i.e. targets already in range.
+		// They are appended AFTER the window filter instead: a predicted position is
+		// not a lag-comp record, it is a forecast, and the swing trace validates it
+		// exactly like any other (the trace is run from the simulated eye + aim).
 		for (auto iTimeMod : vTimeMods)
 		{
 			F::Backtrack.GetValidRecords(vRawRecords, vRecords, pLocal, !(bBackstab && F::AutoTrickstab.IsCommitting() && !F::AutoTrickstab.IsOldCommit()), -TICKS_TO_TIME(iTimeMod));
@@ -701,6 +707,17 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			return false;
 		if (bBackstab && F::AutoTrickstab.IsCommitting() && !F::AutoTrickstab.IsOldCommit() && vRecords.size() > 1)
 			vRecords.resize(1);
+		// Predicted positions last: a real record the server can resolve beats a
+		// forecast when both hit, so ordering stays "server-truth first".
+		else if (!(bBackstab && F::AutoTrickstab.IsCommitting() && !F::AutoTrickstab.IsOldCommit()))
+		{
+			for (auto& tRecord : vSimRecords)
+			{
+				if (tRecord.m_bInvalid)
+					continue;
+				vRecords.push_back(&tRecord);
+			}
+		}
 	}
 	else
 	{
@@ -835,7 +852,13 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			// Backtrack rewind: the press command's tick_count resolves the foe at
 			// this record's tick - exactly the state the sim/trace verified. The
 			// foe does not ride our warp; lag compensation makes the record exact.
-			tTarget.m_bBacktrack = tTarget.m_iTargetType == TargetEnum::Player;
+			// A record dated in the FUTURE is our own forecast, not lag comp: there
+			// is nothing to rewind to (you cannot rewind forward, and the server
+			// would clamp it). The press stays on its own tick and the foe simply
+			// walks into the predicted position during the smack windup.
+			const float flLiveSim = tTarget.m_pEntity->m_flSimulationTime();
+			const bool bPredicted = pRecord->m_flSimTime > flLiveSim + 1e-4f;
+			tTarget.m_bBacktrack = !bPredicted && tTarget.m_iTargetType == TargetEnum::Player;
 
 			return true;
 		}
@@ -883,7 +906,10 @@ void CAimbotMelee::Aim(CUserCmd* pCmd, Vec3& vAngles, int iMethod)
 	case Vars::Aimbot::General::AimTypeEnum::Silent:
 		if (G::Attacking == 1 || bUnsure)
 		{
-			SDK::FixMovement(pCmd, vAngles);
+			// Aim owns ANGLES ONLY. It must not rewrite forwardmove/sidemove:
+			// movement is the player's, except inside a feature that explicitly
+			// owns it (auto warp replay, trickstab replay). Compensating here is
+			// what made the character feel moved with every melee feature off.
 			pCmd->viewangles = vAngles;
 			G::PSilentAngles = true;
 		}
@@ -905,7 +931,7 @@ void CAimbotMelee::Aim(CUserCmd* pCmd, Vec3& vAngles, int iMethod)
 		break;
 	}
 	case Vars::Aimbot::General::AimTypeEnum::Locking:
-		SDK::FixMovement(pCmd, vAngles);
+		// Angles only; movement is never rewritten by the aim (see Silent above).
 		pCmd->viewangles = vAngles;
 		G::SilentAngles = true;
 	}
@@ -2070,7 +2096,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		{
 			s_iLastTick = I::GlobalVars->tickcount;
 			g_CombatTelemetry.LogEvent("MELEE_TOGGLES", std::format(
-				"{{\"auto\":{},\"chargeReach\":{},\"chargeBot\":{},\"trick\":{},\"trickAssist\":{},\"dt\":{},\"warp\":{},\"buffer\":{},\"cloakWarp\":{},\"swingPred\":{},\"autoShoot\":{},\"aimType\":{},\"fakelag\":{},\"wid\":{},\"sim\":{},\"resolve\":{},\"smack\":{:.3f},\"range\":{:.1f}}}",
+				"{{\"auto\":{},\"chargeReach\":{},\"chargeBot\":{},\"trick\":{},\"trickAssist\":{},\"dt\":{},\"warp\":{},\"allowBuf\":{},\"revCaus\":{},\"cloakWarp\":{},\"swingPred\":{},\"autoShoot\":{},\"aimType\":{},\"fakelag\":{},\"wid\":{},\"sim\":{},\"resolve\":{},\"smack\":{:.3f},\"range\":{:.1f}}}",
 				Vars::Aimbot::Melee::AutoWarp.Value ? 1 : 0,
 				Vars::Aimbot::Melee::ChargeReach.Value ? 1 : 0,
 				Vars::Aimbot::Melee::ChargeBot.Value ? 1 : 0,
@@ -2078,7 +2104,8 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				Vars::Aimbot::Melee::TrickstabAssist.Value ? 1 : 0,
 				Vars::Doubletap::Doubletap.Value ? 1 : 0,
 				Vars::Doubletap::Warp.Value ? 1 : 0,
-				Vars::Fakelag::MeleeSwingBuffer.Value ? 1 : 0,
+				Vars::Fakelag::AllowBuffer.Value ? 1 : 0,
+				Vars::Aimbot::Melee::ReverseCausality.Value ? 1 : 0,
 				Vars::Doubletap::CloakWarp.Value ? 1 : 0,
 				Vars::Aimbot::Melee::SwingPrediction.Value ? 1 : 0,
 				Vars::Aimbot::General::AutoShoot.Value ? 1 : 0,
@@ -2459,7 +2486,9 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			if (Vars::Aimbot::General::AimType.Value == Vars::Aimbot::General::AimTypeEnum::Silent
 				|| Vars::Aimbot::General::AimType.Value == Vars::Aimbot::General::AimTypeEnum::Locking)
 			{
-				SDK::FixMovement(pCmd, tTarget.m_vAngleTo);
+				// No FixMovement: the swing owns the button and the angle, never
+				// the player's strafe. Movement belongs to the player plus any
+				// replay that explicitly owns it.
 				pCmd->viewangles = tTarget.m_vAngleTo;
 				G::PSilentAngles = true;
 			}
@@ -2636,7 +2665,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			&& (Vars::Aimbot::General::AimType.Value == Vars::Aimbot::General::AimTypeEnum::Silent
 			|| Vars::Aimbot::General::AimType.Value == Vars::Aimbot::General::AimTypeEnum::Locking))
 		{
-			SDK::FixMovement(pCmd, tTarget.m_vAngleTo);
+			// Angles only. No FixMovement: a swing never rewrites the player's strafe.
 			pCmd->viewangles = tTarget.m_vAngleTo;
 			G::PSilentAngles = true;
 		}
