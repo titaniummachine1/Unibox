@@ -635,6 +635,19 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 						pCmd->random_seed = iCritSeed;
 					}
 
+					// Does the written seed actually roll a crit server-side? Test
+					// the exact value with the melee mask at the 1.0x bound - the
+					// same roll the server makes (tf_weaponbase_melee.cpp:1080-1102)
+					// at minimum multiplier, so it holds at any server crit mult.
+					bool bSeedCrit = false;
+					if (iCritCmd > 0)
+					{
+						const int iMask = (pWeapon->entindex() << 16) | (I::EngineClient->GetLocalPlayer() << 8);
+						SDK::RandomSeed((iCritSeed ^ iMask) & std::numeric_limits<int>::max());
+						bSeedCrit = SDK::RandomInt(0, 9999)
+							< 1500.f * SDK::AttribHookValue(1.f, "mult_crit_chance", pWeapon);
+					}
+
 					// Mirror the server bucket transaction for this press on the
 					// client weapon. m_flCritTokenBucket is neither networked nor in
 					// the prediction copy - it only moves when the local crit helper
@@ -653,7 +666,7 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 						if (flBucket < flCap)
 							flBucket = std::min(flBucket + flDamage, flCap);
 						const float flCost = flDamage * 3.f * 0.5f;
-						if (iCritCmd != pCmd->command_number && flCost <= flBucket)
+						if (bSeedCrit && flCost <= flBucket)
 						{
 							flBucket -= flCost;
 							if (flBucket < flBottom)
