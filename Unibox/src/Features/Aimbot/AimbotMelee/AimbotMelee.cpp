@@ -1427,65 +1427,32 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 		PlantWarpRecorded(pCmd, m_vPressReplayMove);
 		--m_iPressReplayTicks;
 	}
-	// MELEE_TRUTH: posed foe at the ordinary press vs the actual network
-	// record at the smack tick - attributes whiffs to concrete pose error
-	// (pred extrapolation vs eye-path divergence vs stale record).
+	// MELEE_TRUTH (synchronous): at the smack tick log posed foe + forecast
+	// eye (captured at press) vs actual foe live origin + actual eye now.
+	// No record search (track lifecycle/unload timing starved the old emit):
+	// pred presses compare against resolve pose ~= live origin at smack;
+	// planted presses compare against the record the server rewinds to.
 	auto pLocal = H::Entities.GetLocal();
 	auto pWeapon = H::Entities.GetWeapon();
 	if (m_iTruthTick >= 0 && pLocal && pWeapon)
 	{
 		if (++m_iTruthAge > 250)
-			{
-				g_CombatTelemetry.LogEvent("MELEE_TRUTH_TIMEOUT", std::format(
-					"{{\"ent\":{},\"tick\":{},\"captured\":{}}}", m_iTruthEnt, m_iTruthTick, m_bTruthEyeCaptured));
-				m_iTruthTick = -1;
-			}
-		else if (I::GlobalVars->tickcount >= m_iTruthTick + MeleeTiming::ResolveCommands(pWeapon) + 2) // ungated like DECIDE; +6 lets the smack-tick record arrive over the network
+			m_iTruthTick = -1;
+		else if (I::GlobalVars->tickcount >= m_iTruthTick + MeleeTiming::ResolveCommands(pWeapon))
 		{
-			if (!m_bTruthEyeCaptured)
-			{
-				m_vTruthSmackEye = pLocal->GetShootPos(); // actual eye at ~smack tick (turn-back-free divergence measure)
-				m_bTruthEyeCaptured = 1;
-			}
 			if (auto pE = reinterpret_cast<CBaseEntity*>(I::ClientEntityList->GetClientEntity(m_iTruthEnt)))
 			{
-				static thread_local std::vector<TickRecord*> vMTruthRecs = {};
-				vMTruthRecs.clear();
-				if (F::Backtrack.GetRecords(pE, vMTruthRecs))
-				{
-					const TickRecord* pBest = nullptr;
-					const int iWantTick = m_iTruthTick + MeleeTiming::ResolveCommands(pWeapon);
-					for (auto pR : vMTruthRecs)
-					{
-						if (!pR || pR->m_bInvalid)
-							continue;
-						if (!pBest || std::abs(pR->m_nTick - iWantTick) < std::abs(pBest->m_nTick - iWantTick))
-							pBest = pR;
-					}
-					if (m_iTruthAge >= 30 || (pBest && std::abs(pBest->m_nTick - iWantTick) <= 12)) // fallback: emit with nearest record + recDiff instead of dying silent at unload
-					{
-						const Vec3 vEyeT = pLocal->GetShootPos();
-						const Vec3 vClosestT = vEyeT.Clamp(pE->m_vecOrigin() + pE->m_vecMins(), pE->m_vecOrigin() + pE->m_vecMaxs());
-						const float flGapNow = vEyeT.DistTo(vClosestT);
-						const float flEyeErr = m_vTruthForecastEye.DistTo(m_vTruthSmackEye);
-						const Vec3 vActualT = pBest ? pBest->m_vOrigin : pE->m_vecOrigin();
-						const int iRecTickT = pBest ? pBest->m_nTick : -1;
-						const int iRecDiffT = pBest ? pBest->m_nTick - iWantTick : 9999;
-						g_CombatTelemetry.LogEvent("MELEE_TRUTH", std::format(
-							"{{\"ent\":{},\"pred\":{},\"pressTick\":{},\"recTick\":{},\"posed\":[{:.2f},{:.2f},{:.2f}],\"actual\":[{:.2f},{:.2f},{:.2f}],\"err\":{:.2f},\"gapNow\":{:.1f},\"cond\":{},\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}],\"nowEye\":[{:.1f},{:.1f},{:.1f}],\"smackEye\":[{:.1f},{:.1f},{:.1f}],\"eyeErr\":{:.1f},\"recDiff\":{}}}",
-							m_iTruthEnt, m_iTruthPred, m_iTruthTick, iRecTickT,
-							m_vTruthPosed.x, m_vTruthPosed.y, m_vTruthPosed.z,
-							vActualT.x, vActualT.y, vActualT.z,
-							(vActualT - m_vTruthPosed).Length(),
-							flGapNow, m_iTruthCond,
-							m_vTruthForecastEye.x, m_vTruthForecastEye.y, m_vTruthForecastEye.z,
-							m_vTruthPressEye.x, m_vTruthPressEye.y, m_vTruthPressEye.z,
-							pLocal->GetShootPos().x, pLocal->GetShootPos().y, pLocal->GetShootPos().z,
-							m_vTruthSmackEye.x, m_vTruthSmackEye.y, m_vTruthSmackEye.z, flEyeErr, iRecDiffT));
-						m_iTruthTick = -1;
-					}
-				}
+				const Vec3 vNowEye = pLocal->GetShootPos();
+				const Vec3 vActual = pE->m_vecOrigin();
+				const Vec3 vClosestT = vNowEye.Clamp(vActual + pE->m_vecMins(), vActual + pE->m_vecMaxs());
+				g_CombatTelemetry.LogEvent("MELEE_TRUTH", std::format(
+					"{{\"ent\":{},\"pred\":{},\"cond\":{},\"err\":{:.2f},\"eyeErr\":{:.2f},\"gapNow\":{:.1f}}}",
+					m_iTruthEnt, m_iTruthPred, m_iTruthCond,
+					(vActual - m_vTruthPosed).Length(),
+					m_vTruthForecastEye.DistTo(vNowEye),
+					vNowEye.DistTo(vClosestT)));
 			}
+			m_iTruthTick = -1;
 		}
 	}
 
