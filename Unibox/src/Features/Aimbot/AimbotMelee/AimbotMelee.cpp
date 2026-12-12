@@ -251,6 +251,11 @@ static inline Vec3 GetLastNetworkedOrigin(CBaseEntity* pEntity)
 // {0,0,0} - the swing then traces world-east regardless of where the foe is
 // (telemetry: smack-tick aim [0.00, 0.00] on point-blank warp arrivals).
 // Degenerate case aims at the box centre instead.
+// Swing/hit aiming is ALWAYS the closest point on the target AABB
+// (user rule): never center or forecast-center aims. The only
+// exception is the degenerate eye-inside-box case below, where the
+// closest point is the eye itself and the center is the sole
+// non-degenerate aim.
 static inline Vec3 MeleeAimPoint(const Vec3& vEye, const Vec3& vBoxMins, const Vec3& vBoxMaxs)
 {
 	const Vec3 vClosest = vEye.Clamp(vBoxMins, vBoxMaxs);
@@ -1150,11 +1155,8 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	}
 
 	// Ordinary exact presses plant tick_count on the smack cmd (Rijin):
-	// target = recTick + 3. The +3 keeps the planted tick inside the
-	// 200ms lagcomp budget on localhost (age = arrival - (recTick+3) =
-	// ~13 ticks vs ~16 unoffset, which the guard discards: ent12 exact
-	// press, guard fired, foe posed ~14 ticks late, whiff).
-	// Validation extrapolates the foe to recTick+3 to match.
+	// target = recTick (K=0). Validation poses the foe AT the record to
+	// match (see vRecOrigin below).
 	const bool bPlantExact = m_bExactRewind;
 	for (auto pRecord : vRecords)
 	{
@@ -1521,7 +1523,7 @@ void CAimbotMelee::TryArmChargeReach(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, 
 			if (auto pE = I::ClientEntityList->GetClientEntity(iTargetEnt); pE && !pE->IsDormant())
 			{
 				if (auto pFoe = pE->As<CTFPlayer>(); pFoe && pFoe->IsAlive() && pFoe->m_iTeamNum() != pLocal->m_iTeamNum())
-					m_vChargeAim = Math::CalcAngle(pLocal->GetShootPos(), pFoe->GetCenter());
+					m_vChargeAim = Math::CalcAngle(pLocal->GetShootPos(), MeleeAimPoint(pLocal->GetShootPos(), pFoe->m_vecOrigin() + pFoe->m_vecMins(), pFoe->m_vecOrigin() + pFoe->m_vecMaxs()));
 			}
 		}
 		const char* szTag = "CHARGEREACH_ARM";
@@ -1906,7 +1908,7 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
             // Closest-approach tracking BEFORE the solve gate, so NOPLAN
             // diagnostics name a distance even when every solve refuses.
             {
-                const float flApproachPre = vEye.DistTo(vCenter);
+                const float flApproachPre = vEye.DistTo(MeleeAimPoint(vEye, pTarget->m_vecOrigin() + pTarget->m_vecMins(), pTarget->m_vecOrigin() + pTarget->m_vecMaxs()));
                 if (flApproachPre < flFbDist)
                 {
                     flFbDist = flApproachPre;
@@ -1975,7 +1977,7 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
                     bHitClosest = true;
                 }
             }
-            const float flApproach = vEye.DistTo(vCenter);
+            const float flApproach = vEye.DistTo(MeleeAimPoint(vEye, vFeetH + vMinH, vFeetH + vMaxH));
             if (flApproach < flFbDist)
             {
                 flFbDist = flApproach;
@@ -2364,7 +2366,8 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			const float flLiveRange = bChargeReachLive
 				? std::max(SDK::AttribHookValue(pWeapon->GetSwingRange(), "melee_range_multiplier", pWeapon), kChargeReachDistance)
 				: -1.f;
-			Target_t tLive{ pTarget, TargetEnum::Player, pTarget->GetCenter(), Math::CalcAngle(vEyeNow, pTarget->GetCenter()), 0.f, 0.f, 0 };
+			const Vec3 vLiveAimPt = MeleeAimPoint(vEyeNow, pTarget->m_vecOrigin() + pTarget->m_vecMins(), pTarget->m_vecOrigin() + pTarget->m_vecMaxs());
+			Target_t tLive{ pTarget, TargetEnum::Player, vLiveAimPt, Math::CalcAngle(vEyeNow, vLiveAimPt), 0.f, 0.f, 0 };
 			const bool bSolvedLive = !bChargePending && SolveWarpAim(tLive, pLocal, pWeapon, vEyeNow, flLiveRange);
 			// The plan aim is the default (trickstab pattern): a committed warp knows
 			// its own movement exactly, and backtrack freezes the foe at the verified
@@ -3268,11 +3271,12 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		}
 		if (pFoe)
 		{
-			const Vec3 vC = pFoe->GetAbsOrigin() + (pFoe->m_vecMins() + pFoe->m_vecMaxs()) * 0.5f;
 			const Vec3 vEyeNow = pLocal->GetShootPos();
-			const float flDist = vEyeNow.DistTo(vC);
+			const Vec3 vFoeOrg = pFoe->GetAbsOrigin();
+			const float flDist = vEyeNow.DistTo(MeleeAimPoint(vEyeNow, vFoeOrg + pFoe->m_vecMins(), vFoeOrg + pFoe->m_vecMaxs()));
 			const float flLeadT = std::clamp(flDist / 750.f, 0.f, 0.5f);
-			Vec3 vAimAt = vC + pFoe->As<CTFPlayer>()->m_vecVelocity() * flLeadT;
+			const Vec3 vLeadOrg = vFoeOrg + pFoe->As<CTFPlayer>()->m_vecVelocity() * flLeadT;
+			const Vec3 vAimAt = MeleeAimPoint(vEyeNow, vLeadOrg + pFoe->m_vecMins(), vLeadOrg + pFoe->m_vecMaxs());
 			const Vec3 vWant = Math::CalcAngle(vEyeNow, vAimAt);
 			const float flRefYaw = m_bChargeLockActive ? m_flChargeLockYaw : pCmd->viewangles.y;
 			if (fabsf(Math::DeltaAngle(vWant.y, pCmd->viewangles.y)) <= Vars::Aimbot::Melee::ChargeBotFOV.Value
@@ -3315,11 +3319,12 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 					{
 						if (auto pFoe = pE->As<CTFPlayer>(); pFoe && pFoe->IsAlive() && pFoe->m_iTeamNum() != pLocal->m_iTeamNum())
 						{
-							const Vec3 vC = pFoe->GetCenter();
 							const Vec3 vEyeNow = pLocal->GetShootPos();
+							const Vec3 vFoeOrg = pFoe->GetAbsOrigin();
 							const float flRem = std::max(pWeapon->m_flSmackTime() - I::GlobalVars->curtime, 0.f);
-							const float flLeadT = std::clamp(vEyeNow.DistTo(vC) / 750.f, 0.f, std::max(flRem, TICK_INTERVAL));
-							m_vChargeAim = Math::CalcAngle(vEyeNow, vC + pFoe->m_vecVelocity() * flLeadT);
+							const float flLeadT = std::clamp(vEyeNow.DistTo(MeleeAimPoint(vEyeNow, vFoeOrg + pFoe->m_vecMins(), vFoeOrg + pFoe->m_vecMaxs())) / 750.f, 0.f, std::max(flRem, TICK_INTERVAL));
+							const Vec3 vLeadOrg = vFoeOrg + pFoe->m_vecVelocity() * flLeadT;
+							m_vChargeAim = Math::CalcAngle(vEyeNow, MeleeAimPoint(vEyeNow, vLeadOrg + pFoe->m_vecMins(), vLeadOrg + pFoe->m_vecMaxs()));
 						}
 					}
 				}
