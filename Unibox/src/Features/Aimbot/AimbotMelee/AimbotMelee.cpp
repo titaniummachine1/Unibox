@@ -34,7 +34,7 @@ static constexpr float kChargeReachDistance = 128.f;
 // arrival equals the server's exactly (no approximated physics).
 bool MeleeEngineBegin(CTFPlayer* pLocal, int iSequence);
 void MeleeEngineEnd(CTFPlayer* pLocal);
-bool MeleeEngineStep(CTFPlayer* pLocal, MoveStorage& tStorage, int iSequence, int iStep, bool bPath);
+bool MeleeEngineStep(CTFPlayer* pLocal, MoveStorage& tStorage, int iSequence, int iStep, bool bPath, int iButtonsOverride = -1);
 
 namespace
 {
@@ -598,6 +598,69 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	};
 	const int iSwingPredSeq = I::ClientState ? I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1 : 0;
 	SwingPredEngineGuard_t tSwingPredGuard{ pLocal, iSwingPredSeq > 0 && MeleeEngineBegin(pLocal, iSwingPredSeq) };
+
+	// Server-state init (ent14 warp): MoveSim.Initialize above copied the
+	// prediction-replayed entity, whose velocity diverges from the server
+	// by whole accel steps across the unacked window (prediction vel
+	// (29.8,49.9) vs server (13.2,27.6) at the press cmd - 7.1hu eye error,
+	// hull-edge whiff). Restore the captured server snapshot via the game's
+	// own pred-copy transfer and engine-replay the unacked sent cmds with
+	// their real buttons: movement/friction/ground all emerge from
+	// ProcessMovement; the only manual input is cond at weapon-tick
+	// boundaries (attack2 edge -> charge next tick, swing initiation ->
+	// off next tick), which movement-only steps cannot run themselves.
+	if (tSwingPredGuard.bOn)
+	{
+		const auto& tSnap = MeleeGetServerSnapshot();
+		if (tSnap.m_bValid && iSwingPredSeq > 0 && tSnap.m_iAckSeq < iSwingPredSeq
+			&& tSnap.m_iAckSeq > iSwingPredSeq - MULTIPLAYER_BACKUP + 2
+			&& MeleeRestoreServerSnapshot(pLocal))
+		{
+			auto& tLS = mMoveStorage[pLocal->entindex()];
+			auto& tMv = tLS.m_MoveData;
+			const float flSaveFwd = tMv.m_flForwardMove, flSaveSide = tMv.m_flSideMove;
+			const Vec3 vSaveAngles = tMv.m_vecViewAngles;
+			const int iSaveButtons = tMv.m_nButtons;
+			tMv.m_vecAbsOrigin = pLocal->GetAbsOrigin();
+			tMv.m_vecVelocity = pLocal->GetAbsVelocity();
+			bool bCondOn = pLocal->InCond(TF_COND_SHIELD_CHARGE);
+			int iPrevBtn = I::Input->m_pCommands[tSnap.m_iAckSeq % MULTIPLAYER_BACKUP].buttons;
+			for (int k = tSnap.m_iAckSeq + 1; k < iSwingPredSeq; k++)
+			{
+				const auto& tRealCmd = I::Input->m_pCommands[k % MULTIPLAYER_BACKUP];
+				tMv.m_flForwardMove = tRealCmd.forwardmove;
+				tMv.m_flSideMove = tRealCmd.sidemove;
+				tMv.m_vecViewAngles = tRealCmd.viewangles;
+				if (pLocal->InCond(TF_COND_SHIELD_CHARGE) != bCondOn)
+				{
+					if (bCondOn)
+					{
+						pLocal->m_nPlayerCond() |= (1 << TF_COND_SHIELD_CHARGE);
+						pLocal->_condition_bits() |= (1 << TF_COND_SHIELD_CHARGE);
+					}
+					else
+					{
+						pLocal->m_nPlayerCond() &= ~(1 << TF_COND_SHIELD_CHARGE);
+						pLocal->_condition_bits() &= ~(1 << TF_COND_SHIELD_CHARGE);
+					}
+					pLocal->m_flMaxspeed() = pLocal->CalculateMaxSpeed();
+				}
+				MeleeEngineStep(pLocal, tLS, k, 0, false, tRealCmd.buttons);
+				if ((tRealCmd.buttons & IN_ATTACK2) && !(iPrevBtn & IN_ATTACK2))
+					bCondOn = true;
+				if ((tRealCmd.buttons & IN_ATTACK) && !(iPrevBtn & IN_ATTACK) && SwingCancelsShieldCharge(pLocal))
+					bCondOn = false;
+				iPrevBtn = tRealCmd.buttons;
+			}
+			tLS.m_bCharging = bCondOn;
+			if (bCondOn)
+				tLS.m_tGround.m_iModel = MoveModelEnum::Charge;
+			tMv.m_flForwardMove = flSaveFwd;
+			tMv.m_flSideMove = flSaveSide;
+			tMv.m_vecViewAngles = vSaveAngles;
+			tMv.m_nButtons = iSaveButtons;
+		}
+	}
 
 	m_vForecastStartOrigin = mMoveStorage[pLocal->entindex()].m_MoveData.m_vecAbsOrigin;
 	m_vForecastStartVel = mMoveStorage[pLocal->entindex()].m_MoveData.m_vecVelocity;

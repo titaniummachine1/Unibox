@@ -6,6 +6,7 @@
 #include "../Features/NetworkFix/NetworkFix.h"
 #include "../Features/Ticks/Ticks.h"
 #include "../Features/Aimbot/AimbotMelee/CombatTelemetry.h"
+#include "../Features/Aimbot/AimbotMelee/AimbotMelee.h"
 
 
 MAKE_HOOK(CPrediction_RunSimulation, S::CPrediction_RunSimulation(), void,
@@ -22,6 +23,56 @@ MAKE_HOOK(CPrediction_RunSimulation, S::CPrediction_RunSimulation(), void,
 
 	if (F::Ticks.AdjustTickbase(localPlayer, current_command))
 		curtime = TICKS_TO_TIME(localPlayer->m_nTickBase());
+
+	// Server-snapshot capture (forecast init): a new prediction pass starts
+	// at the first replayed command after a sequence discontinuity; entity
+	// state at that entry is the server state at the last acked command,
+	// before replay diverges from it.
+	{
+		static int s_iLastRunSeq = -1;
+		if (localPlayer && cmd && current_command != s_iLastRunSeq + 1)
+		{
+			auto& tSnap = MeleeGetServerSnapshot();
+			tSnap.m_bValid = true;
+			tSnap.m_iTick = I::GlobalVars->tickcount;
+			tSnap.m_iAckSeq = current_command - 1;
+			tSnap.m_vOrigin = localPlayer->m_vecOrigin();
+			tSnap.m_vAbsOrigin = localPlayer->GetAbsOrigin();
+			tSnap.m_vVel = localPlayer->m_vecVelocity();
+			tSnap.m_vAbsVel = localPlayer->GetAbsVelocity();
+			tSnap.m_nFlags = localPlayer->m_fFlags();
+			tSnap.m_iGroundEnt = localPlayer->m_hGroundEntity().Get() ? localPlayer->m_hGroundEntity().Get()->entindex() : -1;
+			tSnap.m_iGroundSerial = localPlayer->m_hGroundEntity().GetSerialNumber();
+			tSnap.m_flSurfaceFriction = localPlayer->m_surfaceFriction();
+			tSnap.m_nCond = localPlayer->m_nPlayerCond();
+			tSnap.m_nCondBits = localPlayer->_condition_bits();
+			tSnap.m_nTickBase = localPlayer->m_nTickBase();
+			tSnap.m_flMaxspeed = localPlayer->m_flMaxspeed();
+			tSnap.m_bDucked = localPlayer->m_bDucked();
+			tSnap.m_bDucking = localPlayer->m_bDucking();
+			tSnap.m_flDucktime = localPlayer->m_flDucktime();
+			tSnap.m_flDuckJumpTime = localPlayer->m_flDuckJumpTime();
+			tSnap.m_flDuckTimer = localPlayer->m_flDuckTimer();
+			tSnap.m_iAirDucked = localPlayer->m_nAirDucked();
+			tSnap.m_vViewOffset = localPlayer->m_vecViewOffset();
+			// Full state via the game's own prediction-copy transfer.
+			if (auto pMap = localPlayer->GetPredDescMap(); pMap && I::MemAlloc)
+			{
+				const size_t iSize = localPlayer->GetIntermediateDataSize();
+				if (!tSnap.m_pData)
+					tSnap.m_pData = reinterpret_cast<byte*>(I::MemAlloc->Alloc(iSize)), tSnap.m_iSize = iSize;
+				else if (tSnap.m_iSize != iSize)
+					tSnap.m_pData = reinterpret_cast<byte*>(I::MemAlloc->Realloc(tSnap.m_pData, iSize)), tSnap.m_iSize = iSize;
+				if (tSnap.m_pData && tSnap.m_iSize == iSize)
+				{
+					CPredictionCopy tSave = { PC_EVERYTHING, tSnap.m_pData, PC_DATA_PACKED, localPlayer, PC_DATA_NORMAL };
+					tSave.TransferData("ServerSnapshotCapture", localPlayer->entindex(), pMap);
+				}
+			}
+		}
+		if (localPlayer && cmd)
+			s_iLastRunSeq = current_command;
+	}
 
 	F::Doors.Pose(current_command);
 	F::EnginePrediction.AdjustPlayers(localPlayer);

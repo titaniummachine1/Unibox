@@ -3,6 +3,38 @@
 
 #include "../AimbotGlobal/AimbotGlobal.h"
 
+// Server-truth local state at the last acknowledged command, captured in
+// CPrediction_RunSimulation at the first replayed command's entry (entity
+// state before prediction replay steps it forward). Forecast init seeds
+// from here and engine-replays unacked cmds, so planned movement starts
+// from the state the server actually has - prediction-replay state can
+// diverge by whole accel steps (ent14 warp: prediction vel (29.8,49.9) vs
+// server (13.2,27.6) at the press cmd; 7.1hu eye error, hull-edge whiff).
+struct MeleeServerSnapshot_t
+{
+	bool m_bValid = false;
+	int m_iTick = -1;
+	int m_iAckSeq = -1;
+	Vec3 m_vOrigin = {}, m_vAbsOrigin = {}, m_vVel = {}, m_vAbsVel = {};
+	int m_nFlags = 0;
+	int m_iGroundEnt = -1, m_iGroundSerial = 0;
+	float m_flSurfaceFriction = 1.f;
+	int m_nCond = 0, m_nCondBits = 0;
+	int m_nTickBase = 0;
+	float m_flMaxspeed = 0.f;
+	// Live caches the pred-copy map does not restore (see MeleeEngineBegin).
+	bool m_bDucked = false, m_bDucking = false;
+	float m_flDucktime = 0.f, m_flDuckJumpTime = 0.f, m_flDuckTimer = 0.f;
+	int m_iAirDucked = 0;
+	Vec3 m_vViewOffset = {};
+	// Full prediction-copy state (game's own save/restore transfer).
+	byte* m_pData = nullptr;
+	size_t m_iSize = 0;
+};
+
+MeleeServerSnapshot_t& MeleeGetServerSnapshot();
+bool MeleeRestoreServerSnapshot(CTFPlayer* pLocal);
+
 class CAimbotMelee
 {
 private:

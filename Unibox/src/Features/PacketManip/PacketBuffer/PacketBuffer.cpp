@@ -89,7 +89,7 @@ bool FakePeekGetCapture(int iSequence, MoveStorage& tMove)
 // instead of approximating physics: the server will run exactly this movement.
 bool MeleeEngineBegin(CTFPlayer* pLocal, int iSequence);
 void MeleeEngineEnd(CTFPlayer* pLocal);
-bool MeleeEngineStep(CTFPlayer* pLocal, MoveStorage& tStorage, int iSequence, int iStep, bool bPath);
+bool MeleeEngineStep(CTFPlayer* pLocal, MoveStorage& tStorage, int iSequence, int iStep, bool bPath, int iButtonsOverride = -1);
 
 // Pre-command state captured when the roll starts; the rewritten window is
 // simulated from here. File-static like the other caches in this file.

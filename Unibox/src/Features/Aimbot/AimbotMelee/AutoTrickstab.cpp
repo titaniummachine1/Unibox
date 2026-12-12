@@ -352,6 +352,50 @@ static bool s_bEngineStepDucked = false, s_bEngineStepDucking = false;
 static float s_flEngineStepDucktime = 0.f, s_flEngineStepDuckJumpTime = 0.f, s_flEngineStepDuckTimer = 0.f;
 static int s_iEngineStepAirDucked = 0;
 static Vec3 s_vEngineStepViewOff = {};
+static float s_flEngineStepSurfaceFriction = 1.f;
+static int s_iEngineStepGroundEnt = -1, s_iEngineStepGroundSerial = 0;
+
+// Server snapshot (filled by CPrediction_RunSimulation at the first
+// replayed command of each prediction pass). Forecast init restores this
+// state with the game's own pred-copy transfer - backwards in time to the
+// last server-acknowledged state - then runs the unacked cmd sequence
+// forward through ProcessMovement as regular input. No field-by-field
+// physics posing: friction/ground/water emerge from the engine ticks.
+static MeleeServerSnapshot_t s_tServerSnapshot = {};
+
+MeleeServerSnapshot_t& MeleeGetServerSnapshot()
+{
+	return s_tServerSnapshot;
+}
+
+bool MeleeRestoreServerSnapshot(CTFPlayer* pLocal)
+{
+	auto& tSnap = s_tServerSnapshot;
+	if (!pLocal || !tSnap.m_bValid || !tSnap.m_pData)
+		return false;
+	auto pMap = pLocal->GetPredDescMap();
+	if (!pMap)
+		return false;
+	CPredictionCopy tRestore = { PC_EVERYTHING, pLocal, PC_DATA_NORMAL, tSnap.m_pData, PC_DATA_PACKED };
+	tRestore.TransferData("MeleeRestoreServerSnapshot", pLocal->entindex(), pMap);
+	pLocal->m_vecOrigin() = tSnap.m_vOrigin;
+	pLocal->SetAbsOrigin(tSnap.m_vAbsOrigin);
+	pLocal->m_vecVelocity() = tSnap.m_vVel;
+	pLocal->SetAbsVelocity(tSnap.m_vAbsVel);
+	pLocal->m_bDucked() = tSnap.m_bDucked;
+	pLocal->m_bDucking() = tSnap.m_bDucking;
+	pLocal->m_flDucktime() = tSnap.m_flDucktime;
+	pLocal->m_flDuckJumpTime() = tSnap.m_flDuckJumpTime;
+	pLocal->m_flDuckTimer() = tSnap.m_flDuckTimer;
+	pLocal->m_nAirDucked() = tSnap.m_iAirDucked;
+	pLocal->m_vecViewOffset() = tSnap.m_vViewOffset;
+	pLocal->m_surfaceFriction() = tSnap.m_flSurfaceFriction;
+	if (tSnap.m_iGroundEnt > 0)
+		pLocal->m_hGroundEntity().Init(tSnap.m_iGroundEnt, tSnap.m_iGroundSerial);
+	else
+		pLocal->m_hGroundEntity().Term();
+	return true;
+}
 
 bool MeleeEngineBegin(CTFPlayer* pLocal, int iSequence)
 {
@@ -385,6 +429,9 @@ bool MeleeEngineBegin(CTFPlayer* pLocal, int iSequence)
 	s_flEngineStepDuckTimer = pLocal->m_flDuckTimer();
 	s_iEngineStepAirDucked = pLocal->m_nAirDucked();
 	s_vEngineStepViewOff = pLocal->m_vecViewOffset();
+	s_flEngineStepSurfaceFriction = pLocal->m_surfaceFriction();
+	s_iEngineStepGroundEnt = pLocal->m_hGroundEntity().Get() ? pLocal->m_hGroundEntity().Get()->entindex() : -1;
+	s_iEngineStepGroundSerial = pLocal->m_hGroundEntity().GetSerialNumber();
 	s_vEngineStepOrg = pLocal->m_vecOrigin();
 	s_vEngineStepAbsOrg = pLocal->GetAbsOrigin();
 	s_vEngineStepVel = pLocal->m_vecVelocity();
@@ -436,11 +483,16 @@ void MeleeEngineEnd(CTFPlayer* pLocal)
 	pLocal->m_flDuckTimer() = s_flEngineStepDuckTimer;
 	pLocal->m_nAirDucked() = s_iEngineStepAirDucked;
 	pLocal->m_vecViewOffset() = s_vEngineStepViewOff;
+	pLocal->m_surfaceFriction() = s_flEngineStepSurfaceFriction;
+	if (s_iEngineStepGroundEnt > 0)
+		pLocal->m_hGroundEntity().Init(s_iEngineStepGroundEnt, s_iEngineStepGroundSerial);
+	else
+		pLocal->m_hGroundEntity().Term();
 }
 
 // One tick of the walk: load the planned state, run the game's movement, read the
 // result back. bPath records the position after the tick, as the plan path does.
-bool MeleeEngineStep(CTFPlayer* pLocal, MoveStorage& tStorage, int iSequence, int iStep, bool bPath)
+bool MeleeEngineStep(CTFPlayer* pLocal, MoveStorage& tStorage, int iSequence, int iStep, bool bPath, int iButtonsOverride = -1)
 {
 	if (!pLocal || !I::Prediction || !I::GameMovement || !I::GlobalVars)
 		return false;
@@ -471,6 +523,11 @@ bool MeleeEngineStep(CTFPlayer* pLocal, MoveStorage& tStorage, int iSequence, in
 	SetCommandMovement(&tCmd, { mv.m_flForwardMove, mv.m_flSideMove }, TrickstabHopJump(tStorage));
 	if (pLocal->IsDucking() || (G::OriginalCmd.buttons & IN_DUCK) != 0)
 		tCmd.buttons |= IN_DUCK;
+	// Replay steps pass the real sent cmd's buttons verbatim (charge edges,
+	// attack bits): movement-only synthesis would strip the very inputs the
+	// server executed.
+	if (iButtonsOverride >= 0)
+		tCmd.buttons = iButtonsOverride;
 
 	I::GlobalVars->tickcount = tCmd.tick_count;
 	I::GlobalVars->curtime = TICKS_TO_TIME(I::GlobalVars->tickcount);
