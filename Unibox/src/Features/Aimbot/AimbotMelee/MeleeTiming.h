@@ -121,7 +121,7 @@ namespace MeleeTiming
 	// also forced the 14-tick fill on every approach, which is what made the player
 	// walk into hug range before a stamp was even eligible. Forecast misses degrade
 	// to the ordinary press (see the fallback in AimbotMelee), never to a whiff.
-	inline constexpr bool MeleeHoldAlways = true;
+	inline constexpr bool MeleeHoldAlways = false;
 
 	// How far back the press may be stamped: the resolve command must still be inside
 	// the packet we are about to send, and the oldest retained command is the floor.

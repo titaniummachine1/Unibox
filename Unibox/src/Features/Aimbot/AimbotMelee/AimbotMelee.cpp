@@ -4067,12 +4067,12 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		// (m_bBacktrack dropped: with honest contact forecasts the yield
 		// must hold for pred-record targets too - the stamp tier re-checks
 		// real records itself; yield only needs honest contact >= lead.)
+		const int iLeadY = MeleeTiming::ResolveCommands(pWeapon);
+		const int iDepthY = std::max(PacketTiming::MaxHeld() - 1, iLeadY);
 		if (MeleeTiming::SwingBufferAllowed() && F::PacketBuffer.MeleeHoldActive()
 			&& tTarget.m_pRecord && I::ClientState
-			&& I::ClientState->chokedcommands < MeleeTiming::ResolveCommands(pWeapon))
+			&& I::ClientState->chokedcommands < iDepthY)
 		{
-			const int iLeadY = MeleeTiming::ResolveCommands(pWeapon);
-			const int iDepthY = std::max(PacketTiming::MaxHeld() - 1, iLeadY);
 			// Optimistic 1-D yield: hold the fallback while filling iff the
 			// earliest possible contact lands inside the window (stamp slot
 			// reachable before depth expiry).
