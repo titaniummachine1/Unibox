@@ -785,7 +785,7 @@ void CMisc::AutoStrafe(CTFPlayer* pLocal, CUserCmd* pCmd)
 // (origin + velocity * t) for the EXACT tick being simulated, so the prediction
 // matches where the target will actually be (keeps the trickstab circling honest).
 // Returns true + the blocking plane normal + time-to-hit on a wall / player hit.
-static bool SmartAvoidWillHit(CTFPlayer* pLocal, float flSimYaw, float flPredictTime, Vec3& vPlaneOut, float& flHitTimeOut, CBaseEntity*& pHitOut, CTFPlayer* pOnlyTarget = nullptr)
+static bool SmartAvoidWillHit(CTFPlayer* pLocal, float flSimYaw, float flPredictTime, Vec3& vPlaneOut, float& flHitTimeOut, CBaseEntity*& pHitOut, CTFPlayer* pOnlyTarget = nullptr, bool bIgnorePlayers = false)
 {
 	pHitOut = nullptr;
 	struct FoeSave_t { CTFPlayer* pFoe; Vec3 vOrg, vAbs, vVel; };
@@ -799,7 +799,7 @@ static bool SmartAvoidWillHit(CTFPlayer* pLocal, float flSimYaw, float flPredict
 		if (pOnlyTarget->IsAlive() && !pOnlyTarget->IsDormant())
 			vFoes.push_back({ pOnlyTarget, pOnlyTarget->m_vecOrigin(), pOnlyTarget->GetAbsOrigin(), pOnlyTarget->m_vecVelocity() });
 	}
-	else for (auto pEntity : H::Entities.GetGroup(EntityEnum::PlayerEnemy))
+	else if (!bIgnorePlayers) for (auto pEntity : H::Entities.GetGroup(EntityEnum::PlayerEnemy))
 	{
 		if (!pEntity || pEntity->IsDormant())
 			continue;
@@ -827,6 +827,9 @@ static bool SmartAvoidWillHit(CTFPlayer* pLocal, float flSimYaw, float flPredict
 	constexpr float flClearance = 4.f;
 	const Vec3 vMins = pLocal->m_vecMins() - Vec3(flClearance, flClearance, 0.f);
 	const Vec3 vMaxs = pLocal->m_vecMaxs() + Vec3(flClearance, flClearance, 0.f);
+	// Non-knife mode: walls only - players are not obstacles and are
+	// never posed during the prediction loop.
+	const int iTraceMask = bIgnorePlayers ? MASK_PLAYERSOLID_BRUSHONLY : MASK_PLAYERSOLID;
 	Vec3 vVel = vVel0;
 	const float flYawRad = Math::Deg2Rad(flSimYaw);
 	const float flCos = cosf(flYawRad), flSin = sinf(flYawRad);
@@ -849,7 +852,7 @@ static bool SmartAvoidWillHit(CTFPlayer* pLocal, float flSimYaw, float flPredict
 
 		CGameTrace tr = {};
 		Vec3 vEnd = vStart + vVel * TICK_INTERVAL;
-		SDK::TraceHull(vStart, vEnd, vMins, vMaxs, MASK_PLAYERSOLID, &filter, &tr);
+		SDK::TraceHull(vStart, vEnd, vMins, vMaxs, iTraceMask, &filter, &tr);
 
 		// Walkable slope: clip velocity along the plane and retrace the remainder.
 		if (tr.fraction != 1.f && tr.plane.normal.z >= 0.7f)
@@ -859,7 +862,7 @@ static bool SmartAvoidWillHit(CTFPlayer* pLocal, float flSimYaw, float flPredict
 				vVel -= tr.plane.normal * flAdjust;
 			vStart = tr.endpos;
 			vEnd = vStart + vVel * (TICK_INTERVAL * (1.f - tr.fraction));
-			SDK::TraceHull(vStart, vEnd, vMins, vMaxs, MASK_PLAYERSOLID, &filter, &tr);
+			SDK::TraceHull(vStart, vEnd, vMins, vMaxs, iTraceMask, &filter, &tr);
 		}
 
 		// Wall (non-walkable) or starting/fully solid -> a real blocker. In focus
@@ -881,7 +884,7 @@ static bool SmartAvoidWillHit(CTFPlayer* pLocal, float flSimYaw, float flPredict
 
 		// Re-check ground a couple units below the new position.
 		CGameTrace gc = {};
-		SDK::TraceHull(tr.endpos, tr.endpos - Vec3(0.f, 0.f, 2.f), vMins, vMaxs, MASK_PLAYERSOLID, &filter, &gc);
+		SDK::TraceHull(tr.endpos, tr.endpos - Vec3(0.f, 0.f, 2.f), vMins, vMaxs, iTraceMask, &filter, &gc);
 		bOnGround = (gc.fraction != 1.f || gc.startsolid || gc.allsolid) && gc.plane.normal.z >= 0.7f;
 	}
 
@@ -894,8 +897,8 @@ static bool SmartAvoidWillHit(CTFPlayer* pLocal, float flSimYaw, float flPredict
 	return bHit;
 }
 
-// Just-in-time collision evasion. Runs AFTER the movement precedence chain, so it
-// treats whatever wrote the command (the user OR AutoTrickstab assist/replay) as the
+// Just-in-time collision evasion. Runs BEFORE the movement precedence chain
+// (validated replays stay the final word), treating the current wish as the input:
 // input wish and only refines forwardmove/sidemove. It never touches view, jump or
 // duck, so it cooperates with the trickstab instead of fighting it: both circle the
 // target without colliding or slowing. Evasion steers along the tangent of the
@@ -937,6 +940,15 @@ void SmartAvoidRun(CTFPlayer* pLocal, CUserCmd* pCmd)
 	// assist target existed, and that armed pFocus with an ordinary enemy, so this
 	// gate never fired while holding W next to someone and the assist steered the
 	// player straight at them. The fallback is gone; the gate itself is untouched.
+	// Knife gate (user): non-knife SmartAvoid is airborne-only wall
+	// evasion and never enemy-aware. Knife keeps the ground
+	// assist-focus evasion below (trickstab).
+	const auto pWepGate = H::Entities.GetWeapon();
+	const bool bKnife = pWepGate && pWepGate->GetWeaponID() == TF_WEAPON_KNIFE;
+	if (!bKnife && pLocal->m_hGroundEntity())
+		return;
+	if (!bKnife)
+		pFocus = nullptr; // walls only below
 	if (pLocal->m_hGroundEntity() && !pFocus)
 		return;
 
@@ -988,7 +1000,7 @@ void SmartAvoidRun(CTFPlayer* pLocal, CUserCmd* pCmd)
 	float flHitT = flHorizon;
 	CBaseEntity* pHit = nullptr;
 	static int s_iEvadeSide = 0; // +1 = evadeA, -1 = evadeB; latched to stop oscillation
-	if (!SmartAvoidWillHit(pLocal, flSimYaw, flHorizon, vPlane, flHitT, pHit, pFocus))
+	if (!SmartAvoidWillHit(pLocal, flSimYaw, flHorizon, vPlane, flHitT, pHit, pFocus, !bKnife))
 	{
 		s_iEvadeSide = 0; // clear of blockers: next encounter picks a fresh side
 		return;
