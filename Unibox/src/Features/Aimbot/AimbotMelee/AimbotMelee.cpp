@@ -605,6 +605,19 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	};
 	const int iSwingPredSeq = I::ClientState ? I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1 : 0;
 	SwingPredEngineGuard_t tSwingPredGuard{ pLocal, iSwingPredSeq > 0 && MeleeEngineBegin(pLocal, iSwingPredSeq) };
+	if (!tSwingPredGuard.bOn)
+	{
+		static int s_iNoGuardTick = -1;
+		if (I::GlobalVars && I::GlobalVars->tickcount != s_iNoGuardTick)
+		{
+			s_iNoGuardTick = I::GlobalVars->tickcount;
+			g_CombatTelemetry.LogEventNow("FORECAST_NOGUARD", std::format(
+				"{{\"seq\":{},\"tick\":{},\"pMap\":{},\"pred\":{},\"move\":{}}}",
+				iSwingPredSeq, I::GlobalVars ? I::GlobalVars->tickcount : -1,
+				pLocal && pLocal->GetPredDescMap() ? 1 : 0,
+				I::Prediction ? 1 : 0, I::GameMovement ? 1 : 0));
+		}
+	}
 
 	// Server-state init (ent14 warp): MoveSim.Initialize above copied the
 	// prediction-replayed entity, whose velocity diverges from the server
