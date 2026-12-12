@@ -303,7 +303,21 @@ static bool SwingCancelsShieldCharge(CTFPlayer* pLocal)
 	{
 		auto pWearable = vWearables[i].Get();
 		if (pWearable && pWearable->GetClassID() == ETFClassID::CTFWearableDemoShield)
+		{
+			// Probe (ent17 charge-angle): game queries this attrib on the wearable
+			// (tf_wearable_item_demoshield.cpp:78). If the wearable query returns 0
+			// while the player query returns 1, our cancel model is inverted.
+			static float s_flShieldProbeAt = -1.f;
+			if (I::GlobalVars && I::GlobalVars->curtime > s_flShieldProbeAt)
+			{
+				s_flShieldProbeAt = I::GlobalVars->curtime + 5.f;
+				g_CombatTelemetry.LogEventNow("SHIELD_PROBE", std::format(
+					"{{\"wear\":{:.1f},\"play\":{:.1f}}}",
+					SDK::AttribHookValue(0, "attack_not_cancel_charge", pWearable),
+					SDK::AttribHookValue(0, "attack_not_cancel_charge", pLocal)));
+			}
 			return SDK::AttribHookValue(0, "attack_not_cancel_charge", pWearable) <= 0;
+		}
 	}
 	return true;
 }
