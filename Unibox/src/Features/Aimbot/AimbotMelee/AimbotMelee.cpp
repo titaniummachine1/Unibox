@@ -3559,16 +3559,15 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				int iContact = -1;
 				if (!MeleeContactInEngine(pLocal, pWeapon, tTarget.m_pEntity, iDepth + iLead, &iContact)) // anticipatory: open early enough for the fill to complete before contact
 					continue;
-				// Optimistic bound: even flat-out from this instant, the earliest
-				// possible contact must still leave a full windup of fill ahead
-				// of it - otherwise the backdated press can never be written a
-				// windup before the swing connects and the window only churns.
-				if (const int iEarliest = MeleeEarliestContact(pLocal, pWeapon, tTarget.m_pEntity, iDepth); iEarliest < iLead)
-					continue;
-				// Forecast contact inside the lead means the fill can never
-				// complete a windup before contact (contact only shrinks):
-				// opening would churn choke for an unstamped release.
-				if (iContact < iLead)
+				// Save-point rule (user): the buffer is a temporal save point -
+				// open the window as soon as a hit inside ONE windup (13 next
+				// ticks + this one) is physically possible under the optimistic
+				// flat-out assumption. Rolling early banks the choked ticks the
+				// stamp needs to rewrite the attack bit a full windup back.
+				// Contact arriving before held>=lead simply refuses the stamp
+				// that tick (ordinary press fallback) - opening early is never
+				// wrong, opening late is unstampable.
+				if (const int iEarliest = MeleeEarliestContact(pLocal, pWeapon, tTarget.m_pEntity, iDepth); iEarliest < 0 || iEarliest > iLead)
 					continue;
 				// Contact forecast inside the horizon: tell Ticks to stop
 				// recharge-choking so the stream is clean for PrimeMeleeHold
@@ -4281,13 +4280,15 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				pT->SetAbsOrigin(m_vTruthPosed);
 			}
 			g_CombatTelemetry.LogEventNow("MELEE_SMACK_TRUTH", std::format(
-				"{{\"ent\":{},\"pred\":{},\"cond\":{},\"liveHit\":{},\"liveFrac\":{:.3f},\"liveDist\":{:.1f},\"fcHit\":{},\"fcFrac\":{:.3f},\"fcDist\":{:.1f},\"eyeErr\":{:.1f},\"idx\":{},\"pk\":{},\"brk\":\"{}\",\"ctc\":{},\"plant\":{},\"hp\":{},\"dt\":{},\"vFrac2\":{:.3f}}}",
+				"{{\"ent\":{},\"pred\":{},\"cond\":{},\"liveHit\":{},\"liveFrac\":{:.3f},\"liveDist\":{:.1f},\"fcHit\":{},\"fcFrac\":{:.3f},\"fcDist\":{:.1f},\"eyeErr\":{:.1f},\"idx\":{},\"pk\":{},\"brk\":\"{}\",\"ctc\":{},\"plant\":{},\"hp\":{},\"dt\":{},\"vFrac2\":{:.3f},\"fEye\":[{:.1f},{:.1f},{:.1f}],\"lEye\":[{:.1f},{:.1f},{:.1f}]}}",
 				m_iTruthEnt, m_iTruthPred, m_iTruthCond,
 				trL.m_pEnt == pT ? 1 : 0, trL.fraction, trL.startpos.DistTo(trL.endpos),
 				trF.m_pEnt == pT ? 1 : 0, trF.fraction, trF.startpos.DistTo(trF.endpos),
 				m_vTruthForecastEye.DistTo(pLocal->GetShootPos()), m_iPressReplayIdx, int(m_vPressPlanPackets.size()), szBracket,
 				pCmd->tick_count, m_iMeleePlantRecordTick, pT->IsPlayer() ? pT->As<CTFPlayer>()->m_iHealth() : -1,
-				F::Ticks.m_bDoubletap ? 1 : 0, flFracV));
+				F::Ticks.m_bDoubletap ? 1 : 0, flFracV,
+				m_vTruthForecastEye.x, m_vTruthForecastEye.y, m_vTruthForecastEye.z,
+				pLocal->GetShootPos().x, pLocal->GetShootPos().y, pLocal->GetShootPos().z));
 			pT->m_vecOrigin() = vROrg;
 			pT->SetAbsOrigin(vRAbs);
 			pT->m_vecMins() = vRMin;
