@@ -469,12 +469,12 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		if (auto pNci = I::EngineClient->GetNetChannelInfo())
 			iCorrectTicks += std::max(TIME_TO_TICKS(std::max(pNci->GetLatency(FLOW_OUTGOING), 0.f)), 0);
 		// Transport accuracy (measured): spend only as deep as the lagcomp
-		// budget allows (age = spend - foeOffPre <= 13 + correct ticks).
+		// budget allows (age - correct <= 13 ticks).
 		// A deeper burst is stale on arrival: the server discards the
 		// planted tick and poses the foe at processing time, forcing a
 		// multi-tick extrapolation (ent11: 20-tick, 43hu error vs 41hu
 		// slack). Capped spend validates against a near-present record.
-		const int iMaxSpend = 13 + iCorrectTicks;
+		const int iMaxSpend = 13 + (iCorrectTicks - iLerpTicks);
 		m_iDTPlannedSpend = std::min(F::Ticks.m_iShiftedTicks, iMaxSpend);
 		const int iFoeOffPre = std::max(0, MeleeTiming::ResolveCommands(pWeapon) - m_iDTPlannedSpend + 1) - iLerpTicks;
 		const int iAgeTicks = m_iDTPlannedSpend - iFoeOffPre;
@@ -995,6 +995,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			vRecords.clear();
 			if (pBestT)
 				vRecords.push_back(pBestT);
+				m_bExactRewind = true; // tick-selected record == server pose (no guard)
 		}
 		// Guard-fired DT: server poses the foe at processing time - validate
 		// against the sim record at that tick (future-dated -> pred margin).
