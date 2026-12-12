@@ -2533,6 +2533,7 @@ namespace
 		int iEnt = 0;
 		bool bAlive = false;
 		int iHP = 0;
+		Vec3 vPos = {};
 	};
 	struct LadderSwing_t
 	{
@@ -2596,7 +2597,7 @@ namespace
 			auto pFoe = pE->As<CTFPlayer>();
 			if (!pFoe || pFoe == pLocal || pFoe->m_iTeamNum() == pLocal->m_iTeamNum() || pFoe->m_iTeamNum() < 2)
 				continue;
-			vOut.push_back({ pFoe->entindex(), pFoe->IsAlive(), pFoe->m_iHealth() });
+			vOut.push_back({ pFoe->entindex(), pFoe->IsAlive(), pFoe->m_iHealth(), pFoe->m_vecOrigin() });
 		}
 		return vOut;
 	}
@@ -2725,7 +2726,18 @@ namespace
 			}
 			if (flNow > tSwing.flDeadline)
 			{
-				const std::string sWhy = std::format("swing miss via {} ent:{} (no damage within 1.5s)", tSwing.sSrc, tSwing.iEnt);
+				int iSnapAlive = 0;
+				float flSnapNear = -1.f;
+				int iSnapNearEnt = -1;
+				for (const auto& tSn : tSwing.vSnap)
+				{
+					if (!tSn.bAlive)
+						continue;
+					++iSnapAlive;
+					const float flD = (tSn.vPos - pLocal->m_vecOrigin()).Length();
+					if (flSnapNear < 0.f || flD < flSnapNear) { flSnapNear = flD; iSnapNearEnt = tSn.iEnt; }
+				}
+				const std::string sWhy = std::format("swing miss via {} ent:{} snapAlive:{} snapNearEnt:{} snapNear:{:.0f} (no damage within 1.5s)", tSwing.sSrc, tSwing.iEnt, iSnapAlive, iSnapNearEnt, flSnapNear);
 				TrickstabTestLadderFinish(pLocal, false, sWhy.c_str());
 				return;
 			}
