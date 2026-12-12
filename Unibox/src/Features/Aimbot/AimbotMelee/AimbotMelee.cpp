@@ -1925,9 +1925,10 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			// pick a different record/aim than the one the hit was verified against and whiff.
 			// bSolvedLive is kept only as a charge-steering/telemetry hint.
 
-			if (bShouldPress)
-			{
-				// Execution-time re-verify: the plan verified against a FORECAST pose
+			// Execution-time re-verify/re-aim, EVERY tick of the swing window:
+			// the resolving command is written during execution, so aim
+			// corrections up to the smack tick still land. The plan verified
+			// against a FORECAST pose
 				// (record origin + velocity * lead). If the foe changed velocity
 				// since (bot reaches path end and stops/turns), that pose never
 				// existed and the replayed aim whiffs even though the plan was
@@ -1994,18 +1995,16 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 							bReAimed = true;
 						}
 					}
-					// Abort the press when both poses miss: the warp ticks are
-					// already spent (not a clean abort by definition), but firing
-					// would also burn the swing cooldown for a trace that cannot
-					// connect. Withholding strictly wastes less.
-					else
+					// Abort only the INITIAL press when both poses miss; later
+					// window ticks keep re-aiming as records arrive.
+					else if (bShouldPress)
 						bPressVerified = false;
 					g_CombatTelemetry.LogEventNow("AUTOWARP_REVERIFY", std::format(
 						"ent:{} step:{} hit:{} reaim:{} bt:{} rec:{} feet:[{:.1f},{:.1f},{:.1f}]",
 						m_iWarpEnt, m_iWarpStep, bHitNow ? 1 : 0, bReAimed ? 1 : 0, bBacktrack ? 1 : 0,
 						pRec ? TIME_TO_TICKS(pRec->m_flSimTime) : 0, vFeetR.x, vFeetR.y, vFeetR.z));
 				}
-				if (bPressVerified)
+				if (bShouldPress && bPressVerified)
 				{
 					pCmd->buttons |= IN_ATTACK;
 					m_bAimbotSwing = true;
@@ -2014,7 +2013,6 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 					G::AimPoint = { m_vWarpDest + pLocal->m_vecViewOffset(), I::GlobalVars->tickcount };
 					TryArmChargeReach(pLocal, pWeapon, pCmd, m_iWarpEnt);
 				}
-			}
 
 			if (G::Attacking = SDK::IsAttacking(pLocal, pWeapon, pCmd, true))
 				F::Aimbot.m_eRanType = EWeaponType::MELEE;
