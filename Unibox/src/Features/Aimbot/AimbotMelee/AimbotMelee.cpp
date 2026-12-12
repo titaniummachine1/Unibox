@@ -1895,7 +1895,19 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 								if (pR && !pR->m_bInvalid && (!pRec || std::abs(pR->m_flSimTime - flSimTime) < std::abs(pRec->m_flSimTime - flSimTime)))
 									pRec = pR;
 					}
-					const Vec3 vFeetR = pRec ? pRec->m_vOrigin : pTarget->m_vecOrigin();
+					// Pose candidates: (a) planted-tick pose — the nearest record
+					// extrapolated to the planted simtime (at press time that
+					// record may not exist yet client-side; nearest-available is
+					// stale, so extrapolate instead of tracing the stale pose),
+					// (b) live pose (covers the stopped/turned foe whose actual
+					// planted-tick record the server will pose).
+					Vec3 vFeetR = pRec ? pRec->m_vOrigin : pTarget->m_vecOrigin();
+					if (pRec)
+					{
+						const float flAhead = flSimTime - pRec->m_flSimTime;
+						if (flAhead > 0.f)
+							vFeetR = pRec->m_vOrigin + pRec->m_vVelocity * flAhead;
+					}
 					const Vec3 vMinR = pRec ? pRec->m_vMins : pTarget->m_vecMins();
 					const Vec3 vMaxR = pRec ? pRec->m_vMaxs : pTarget->m_vecMaxs();
 					float flHullR = SDK::AttribHookValue(18, "melee_bounds_multiplier", pWeapon);
@@ -1904,8 +1916,19 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 					const float flBaseR = SDK::AttribHookValue(pWeapon->GetSwingRange(), "melee_range_multiplier", pWeapon);
 					const float flWantedR = m_bWarpUsesCharge ? std::max(flBaseR, kChargeReachDistance) : flBaseR;
 					Vec3 vAimOut;
-					const bool bHitNow = WarpHitAt(vEyeNow, pTarget, vFeetR, vMinR, vMaxR, flWantedR,
+					bool bHitNow = WarpHitAt(vEyeNow, pTarget, vFeetR, vMinR, vMaxR, flWantedR,
 						{ -flHullR, -flHullR, -flHullR }, { flHullR, flHullR, flHullR }, pLocal, nullptr, &vAimOut);
+					if (!bHitNow && pRec)
+					{
+						Vec3 vAimLive;
+						if (WarpHitAt(vEyeNow, pTarget, pTarget->m_vecOrigin(), pTarget->m_vecMins(), pTarget->m_vecMaxs(), flWantedR,
+							{ -flHullR, -flHullR, -flHullR }, { flHullR, flHullR, flHullR }, pLocal, nullptr, &vAimLive))
+						{
+							bHitNow = true;
+							vAimOut = vAimLive;
+							vFeetR = pTarget->m_vecOrigin();
+						}
+					}
 					if (bHitNow)
 					{
 						if (std::abs(Math::DeltaAngle(vAimOut.y, vAim.y)) > 0.5f || std::abs(Math::DeltaAngle(vAimOut.x, vAim.x)) > 0.5f)
