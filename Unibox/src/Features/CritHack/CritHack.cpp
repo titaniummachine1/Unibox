@@ -126,11 +126,23 @@ void CCritHack::UpdateWeaponInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 	if (pWeapon == pOldWeapon && flBucket == flLastBucket && iCritChecks == iLastCritChecks && iCritSeedRequests == iLastCritSeedRequests)
 		return;
 
-	if (s_flSimBucket < 0.f || pWeapon != s_pSimWeapon || (pLocal->IsAlive() && !s_bSimWasAlive))
+	// Server resets the bucket ONLY in the weapon constructor
+	// (basecombatweapon_shared.cpp:104): respawn re-equips the same
+	// entity and keeps the drained bucket. Mirror must key on weapon
+	// identity (pointer change, or crit-checks restart at 1 after
+	// pointer reuse), never on respawn - the old alive-transition
+	// reset inflated the sim by up to 300 and predicted crits the
+	// server denied (ent8: non-crit hit with available=7).
+	if (s_flSimBucket < 0.f || pWeapon != s_pSimWeapon || iCritChecks < iLastCritChecks)
 	{
 		static auto pBucketDef = H::ConVars.FindVar("tf_weapon_criticals_bucket_default");
+		const bool bWasInit = s_flSimBucket < 0.f;
 		s_flSimBucket = pBucketDef ? pBucketDef->GetFloat() : 300.f;
 		s_pSimWeapon = pWeapon;
+		g_CombatTelemetry.LogEventNow("CRIT_RESET", std::format(
+			"{{\"why\":\"{}\",\"bucket\":{:.1f},\"checks\":{},\"lastChecks\":{}}}",
+			bWasInit ? "init" : iCritChecks < iLastCritChecks ? "checks_drop" : "weapon",
+			s_flSimBucket, iCritChecks, iLastCritChecks));
 	}
 	s_bSimWasAlive = pLocal->IsAlive();
 	const float flBucketSim = s_flSimBucket;
@@ -865,10 +877,10 @@ void CCritHack::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 					if (s_flSimBucket < flCapR)
 						s_flSimBucket = std::min(s_flSimBucket + m_flDamage, flCapR);
 				}
-				g_CombatTelemetry.LogEvent("CRIT_REFILL_SWING", std::format(
-					"{{\"cmd\":{},\"available\":{},\"target\":{},\"potential\":{},\"bucket\":{:.1f},\"window\":{:.3f}}}",
+				g_CombatTelemetry.LogEventNow("CRIT_REFILL_SWING", std::format(
+					"{{\"cmd\":{},\"available\":{},\"target\":{},\"potential\":{},\"bucket\":{:.1f},\"window\":{:.3f},\"sim\":{:.1f}}}",
 					iNonCrit, m_iAvailableCrits, iRefillTarget, m_iPotentialCrits,
-					pWeapon->m_flCritTokenBucket(), tCheck.m_flWindow));
+					pWeapon->m_flCritTokenBucket(), tCheck.m_flWindow, s_flSimBucket));
 				return;
 			}
 			tCheck.m_szReason = "no_noncrit_seed";
@@ -944,13 +956,26 @@ void CCritHack::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 				static auto pBucketCap = H::ConVars.FindVar("tf_weapon_criticals_bucket_cap");
 				static auto pBucketBottom = H::ConVars.FindVar("tf_weapon_criticals_bucket_bottom");
 				const float flCapS = pBucketCap ? pBucketCap->GetFloat() : 1000.f;
+				const float flBefore = s_flSimBucket;
 				if (s_flSimBucket < flCapS)
 					s_flSimBucket = std::min(s_flSimBucket + m_flDamage, flCapS);
-				if (IsCritCommand(pCmd->command_number, pWeapon, true, false) && m_flCost <= s_flSimBucket)
+				SDK::RandomSeed(CommandToSeed(pCmd->command_number));
+				const int iRoll = SDK::RandomInt(0, WEAPON_RANDOM_RANGE - 1);
+				const bool bGrant = IsCritCommand(pCmd->command_number, pWeapon, true, false) && m_flCost <= s_flSimBucket;
+				if (bGrant)
 				{
 					s_flSimBucket -= m_flCost;
 					s_flSimBucket = std::max(s_flSimBucket, pBucketBottom ? pBucketBottom->GetFloat() : -250.f);
 				}
+				g_CombatTelemetry.LogEventNow("CRIT_TXN", std::format(
+					"{{\"wire\":{},\"req\":{},\"roll\":{},\"grant\":{},\"dep\":{:.1f},\"cost\":{:.1f},\"before\":{:.1f},\"after\":{:.1f},\"charge\":0}}",
+					pCmd->command_number, iRequest, iRoll, bGrant ? 1 : 0, m_flDamage, m_flCost, flBefore, s_flSimBucket));
+			}
+			else
+			{
+				g_CombatTelemetry.LogEventNow("CRIT_TXN", std::format(
+					"{{\"wire\":{},\"req\":{},\"roll\":-1,\"grant\":1,\"dep\":0.0,\"cost\":0.0,\"before\":{:.1f},\"after\":{:.1f},\"charge\":1}}",
+					pCmd->command_number, iRequest, s_flSimBucket, s_flSimBucket));
 			}
 		}
 	}
