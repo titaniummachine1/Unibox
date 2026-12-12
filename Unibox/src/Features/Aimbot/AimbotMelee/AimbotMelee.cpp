@@ -1094,9 +1094,19 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		vRecords.push_back(&F::Backtrack.m_tRecord);
 	}
 
+	// Ordinary exact presses plant tick_count on the smack cmd (Rijin):
+	// target = recTick + 4. The +4 keeps the planted tick inside the
+	// 200ms lagcomp budget on localhost (age = arrival - (recTick+4) =
+	// ~12 ticks vs ~16 unplanted-offset, which the guard discards:
+	// ent12 exact press, guard fired, foe posed ~14 ticks late, whiff).
+	// Validation extrapolates the foe to recTick+4 to match.
+	const bool bPlantExact = m_bExactRewind && !bDTTransport;
 	for (auto pRecord : vRecords)
 	{
-		const Vec3 vBoxMins = pRecord->m_vOrigin + pRecord->m_vMins, vBoxMaxs = pRecord->m_vOrigin + pRecord->m_vMaxs;
+		const Vec3 vRecOrigin = bPlantExact
+			? pRecord->m_vOrigin + pRecord->m_vVelocity * (4.f * TICK_INTERVAL)
+			: pRecord->m_vOrigin;
+		const Vec3 vBoxMins = vRecOrigin + pRecord->m_vMins, vBoxMaxs = vRecOrigin + pRecord->m_vMaxs;
 		const Vec3 vBodyClosest = m_vEyePos.Clamp(vBoxMins, vBoxMaxs);
 		const Vec3 vEpsilon = { 0.03125f, 0.03125f, 0.03125f };
 		const Vec3 vExpClosest = m_vEyePos.Clamp(vBoxMins - vSwingMaxs + vEpsilon, vBoxMaxs - vSwingMins - vEpsilon);
@@ -1133,7 +1143,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		Vec3 vRestoreMins = tTarget.m_pEntity->m_vecMins();
 		Vec3 vRestoreMaxs = tTarget.m_pEntity->m_vecMaxs();
 
-		tTarget.m_pEntity->SetAbsOrigin(pRecord->m_vOrigin);
+		tTarget.m_pEntity->SetAbsOrigin(vRecOrigin);
 		tTarget.m_pEntity->m_vecMins() = pRecord->m_vMins + PLAYER_ORIGIN_COMPRESSION;
 		tTarget.m_pEntity->m_vecMaxs() = pRecord->m_vMaxs - PLAYER_ORIGIN_COMPRESSION;
 
@@ -1156,8 +1166,8 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			const bool bPredRec = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f;
 			// Exact pose (real record + tick plant) -> full range, exactly the
 			// server's swing. Forecasts keep prediction margins.
-			const float flTraceRange = bPredRec ? flRange * 0.50f
-				: (m_bExactRewind ? flRange : (bTickPlanted ? flRange * 0.90f : flRange * 0.70f));
+			const float flTraceRange = m_bExactRewind ? flRange
+				: (bPredRec ? flRange * 0.50f : (bTickPlanted ? flRange * 0.90f : flRange * 0.70f));
 			bReturn = MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange, false, bResolveCancelsCharge);
 
 			if (bReturn && bBackstab)
@@ -1199,8 +1209,8 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			Aim(G::CurrentUserCmd->viewangles, vAngle, tTarget.m_vAngleTo);
 
 			const bool bPredRec2 = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f;
-				const float flTraceRange2 = bPredRec2 ? flRange * 0.50f
-					: (m_bExactRewind ? flRange : (bTickPlanted ? flRange * 0.90f : flRange * 0.70f));
+				const float flTraceRange2 = m_bExactRewind ? flRange
+					: (bPredRec2 ? flRange * 0.50f : (bTickPlanted ? flRange * 0.90f : flRange * 0.70f));
 			if (MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange2, false, bResolveCancelsCharge))
 				return 2;
 		}
@@ -3802,7 +3812,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		// press whiffed exactly this way). Shifted presses exempt: the
 		// server poses the foe at the record by construction.
 		bool bClosureHold = false;
-		if (!iHitPredicted && !F::Ticks.m_bDoubletap && !m_bWillArmDT && tTarget.m_pEntity->IsPlayer())
+		if (!iHitPredicted && !m_bExactRewind && !F::Ticks.m_bDoubletap && !m_bWillArmDT && tTarget.m_pEntity->IsPlayer())
 		{
 			const Vec3 vEyeL = pLocal->GetShootPos();
 			const Vec3 vOrgL = tTarget.m_pEntity->m_vecOrigin();
@@ -3849,7 +3859,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		// presses only inside range+60 where parallax is bounded; charge
 		// continues and the press fires closer. Stamp/warp paths unaffected
 		// (stamp resolves same-tick from live eye; warp replays plan verbatim).
-		if (!bClosureHold && pLocal->InCond(TF_COND_SHIELD_CHARGE))
+		if (!bClosureHold && !m_bExactRewind && pLocal->InCond(TF_COND_SHIELD_CHARGE))
 		{
 			if (MeleeClosestGap(pLocal, tTarget.m_pEntity) > m_flRange + 60.f)
 				bClosureHold = true;
@@ -3921,7 +3931,9 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_iTruthPred = iHitPredicted;
 			m_vTruthPosed = tTarget.m_pRecord ? tTarget.m_pRecord->m_vOrigin : tTarget.m_pEntity->m_vecOrigin();
 			m_vTruthAim = tTarget.m_vAngleTo;
-			m_iMeleePlantRecordTick = (tTarget.m_bBacktrack && tTarget.m_pRecord) ? tTarget.m_pRecord->m_nTick : -1;
+			m_iMeleePlantRecordTick = (m_bExactRewind && !m_bWillArmDT && tTarget.m_bBacktrack && tTarget.m_pRecord) ? tTarget.m_pRecord->m_nTick : -1;
+			if (m_iMeleePlantRecordTick > 0 && tTarget.m_pRecord)
+				m_vTruthPosed += tTarget.m_pRecord->m_vVelocity * (4.f * TICK_INTERVAL); // truth pose == planted pose
 			m_vTruthForecastEye = m_vEyePos;
 			m_vTruthPressEye = pLocal->GetShootPos();
 			m_iTruthCond = pLocal->InCond(TF_COND_SHIELD_CHARGE) ? 1 : 0;
@@ -4036,7 +4048,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			// exactly at the pose the swing trace verified. DT bursts already
 			// freeze tick_count - never overwrite those.
 			if (m_iMeleePlantRecordTick > 0 && !F::Ticks.m_bDoubletap)
-				pCmd->tick_count = m_iMeleePlantRecordTick + TIME_TO_TICKS(G::Lerp);
+				pCmd->tick_count = m_iMeleePlantRecordTick + TIME_TO_TICKS(G::Lerp) + 4; // +4: inside 200ms guard budget (see bPlantExact)
 			else if (m_iMeleePlantRecordTick > 0 && F::Ticks.m_bDoubletap)
 				m_iMeleePlantRecordTick = -1;
 		}
