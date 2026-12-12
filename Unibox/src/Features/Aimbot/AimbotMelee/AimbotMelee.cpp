@@ -1344,6 +1344,48 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 		PlantWarpRecorded(pCmd, m_vPressReplayMove);
 		--m_iPressReplayTicks;
 	}
+	// MELEE_TRUTH: posed foe at the ordinary press vs the actual network
+	// record at the smack tick - attributes whiffs to concrete pose error
+	// (pred extrapolation vs eye-path divergence vs stale record).
+	auto pLocal = H::Entities.GetLocal();
+	auto pWeapon = H::Entities.GetWeapon();
+	if (m_iTruthTick >= 0 && pLocal && pWeapon)
+	{
+		if (++m_iTruthAge > 250)
+			m_iTruthTick = -1;
+		else if (I::GlobalVars->tickcount >= m_iTruthTick + MeleeTiming::ResolveCommands(pWeapon) + 6) // ungated like DECIDE; +6 lets the smack-tick record arrive over the network
+		{
+			if (auto pE = reinterpret_cast<CBaseEntity*>(I::ClientEntityList->GetClientEntity(m_iTruthEnt)))
+			{
+				static thread_local std::vector<TickRecord*> vMTruthRecs = {};
+				vMTruthRecs.clear();
+				if (F::Backtrack.GetRecords(pE, vMTruthRecs))
+				{
+					const TickRecord* pBest = nullptr;
+					const int iWantTick = m_iTruthTick + MeleeTiming::ResolveCommands(pWeapon);
+					for (auto pR : vMTruthRecs)
+					{
+						if (!pR || pR->m_bInvalid)
+							continue;
+						if (!pBest || std::abs(pR->m_nTick - iWantTick) < std::abs(pBest->m_nTick - iWantTick))
+							pBest = pR;
+					}
+					if (pBest && std::abs(pBest->m_nTick - iWantTick) <= 6)
+					{
+						g_CombatTelemetry.LogEvent("MELEE_TRUTH", std::format(
+							"{{\"ent\":{},\"pred\":{},\"pressTick\":{},\"recTick\":{},\"posed\":[{:.2f},{:.2f},{:.2f}],\"actual\":[{:.2f},{:.2f},{:.2f}],\"err\":{:.2f},\"gapNow\":{:.1f}}}",
+							m_iTruthEnt, m_iTruthPred, m_iTruthTick, pBest->m_nTick,
+							m_vTruthPosed.x, m_vTruthPosed.y, m_vTruthPosed.z,
+							pBest->m_vOrigin.x, pBest->m_vOrigin.y, pBest->m_vOrigin.z,
+							(pBest->m_vOrigin - m_vTruthPosed).Length(),
+							MeleeClosestGap(pLocal, pE)));
+						m_iTruthTick = -1;
+					}
+				}
+			}
+		}
+	}
+
 	if (!bWarpOwned)
 		return;
 	if (g_CombatTelemetry.IsCapturing())
@@ -3877,46 +3919,6 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 							(pC->m_vOrigin - s_vTruthPosed).Length(), (pK->m_vOrigin - s_vTruthPosed).Length(),
 							iHpNow, pC->m_bHasAngles ? pC->m_vEyeAngles.y : 0.f));
 						s_iTruthCtc = -1;
-					}
-				}
-			}
-		}
-	}
-
-	// MELEE_TRUTH: posed foe at the ordinary press vs the actual network
-	// record at the smack tick - attributes whiffs to concrete pose error
-	// (pred extrapolation vs eye-path divergence vs stale record).
-	if (m_iTruthTick >= 0)
-	{
-		if (++m_iTruthAge > 250)
-			m_iTruthTick = -1;
-		else if (I::GlobalVars->tickcount >= m_iTruthTick + MeleeTiming::ResolveCommands(pWeapon) + 6) // ungated like DECIDE; +6 lets the smack-tick record arrive over the network
-		{
-			if (auto pE = reinterpret_cast<CBaseEntity*>(I::ClientEntityList->GetClientEntity(m_iTruthEnt)))
-			{
-				static thread_local std::vector<TickRecord*> vMTruthRecs = {};
-				vMTruthRecs.clear();
-				if (F::Backtrack.GetRecords(pE, vMTruthRecs))
-				{
-					const TickRecord* pBest = nullptr;
-					const int iWantTick = m_iTruthTick + MeleeTiming::ResolveCommands(pWeapon);
-					for (auto pR : vMTruthRecs)
-					{
-						if (!pR || pR->m_bInvalid)
-							continue;
-						if (!pBest || std::abs(pR->m_nTick - iWantTick) < std::abs(pBest->m_nTick - iWantTick))
-							pBest = pR;
-					}
-					if (pBest && std::abs(pBest->m_nTick - iWantTick) <= 6)
-					{
-						g_CombatTelemetry.LogEvent("MELEE_TRUTH", std::format(
-							"{{\"ent\":{},\"pred\":{},\"pressTick\":{},\"recTick\":{},\"posed\":[{:.2f},{:.2f},{:.2f}],\"actual\":[{:.2f},{:.2f},{:.2f}],\"err\":{:.2f},\"gapNow\":{:.1f}}}",
-							m_iTruthEnt, m_iTruthPred, m_iTruthTick, pBest->m_nTick,
-							m_vTruthPosed.x, m_vTruthPosed.y, m_vTruthPosed.z,
-							pBest->m_vOrigin.x, pBest->m_vOrigin.y, pBest->m_vOrigin.z,
-							(pBest->m_vOrigin - m_vTruthPosed).Length(),
-							MeleeClosestGap(pLocal, pE)));
-						m_iTruthTick = -1;
 					}
 				}
 			}
