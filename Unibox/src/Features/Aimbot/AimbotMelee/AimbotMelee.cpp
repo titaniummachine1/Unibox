@@ -1313,6 +1313,20 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		}
 		const float flKT = float(bPlantExact ? iExactK : 0) * TICK_INTERVAL;
 		Vec3 vRecOrigin = pRecord->m_vOrigin + pRecord->m_vVelocity * flKT + vAccel * (0.5f * flKT * flKT);
+		if (bPlantExact && iExactK > 0)
+		{
+			// Known-history rule: if the pose tick already has a record,
+			// pose from it exactly - never extrapolate a seen tick.
+			// Extrapolation below only covers ticks with no record yet.
+			for (const auto pR : vRecords)
+			{
+				if (pR->m_nTick == pRecord->m_nTick + iExactK)
+				{
+					vRecOrigin = pR->m_vOrigin;
+					break;
+				}
+			}
+		}
 		if (bPlantExact)
 			m_vExactPose = vRecOrigin;
 		const Vec3 vBoxMins = vRecOrigin + pRecord->m_vMins, vBoxMaxs = vRecOrigin + pRecord->m_vMaxs;
