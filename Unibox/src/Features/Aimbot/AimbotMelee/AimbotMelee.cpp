@@ -465,6 +465,26 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		tLocalStorage.m_MoveData.m_flForwardMove = 450.f;
 		tLocalStorage.m_MoveData.m_flSideMove = 0.f;
 		tLocalStorage.m_MoveData.m_flUpMove = 0.f;
+		// Charge direction = LOCKED aim yaw (user): execution locks yaw at
+		// the target >=1 tick before charge and never adjusts; the forecast
+		// must charge along that same locked yaw, not the steering yaw at
+		// capture (ent8: steering 144deg vs aim 180deg from live eye ->
+		// ~88hu eye divergence over charge travel -> whiff).
+		if (!vTargets.empty())
+		{
+			const Vec3 vEyeC = pLocal->GetShootPos();
+			float flBestC = 1e30f;
+			for (auto& tT : vTargets)
+			{
+				const float flDC = vEyeC.DistTo(tT.m_pEntity->m_vecOrigin());
+				if (flDC < flBestC)
+				{
+					flBestC = flDC;
+					tLocalStorage.m_flViewYaw = Math::CalcAngle(vEyeC, tT.m_pEntity->m_vecOrigin()).y;
+				}
+			}
+			tLocalStorage.m_MoveData.m_vecViewAngles = { 0.f, tLocalStorage.m_flViewYaw, 0.f };
+		}
 	}
 	for (auto& tTarget : vTargets)
 	{
