@@ -3179,10 +3179,17 @@ namespace
 					const bool bBottle = (iDef == Demoman_t_Bottle || iDef == Demoman_t_BottleR);
 					const bool bShield = pLocal->m_bShieldEquipped();
 					const bool bChargePhase = (g_iTestPhase == 1 || g_iTestPhase == 8 || g_iTestPhase == 9 || g_iTestPhase == 10);
-					if (g_CombatTelemetry.IsCapturing())
-						g_CombatTelemetry.LogEvent("SETUP_AUDIT", std::format(
-							"{{\"phase\":{},\"meleeDef\":{},\"bottle\":{},\"shield\":{},\"chargePhase\":{}}}",
-							g_iTestPhase, iDef, bBottle ? 1 : 0, bShield ? 1 : 0, bChargePhase ? 1 : 0));
+					// Unconditional: capture is not armed at setup time, so the
+					// gated version never landed. The test-txt append is the
+					// always-on record sitting next to every result line.
+					g_CombatTelemetry.LogEvent("SETUP_AUDIT", std::format(
+						"{{\"phase\":{},\"meleeDef\":{},\"bottle\":{},\"shield\":{},\"chargePhase\":{}}}",
+						g_iTestPhase, iDef, bBottle ? 1 : 0, bShield ? 1 : 0, bChargePhase ? 1 : 0));
+					{
+						std::ofstream tAuditFile("C:/gitProjects/amalgam-unibox/output/trickstab_unit_test.txt", std::ios_base::app);
+						if (tAuditFile)
+							tAuditFile << std::format("SETUP phase={} meleeDef={} bottle={} shield={} chargePhase={}\n", g_iTestPhase, iDef, bBottle ? 1 : 0, bShield ? 1 : 0, bChargePhase ? 1 : 0);
+					}
 					if (!bBottle)
 						SDK::Output("trickstab_test", std::format("Setup audit: melee itemdef {} active (stock Bottle {} preferred: no speed modifier, stock swing). Results may not reproduce across loadouts.", iDef, (int)Demoman_t_Bottle).c_str(), SUCCESS_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST | OUTPUT_MENU | OUTPUT_DEBUG, ICON_MD_INFO);
 					if (bChargePhase && !bShield)

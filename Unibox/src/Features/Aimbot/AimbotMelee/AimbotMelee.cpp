@@ -406,9 +406,19 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	std::unordered_map<int, MoveStorage> mMoveStorage;
 	std::unordered_map<int, int> mTargetTicks;
 
+	// Input honesty (user): forecast charge movement only under the LIVE
+	// cond at forecast start - the same state the execution inputs start
+	// from, stepped by the same engine code. The old
+	// `m_bChargeFired && meter>0` term stayed true permanently after the
+	// first charge ever fired, so swing-prediction forecast charged at
+	// 750hu/s while the ordinary press sent only IN_ATTACK: phantom
+	// closure whiffed every engagement press at 200-260hu gaps.
+	// Tracking an in-flight swing (smackTime>=0) keeps the armed terms:
+	// those charge inputs were really sent. When the sim swing initiates,
+	// charge stops that same tick (server rule, modeled at line ~494).
 	const bool bCharging = pLocal->m_iClass() == TF_CLASS_DEMOMAN
 		&& (pLocal->InCond(TF_COND_SHIELD_CHARGE)
-		|| (m_bChargeFired && pLocal->m_flChargeMeter() > 0.f));
+		|| (pWeapon->m_flSmackTime() >= 0.f && m_bChargeFired && pLocal->m_flChargeMeter() > 0.f));
 	F::MoveSim.Initialize(pLocal, mMoveStorage[pLocal->entindex()], false, !m_iDoubletapTicks && !bCharging, false);
 	// Jump this tick must be visible to the sim: engine steps below read
 	// m_bBunnyHop for their jump drive, and MoveSim's ground-accel forecast
@@ -572,9 +582,14 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		}
 	}
 	m_vEyePos = vResolveOrigin + pLocal->m_vecViewOffset();
+	// Range honesty mirrors movement honesty (see bCharging above):
+	// 128-range only under the live cond at decision time; armed-charge
+	// terms only while tracking a swing whose inputs were really sent.
+	const bool bChargeRangeArmed = pLocal->m_iClass() == TF_CLASS_DEMOMAN
+		&& (pLocal->InCond(TF_COND_SHIELD_CHARGE)
+			|| (pWeapon->m_flSmackTime() >= 0.f && (bLateChargeIdle || (m_bChargeFired && pLocal->m_flChargeMeter() > 0.f) || (m_eChargeState != ChargeState::Idle && pLocal->m_flChargeMeter() > 0.f))));
 	if (!bSwingCancelsCharge && (!Vars::Aimbot::Melee::ChargeReach.Value
-		|| pLocal->m_iClass() != TF_CLASS_DEMOMAN
-		|| !(bLateChargeIdle || pLocal->InCond(TF_COND_SHIELD_CHARGE) || (m_bChargeFired && pLocal->m_flChargeMeter() > 0.f) || (m_eChargeState != ChargeState::Idle && pLocal->m_flChargeMeter() > 0.f))))
+		|| pLocal->m_iClass() != TF_CLASS_DEMOMAN || !bChargeRangeArmed))
 	{
 		m_flRange = pWeapon->GetSwingRange();
 	}
@@ -2305,7 +2320,22 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		MAX_COMMANDS - I::ClientState->chokedcommands - 1 }), 0);
 	const int iSmackTicks = MeleeTiming::SmackResolveCommands(pWeapon);
 	if (iMaxPacket < iSmackTicks + 1)
+	{
+		static int s_iWarpSkipNext = 0;
+		if (I::GlobalVars->tickcount >= s_iWarpSkipNext)
+		{
+			s_iWarpSkipNext = I::GlobalVars->tickcount + 66;
+			g_CombatTelemetry.LogEvent("WARP_SKIP", std::format(
+				"{{\"why\":\"bank\",\"bank\":{},\"need\":{}}}", F::Ticks.m_iShiftedTicks, iSmackTicks + 1));
+		}
+		// RC economy (user): RC only ever REDUCES cost - if it cannot make
+		// the hit, warp/DT behavior is unchanged. A filling hold eating the
+		// packet budget must therefore yield it: cancel into the burst and
+		// let warp replan next tick at its normal price.
+		if (F::PacketBuffer.MeleeHoldActive())
+			F::PacketBuffer.CancelMeleeHold("warp-bank");
 		return false;
+	}
 
 	int iCooldownTicks = 0;
 	if (pWeapon->m_flSmackTime() >= 0.f)
@@ -2368,6 +2398,16 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	tParams.bPlainPass = bPlainPass;
 	tParams.iCooldownTicks = iCooldownTicks;
 	MeleeWarpPlan_t tPlan = PlanMeleeWarp(pLocal, pWeapon, vTargets, tParams);
+	if (!tPlan.bFound)
+	{
+		static int s_iWarpNoPlanNext = 0;
+		if (I::GlobalVars->tickcount >= s_iWarpNoPlanNext)
+		{
+			s_iWarpNoPlanNext = I::GlobalVars->tickcount + 66;
+			g_CombatTelemetry.LogEvent("WARP_NOPLAN", std::format(
+				"{{\"bank\":{},\"packet\":{},\"chargeReady\":{}}}", F::Ticks.m_iShiftedTicks, iMaxPacket, bChargeReachReady ? 1 : 0));
+		}
+	}
 
 	// Verbatim execution packets from the verified plan. StepCmd parity: the foe
 	// origin is the VERIFIED record when backtracking, not the live origin.
@@ -2721,16 +2761,27 @@ static bool MeleeContactInEngine(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBas
 		}
 		if (k == iTicks)
 			break;
-		Vec3 vTo = vClosestK - vEyeK;
-		vTo.z = 0.f;
-		const bool bMove = vTo.Length2D() >= 1.f;
-		const float flYaw = bMove ? Math::Rad2Deg(atan2f(vTo.y, vTo.x)) : tS.m_flViewYaw;
-		tS.m_flViewYaw = flYaw;
-		tS.m_MoveData.m_vecViewAngles = { 0.f, flYaw, 0.f };
-		tS.m_MoveData.m_flForwardMove = bMove ? 450.f : 0.f;
-		tS.m_MoveData.m_flSideMove = 0.f;
-		tS.m_MoveData.m_flUpMove = 0.f;
-		if (!MeleeEngineStep(pLocal, tS, iSequence, k, false))
+		// Input honesty (user): step the inputs actually being sent (the
+		// planning state's move/yaw repeated verbatim), never a synthetic
+		// perfect-seek - the old snap-yaw 450-forward fiction fed the
+		// primer/yield (contact 9 at 293hu gaps, holds released by presses
+		// they were meant to protect). Charge only under the live cond,
+		// forced per tick exactly as the server ChargeMove sees it.
+		const bool bLiveCharge = pLocal->InCond(TF_COND_SHIELD_CHARGE);
+		const int iCondSave = bLiveCharge ? pLocal->m_nPlayerCond() : 0;
+		const int iBitsSave = bLiveCharge ? pLocal->_condition_bits() : 0;
+		if (bLiveCharge)
+		{
+			pLocal->m_nPlayerCond() |= (1 << TF_COND_SHIELD_CHARGE);
+			pLocal->_condition_bits() |= (1 << TF_COND_SHIELD_CHARGE);
+		}
+		const bool bOkStep = MeleeEngineStep(pLocal, tS, iSequence, k, false);
+		if (bLiveCharge)
+		{
+			pLocal->m_nPlayerCond() = iCondSave;
+			pLocal->_condition_bits() = iBitsSave;
+		}
+		if (!bOkStep)
 			break;
 	}
 	pPlayer->m_vecOrigin() = vOrigin;
@@ -3451,8 +3502,11 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		// pred presses at 200-300hu gaps spent first). Holding is clean
 		// (no cooldown); the stamp fires once held >= lead.
 		bool bRCYield = false;
+		// (m_bBacktrack dropped: with honest contact forecasts the yield
+		// must hold for pred-record targets too - the stamp tier re-checks
+		// real records itself; yield only needs honest contact >= lead.)
 		if (MeleeTiming::SwingBufferAllowed() && F::PacketBuffer.MeleeHoldActive()
-			&& tTarget.m_bBacktrack && tTarget.m_pRecord && I::ClientState
+			&& tTarget.m_pRecord && I::ClientState
 			&& I::ClientState->chokedcommands < MeleeTiming::ResolveCommands(pWeapon))
 		{
 			const int iLeadY = MeleeTiming::ResolveCommands(pWeapon);
