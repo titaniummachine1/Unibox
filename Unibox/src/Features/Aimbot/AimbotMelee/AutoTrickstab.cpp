@@ -2680,7 +2680,7 @@ namespace
 			tSwing.flDeadline = flNow + 1.5f;
 			tSwing.vSnap = vCur;
 			tSwing.sSrc = (bSmack && !g_bLadderPrevSmack) ? "smack" : ((bDT && !g_bLadderPrevDT) ? "dt" : "warp");
-			if (auto pNear = LadderNearestEnemy(pLocal, 256.f))
+			if (auto pNear = LadderNearestEnemy(pLocal, 768.f))
 				tSwing.iEnt = pNear->entindex();
 			g_vLadderSwings.push_back(std::move(tSwing));
 		}
