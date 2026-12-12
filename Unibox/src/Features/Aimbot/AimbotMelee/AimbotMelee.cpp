@@ -653,8 +653,10 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 
 			vLocalOrigin = tMoveStorage.m_MoveData.m_vecAbsOrigin;
 			if (i + 1 == iResolveAt)
+			{
 				vResolveOrigin = vLocalOrigin;
 				m_iForecastResolveIdx = i;
+			}
 			m_bSimulatedLocal = true;
 		}
 
@@ -4136,7 +4138,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 	// per-target loop is gated on CanHit, which is false during windup, so
 	// the old in-loop copy never fired. LogEventNow survives rig unload.
 	if (m_iTruthTick >= 0 && m_iTruthEnt > 0 && pWeapon && pWeapon->m_flSmackTime() > 0.f
-		&& MeleeTiming::RemainingTicks(pWeapon) == 0)
+		&& m_iPressReplayIdx == MeleeTiming::ResolveCommands(pWeapon))
 	{
 		if (auto pT = reinterpret_cast<CBaseEntity*>(I::ClientEntityList->GetClientEntity(m_iTruthEnt)))
 		{
@@ -4187,7 +4189,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				const Vec3 vNowEye = pLocal->GetShootPos();
 				const Vec3 vActual = pE->m_vecOrigin();
 				const Vec3 vClosestT = vNowEye.Clamp(vActual + pE->m_vecMins(), vActual + pE->m_vecMaxs());
-				g_CombatTelemetry.LogEvent("MELEE_TRUTH", std::format(
+				g_CombatTelemetry.LogEventNow("MELEE_TRUTH", std::format(
 					"{{\"ent\":{},\"pred\":{},\"cond\":{},\"err\":{:.2f},\"eyeErr\":{:.2f},\"gapNow\":{:.1f}}}",
 					m_iTruthEnt, m_iTruthPred, m_iTruthCond,
 					(vActual - m_vTruthPosed).Length(),
