@@ -3884,7 +3884,13 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		// present-tick aimbot press. RC worst case is exactly that
 		// fallback, never a suppressed swing.
 		if (Vars::Aimbot::General::AutoShoot.Value && bTrickstabAttackAllowed && bKnifeStabLegal && !bKnifeHold
-			&& pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack && !bRCYield && !bClosureHold
+			&& pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack
+			// Ready margin (measured ent5: margin 0.77 tick, client initiated,
+			// server tickbase 1 tick behind rejected the swing - zero damage
+			// with perfect geometry). Cooldown-boundary presses must clear by
+			// a full tick; the press revalidates next tick.
+			&& pWeapon->m_flNextPrimaryAttack() + TICK_INTERVAL <= I::GlobalVars->curtime
+			&& !bRCYield && !bClosureHold
 			&& (!F::PacketBuffer.MeleeHoldActive() || !bCanBuffer || bStampWindowRan
 				|| !I::ClientState || I::ClientState->chokedcommands < MeleeTiming::ResolveCommands(pWeapon))
 			&& (Vars::Aimbot::General::AimType.Value != Vars::Aimbot::General::AimTypeEnum::LegitForBots
@@ -4235,7 +4241,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 					}
 					szBracket[iPos++] = '/';
 				}
-				szBracket[9] = '\0';
+				szBracket[12] = '\0';
 			}
 			pT->m_vecOrigin() = m_vTruthPosed;
 			pT->SetAbsOrigin(m_vTruthPosed);
