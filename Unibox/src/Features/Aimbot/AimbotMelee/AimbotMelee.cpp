@@ -1609,6 +1609,12 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
                         iHitFail++;
                         return false;
                     }
+                    const float flYawLiveC = H::Entities.GetEyeAngles(pTarget->entindex()).y;
+                    if (std::abs(Math::DeltaAngle(flYawLiveC, pHitRec->m_vEyeAngles.y)) > 25.f)
+                    {
+                        iHitFail++;
+                        return false;
+                    }
                 }
             }
             {
@@ -3310,6 +3316,17 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 							"ent:{} eye:[{:.1f},{:.1f},{:.1f}] unstable dot:{:.2f} ratio:{:.2f}",
 							tTarget.m_pEntity->entindex(), m_vEyePos.x, m_vEyePos.y, m_vEyePos.z,
 							flDotV, flRatioV));
+						continue;
+					}
+					// Facing stability: a foe yawing through the window invalidates
+					// both extrapolations even at constant velocity.
+					const float flYawLive = H::Entities.GetEyeAngles(tTarget.m_pEntity->entindex()).y;
+					if (std::abs(Math::DeltaAngle(flYawLive, tTarget.m_pRecord->m_vEyeAngles.y)) > 25.f)
+					{
+						g_CombatTelemetry.LogEvent("SWINGPRED_VERIFY_ABORT", std::format(
+							"ent:{} eye:[{:.1f},{:.1f},{:.1f}] yawing rec:{:.1f} live:{:.1f}",
+							tTarget.m_pEntity->entindex(), m_vEyePos.x, m_vEyePos.y, m_vEyePos.z,
+							tTarget.m_pRecord->m_vEyeAngles.y, flYawLive));
 						continue;
 					}
 				}
