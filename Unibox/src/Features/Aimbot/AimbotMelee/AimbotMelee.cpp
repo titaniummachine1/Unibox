@@ -636,6 +636,9 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			tMv.m_vecAbsOrigin = pLocal->GetAbsOrigin();
 			tMv.m_vecVelocity = pLocal->GetAbsVelocity();
 			bool bCondOn = pLocal->InCond(TF_COND_SHIELD_CHARGE);
+			float flMeter = tSnap.m_flChargeMeter;
+			static auto pDrainCvar = H::ConVars.FindVar("tf_demoman_charge_drain_time");
+			const float flMeterPerTick = 100.f / std::max(SDK::AttribHookValue(pDrainCvar ? pDrainCvar->GetFloat() : 1.5f, "mod_charge_time", pLocal), 0.01f) * TICK_INTERVAL;
 			int iPrevBtn = I::Input->m_pCommands[tSnap.m_iAckSeq % MULTIPLAYER_BACKUP].buttons;
 			// CMoveData carry-over: engine prediction keeps a persistent
 			// CMoveData across cmds; m_nOldButtons entering the first replay
@@ -666,10 +669,26 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 				}
 				MeleeEngineStep(pLocal, tLS, k, 0, false, tRealCmd.buttons);
 				if ((tRealCmd.buttons & IN_ATTACK2) && !(iPrevBtn & IN_ATTACK2))
+				{
+					if (!bCondOn)
+						flMeter = 100.f;
 					bCondOn = true;
+				}
 				if ((tRealCmd.buttons & IN_ATTACK) && !(iPrevBtn & IN_ATTACK) && SwingCancelsShieldCharge(pLocal))
 					bCondOn = false;
 				iPrevBtn = tRealCmd.buttons;
+				// Meter drain (tf_player_shared UpdateChargeMeter): cond
+				// expires when the meter empties - replay must expire too
+				// (ent6: replay held 750 while server charge stalled at 308).
+				if (bCondOn)
+				{
+					flMeter -= flMeterPerTick;
+					if (flMeter <= 0.f)
+					{
+						bCondOn = false;
+						flMeter = 0.f;
+					}
+				}
 			}
 			tLS.m_bCharging = bCondOn;
 			if (bCondOn)

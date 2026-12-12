@@ -22,6 +22,7 @@ struct MeleeServerSnapshot_t
 	int m_nCond = 0, m_nCondBits = 0;
 	int m_nTickBase = 0;
 	float m_flMaxspeed = 0.f;
+	float m_flChargeMeter = 0.f;
 	// Live caches the pred-copy map does not restore (see MeleeEngineBegin).
 	bool m_bDucked = false, m_bDucking = false;
 	float m_flDucktime = 0.f, m_flDuckJumpTime = 0.f, m_flDuckTimer = 0.f;

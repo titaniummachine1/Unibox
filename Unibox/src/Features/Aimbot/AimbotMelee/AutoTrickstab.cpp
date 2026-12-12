@@ -393,6 +393,7 @@ void MeleeCaptureServerSnapshot(CTFPlayer* pLocal)
 	tSnap.m_nCondBits = pLocal->_condition_bits();
 	tSnap.m_nTickBase = pLocal->m_nTickBase();
 	tSnap.m_flMaxspeed = pLocal->m_flMaxspeed();
+	tSnap.m_flChargeMeter = pLocal->m_flChargeMeter();
 	tSnap.m_bDucked = pLocal->m_bDucked();
 	tSnap.m_bDucking = pLocal->m_bDucking();
 	tSnap.m_flDucktime = pLocal->m_flDucktime();
