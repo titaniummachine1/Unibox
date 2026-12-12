@@ -1159,8 +1159,22 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	const bool bPlantExact = m_bExactRewind;
 	for (auto pRecord : vRecords)
 	{
+		// Adaptive plant offset: smallest K keeping server guard age
+		// (14 + recAge - K ticks vs correct=lerp+latency; latency cancels
+		// in the delta) at most 13 so the plant is accepted, minimizing
+		// foe extrapolation to the server pose tick rec+K (foe turns
+		// inside the window are the residual: ent4 plain >28hu in 3 ticks).
+		int iExactK = 3;
+		if (bPlantExact)
+		{
+			const int iLatTicks = I::EngineClient->GetNetChannelInfo()
+				? std::max(TIME_TO_TICKS(std::max(I::EngineClient->GetNetChannelInfo()->GetLatency(FLOW_OUTGOING), 0.f)), 0) : 0;
+			const int iRecAge = std::max(0, I::GlobalVars->tickcount - pRecord->m_nTick - iLatTicks);
+			iExactK = std::clamp(iRecAge + 1, 2, 3);
+			m_iExactK = iExactK;
+		}
 		const Vec3 vRecOrigin = bPlantExact
-			? pRecord->m_vOrigin + pRecord->m_vVelocity * (3.f * TICK_INTERVAL) // K=3: server poses at rec+3 (guard-safe age)
+			? pRecord->m_vOrigin + pRecord->m_vVelocity * (float(iExactK) * TICK_INTERVAL)
 			: pRecord->m_vOrigin;
 		const Vec3 vBoxMins = vRecOrigin + pRecord->m_vMins, vBoxMaxs = vRecOrigin + pRecord->m_vMaxs;
 		const Vec3 vBodyClosest = m_vEyePos.Clamp(vBoxMins, vBoxMaxs);
@@ -1600,7 +1614,7 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 			const float flSmack0 = pWpn0->m_flSmackTime();
 			if (flSmack0 > 0.f && I::GlobalVars->curtime > flSmack0)
 			{
-				pCmd->tick_count = m_iMeleePlantRecordTick + TIME_TO_TICKS(std::max(F::Backtrack.GetWishLerp(), TICK_INTERVAL)) + 3; // K=3: targettick == rec+3, guard age ~13t (K=0 age ~16 trips the 200ms discard)
+				pCmd->tick_count = m_iMeleePlantRecordTick + TIME_TO_TICKS(std::max(F::Backtrack.GetWishLerp(), TICK_INTERVAL)) + m_iExactK; // adaptive K: guard age <=13t (K=0 age ~16 trips the 200ms discard)
 				g_CombatTelemetry.LogEventNow("PLANT_WRITE", std::format(
 					"{{\"cmd\":{},\"ctc\":{},\"rec\":{}}}",
 					pCmd->command_number, pCmd->tick_count, m_iMeleePlantRecordTick));
@@ -4042,7 +4056,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_vTruthVel = tTarget.m_pRecord ? tTarget.m_pRecord->m_vVelocity : Vec3{};
 			m_iMeleePlantRecordTick = (m_bExactRewind && tTarget.m_bBacktrack && tTarget.m_pRecord) ? tTarget.m_pRecord->m_nTick : -1;
 			if (m_iMeleePlantRecordTick > 0 && tTarget.m_pRecord)
-				m_vTruthPosed += tTarget.m_pRecord->m_vVelocity * (3.f * TICK_INTERVAL); // truth pose == planted pose
+				m_vTruthPosed += tTarget.m_pRecord->m_vVelocity * (float(m_iExactK) * TICK_INTERVAL); // truth pose == planted pose
 			m_vTruthForecastEye = m_vEyePos;
 			m_vTruthPressEye = pLocal->GetShootPos();
 			m_vTruthPressVel = pLocal->m_vecVelocity();

@@ -118,6 +118,7 @@ public:
 	// StartLagCompensation targettick == recordTick and it poses the foe
 	// exactly at the record that was traced. -1 = no plant.
 	int m_iMeleePlantRecordTick = -1;
+	int m_iExactK = 3; // adaptive plant offset (guard-age bound, set in CanHit)
 	// True in CanHit when validation used a real record the smack cmd will
 	// plant tick_count to (exact server pose, full swing range).
 	bool m_bExactRewind = false;
