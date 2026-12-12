@@ -731,6 +731,17 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		}
 	}
 	m_vEyePos = vResolveOrigin + pLocal->m_vecViewOffset();
+	// EYE_FORM anomaly probe: forecast eye missing its view offset on
+	// grounded charge presses (fEye == origin). Log only when vo != 68.
+	if (std::abs(pLocal->m_vecViewOffset().z - 68.f) > 1.f || std::abs(pLocal->m_vecViewOffset().x) > 1.f || std::abs(pLocal->m_vecViewOffset().y) > 1.f)
+	{
+		g_CombatTelemetry.LogEventNow("EYE_FORM", std::format(
+			"{{\"vo\":[{:.1f},{:.1f},{:.1f}],\"flags\":{},\"cond\":{},\"ground\":{},\"eye\":[{:.1f},{:.1f},{:.1f}]}}",
+			pLocal->m_vecViewOffset().x, pLocal->m_vecViewOffset().y, pLocal->m_vecViewOffset().z,
+			pLocal->m_fFlags(), pLocal->InCond(TF_COND_SHIELD_CHARGE) ? 1 : 0,
+			pLocal->m_hGroundEntity().Get() ? pLocal->m_hGroundEntity().Get()->entindex() : -1,
+			m_vEyePos.x, m_vEyePos.y, m_vEyePos.z));
+	}
 	// Range honesty mirrors movement honesty (see bCharging above):
 	// 128-range only under the live cond at decision time; armed-charge
 	// terms only while tracking a swing whose inputs were really sent.
