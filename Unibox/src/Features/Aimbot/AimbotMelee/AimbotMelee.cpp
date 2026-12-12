@@ -1427,38 +1427,6 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 		PlantWarpRecorded(pCmd, m_vPressReplayMove);
 		--m_iPressReplayTicks;
 	}
-	// MELEE_TRUTH (synchronous): at the smack tick log posed foe + forecast
-	// eye (captured at press) vs actual foe live origin + actual eye now.
-	// No record search (track lifecycle/unload timing starved the old emit):
-	// pred presses compare against resolve pose ~= live origin at smack;
-	// planted presses compare against the record the server rewinds to.
-	auto pLocal = H::Entities.GetLocal();
-	auto pWeapon = H::Entities.GetWeapon();
-	if (m_iTruthTick >= 0 && pLocal && pWeapon)
-	{
-		if ((++m_iTruthAge % 25) == 0)
-			g_CombatTelemetry.LogEvent("MELEE_TRUTH_PENDING", std::format(
-				"{{\"ent\":{},\"age\":{},\"tc\":{},\"want\":{},\"resolve\":{}}}", m_iTruthEnt, m_iTruthAge, I::GlobalVars->tickcount, m_iTruthTick + MeleeTiming::ResolveCommands(pWeapon), MeleeTiming::ResolveCommands(pWeapon)));
-		if (m_iTruthAge > 250)
-			m_iTruthTick = -1;
-		else if (I::GlobalVars->tickcount >= m_iTruthTick + MeleeTiming::ResolveCommands(pWeapon))
-		{
-			if (auto pE = reinterpret_cast<CBaseEntity*>(I::ClientEntityList->GetClientEntity(m_iTruthEnt)))
-			{
-				const Vec3 vNowEye = pLocal->GetShootPos();
-				const Vec3 vActual = pE->m_vecOrigin();
-				const Vec3 vClosestT = vNowEye.Clamp(vActual + pE->m_vecMins(), vActual + pE->m_vecMaxs());
-				g_CombatTelemetry.LogEvent("MELEE_TRUTH", std::format(
-					"{{\"ent\":{},\"pred\":{},\"cond\":{},\"err\":{:.2f},\"eyeErr\":{:.2f},\"gapNow\":{:.1f}}}",
-					m_iTruthEnt, m_iTruthPred, m_iTruthCond,
-					(vActual - m_vTruthPosed).Length(),
-					m_vTruthForecastEye.DistTo(vNowEye),
-					vNowEye.DistTo(vClosestT)));
-			}
-			m_iTruthTick = -1;
-		}
-	}
-
 	if (!bWarpOwned)
 		return;
 	if (g_CombatTelemetry.IsCapturing())
@@ -4054,6 +4022,36 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 					}
 				}
 			}
+		}
+	}
+
+	// MELEE_TRUTH (synchronous, Run-side after DECIDE): at the smack tick log
+	// posed foe + forecast eye vs actuals. Run continues past UpdateInfo's
+	// windup early-return, so this fires every windup tick (Finalize's
+	// weapon transient during DT bursts starved the old site).
+	// eye (captured at press) vs actual foe live origin + actual eye now.
+	// No record search (track lifecycle/unload timing starved the old emit):
+	// pred presses compare against resolve pose ~= live origin at smack;
+	// planted presses compare against the record the server rewinds to.
+	if (m_iTruthTick >= 0 && pLocal && pWeapon)
+	{
+		if (++m_iTruthAge > 250)
+			m_iTruthTick = -1;
+		else if (I::GlobalVars->tickcount >= m_iTruthTick + MeleeTiming::ResolveCommands(pWeapon))
+		{
+			if (auto pE = reinterpret_cast<CBaseEntity*>(I::ClientEntityList->GetClientEntity(m_iTruthEnt)))
+			{
+				const Vec3 vNowEye = pLocal->GetShootPos();
+				const Vec3 vActual = pE->m_vecOrigin();
+				const Vec3 vClosestT = vNowEye.Clamp(vActual + pE->m_vecMins(), vActual + pE->m_vecMaxs());
+				g_CombatTelemetry.LogEvent("MELEE_TRUTH", std::format(
+					"{{\"ent\":{},\"pred\":{},\"cond\":{},\"err\":{:.2f},\"eyeErr\":{:.2f},\"gapNow\":{:.1f}}}",
+					m_iTruthEnt, m_iTruthPred, m_iTruthCond,
+					(vActual - m_vTruthPosed).Length(),
+					m_vTruthForecastEye.DistTo(vNowEye),
+					vNowEye.DistTo(vClosestT)));
+			}
+			m_iTruthTick = -1;
 		}
 	}
 
