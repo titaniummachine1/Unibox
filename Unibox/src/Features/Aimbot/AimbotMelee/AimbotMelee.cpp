@@ -3098,8 +3098,11 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				flNearYaw = std::remainder(Math::CalcAngle(pLocal->GetShootPos(), pFoe->GetShootPos()).y
 					- I::EngineClient->GetViewAngles().y, 360.f);
 			}
-			g_CombatTelemetry.LogEvent("MELEE_DECIDE", std::format(
-				"{{\"cmd\":{},\"tick\":{},\"targets\":0,\"sim\":-1,\"resolve\":-1,\"range\":{:.1f},\"hit\":0,\"ent\":0,\"pred\":0,\"press\":0,\"fov\":{:.1f},\"near\":{},\"nearDist\":{:.1f},\"nearYaw\":{:.1f},\"smack\":{:.2f}}}",
+			// Idle DECIDE at 1 Hz: per-tick rows flooded the telemetry trim
+				// window (~25 s) and pushed real combat-outcome rows out.
+				if (I::GlobalVars->tickcount % 66 == 0)
+					g_CombatTelemetry.LogEvent("MELEE_DECIDE", std::format(
+					"{{\"cmd\":{},\"tick\":{},\"targets\":0,\"sim\":-1,\"resolve\":-1,\"range\":{:.1f},\"hit\":0,\"ent\":0,\"pred\":0,\"press\":0,\"fov\":{:.1f},\"near\":{},\"nearDist\":{:.1f},\"nearYaw\":{:.1f},\"smack\":{:.2f}}}",
 				pCmd->command_number, I::GlobalVars->tickcount, m_flRange,
 				Vars::Aimbot::General::AimFOV.Value, iNear, flNear, flNearYaw, pWeapon->m_flSmackTime()));
 		}

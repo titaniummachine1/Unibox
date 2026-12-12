@@ -59,8 +59,8 @@ private:
 
 	static constexpr const char* kDiskPath = "C:\\gitProjects\\amalgam-unibox\\output\\combat_telemetry.jsonl";
 	static constexpr const char* kDiskTmpPath = "C:\\gitProjects\\amalgam-unibox\\output\\combat_telemetry.jsonl.tmp";
-	static constexpr size_t kDiskTrimAt = 1u << 20;
-	static constexpr size_t kDiskKeep = 512u << 10;
+	static constexpr size_t kDiskTrimAt = 8u << 20;
+	static constexpr size_t kDiskKeep = 4u << 20;
 
 	static size_t& DiskBytes()
 	{
@@ -91,7 +91,19 @@ private:
 			return;
 		}
 		bool bTrimmed = false;
-		if (DiskBytes() > kDiskKeep && fseek(pIn, static_cast<long>(DiskBytes() - kDiskKeep), SEEK_SET) == 0)
+		// Seek from the REAL file size, never the in-memory counter: any
+		// desync (fallback-path writes also increment it, external
+		// truncation) lands the seek past EOF, reads an empty tail, and
+		// the rewrite then wipes the newest logs with the oldest.
+		std::error_code ecSz;
+		const size_t uRealSize = static_cast<size_t>(std::filesystem::file_size(kDiskPath, ecSz));
+		if (ecSz || uRealSize <= kDiskKeep)
+		{
+			DiskBytes() = ecSz ? 0 : uRealSize;
+			fclose(pIn);
+			return;
+		}
+		if (fseek(pIn, static_cast<long>(uRealSize - kDiskKeep), SEEK_SET) == 0)
 		{
 			int c = fgetc(pIn);
 			while (c != EOF && c != '\n')
@@ -120,7 +132,7 @@ private:
 		else
 			fclose(pIn);
 		if (!bTrimmed)
-			DiskBytes() = kDiskKeep;
+			DiskBytes() = uRealSize;   // resync: counter lied, trust the file
 	}
 
 	static void AppendLineToDisk(const char* szLine)
