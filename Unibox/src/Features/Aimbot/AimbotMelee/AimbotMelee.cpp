@@ -1222,11 +1222,10 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			// posed to the record above; the helper poses/restores the local player.
 			const bool bPredRec = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f;
 			// Exact pose (real record + tick plant) -> full range, exactly the
-			// server's swing. Forecasts keep prediction margins.
-			// Exact cap = range - 24hu error budget (eye residual + record quantisation + charge-step divergence):
-			// thin traces inside it are refused (re-press closer next ticks).
-			const float flTraceRange = m_bExactRewind ? flRange - 24.f
-				: (bPredRec ? flRange * 0.50f : (bTickPlanted ? flRange * 0.90f : flRange * 0.70f));
+			// server's swing. Forecasts use the same exact trace: NO slack,
+			// NO margins (user rule) - validation is the game's own swing
+			// trace at full range against the posed target, nothing else.
+			const float flTraceRange = flRange;
 			bReturn = MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange, false, bResolveCancelsCharge);
 			if (bReturn && m_bExactRewind)
 			{
@@ -1275,8 +1274,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			Aim(G::CurrentUserCmd->viewangles, vAngle, tTarget.m_vAngleTo);
 
 			const bool bPredRec2 = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f;
-				const float flTraceRange2 = m_bExactRewind ? flRange - 24.f
-					: (bPredRec2 ? flRange * 0.50f : (bTickPlanted ? flRange * 0.90f : flRange * 0.70f));
+				const float flTraceRange2 = flRange;
 			if (MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange2, false, bResolveCancelsCharge))
 				return 2;
 		}

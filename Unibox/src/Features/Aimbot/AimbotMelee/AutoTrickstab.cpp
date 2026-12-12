@@ -348,6 +348,10 @@ static Vec3 s_vEngineStepVel = {}, s_vEngineStepAbsVel = {};
 // shifted the player's tickbase by the adjust delta - the in-range warp. Save it
 // here and put it back in End, exactly like EnginePrediction::Simulate does.
 static int s_nEngineStepTickBase = 0;
+static bool s_bEngineStepDucked = false, s_bEngineStepDucking = false;
+static float s_flEngineStepDucktime = 0.f, s_flEngineStepDuckJumpTime = 0.f, s_flEngineStepDuckTimer = 0.f;
+static int s_iEngineStepAirDucked = 0;
+static Vec3 s_vEngineStepViewOff = {};
 
 bool MeleeEngineBegin(CTFPlayer* pLocal, int iSequence)
 {
@@ -369,6 +373,18 @@ bool MeleeEngineBegin(CTFPlayer* pLocal, int iSequence)
 	s_nEngineStepTickCount = I::GlobalVars->tickcount;
 	s_flEngineStepCurTime = I::GlobalVars->curtime;
 	s_flEngineStepFrameTime = I::GlobalVars->frametime;
+	// Duck/view state: steps run Duck() every tick; the pred-copy restore
+	// demonstrably leaves these volatile (vo reads (0,0,0) on charge-phase
+	// ticks, impossible via engine duck math) - corrupting live prediction
+	// (duck crop + eye) while the server, seeing no IN_DUCK, stands. Save
+	// explicitly and restore in End so steps cannot leak duck state.
+	s_bEngineStepDucked = pLocal->m_bDucked();
+	s_bEngineStepDucking = pLocal->m_bDucking();
+	s_flEngineStepDucktime = pLocal->m_flDucktime();
+	s_flEngineStepDuckJumpTime = pLocal->m_flDuckJumpTime();
+	s_flEngineStepDuckTimer = pLocal->m_flDuckTimer();
+	s_iEngineStepAirDucked = pLocal->m_nAirDucked();
+	s_vEngineStepViewOff = pLocal->m_vecViewOffset();
 	s_vEngineStepOrg = pLocal->m_vecOrigin();
 	s_vEngineStepAbsOrg = pLocal->GetAbsOrigin();
 	s_vEngineStepVel = pLocal->m_vecVelocity();
@@ -413,6 +429,13 @@ void MeleeEngineEnd(CTFPlayer* pLocal)
 	pLocal->SetAbsVelocity(s_vEngineStepAbsVel);
 	// Not in the prediction copy map: restore explicitly or the planning adjust leaks.
 	pLocal->m_nTickBase() = s_nEngineStepTickBase;
+	pLocal->m_bDucked() = s_bEngineStepDucked;
+	pLocal->m_bDucking() = s_bEngineStepDucking;
+	pLocal->m_flDucktime() = s_flEngineStepDucktime;
+	pLocal->m_flDuckJumpTime() = s_flEngineStepDuckJumpTime;
+	pLocal->m_flDuckTimer() = s_flEngineStepDuckTimer;
+	pLocal->m_nAirDucked() = s_iEngineStepAirDucked;
+	pLocal->m_vecViewOffset() = s_vEngineStepViewOff;
 }
 
 // One tick of the walk: load the planned state, run the game's movement, read the
