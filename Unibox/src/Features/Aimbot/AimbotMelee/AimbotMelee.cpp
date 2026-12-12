@@ -1963,7 +1963,8 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 					if (pLocal->m_flModelScale() > 1.f)
 						flHullR *= pLocal->m_flModelScale();
 					const float flBaseR = SDK::AttribHookValue(pWeapon->GetSwingRange(), "melee_range_multiplier", pWeapon);
-					const float flWantedR = m_bWarpUsesCharge ? std::max(flBaseR, kChargeReachDistance) : flBaseR;
+					// 8% margin: the pose can still drift during the smack window.
+					const float flWantedR = (m_bWarpUsesCharge ? std::max(flBaseR, kChargeReachDistance) : flBaseR) * 0.92f;
 					Vec3 vAimOut;
 					bool bHitNow = WarpHitAt(vEyeNow, pTarget, vFeetR, vMinR, vMaxR, flWantedR,
 						{ -flHullR, -flHullR, -flHullR }, { flHullR, flHullR, flHullR }, pLocal, nullptr, &vAimOut);
