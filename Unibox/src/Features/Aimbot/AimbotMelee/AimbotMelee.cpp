@@ -246,6 +246,19 @@ static inline Vec3 GetLastNetworkedOrigin(CBaseEntity* pEntity)
 	return pEntity->m_vecOrigin();
 }
 
+// Closest point of a world box to the eye, for aiming. When the eye is INSIDE
+// the box the closest point is the eye itself and CalcAngle(eye, eye) yields
+// {0,0,0} - the swing then traces world-east regardless of where the foe is
+// (telemetry: smack-tick aim [0.00, 0.00] on point-blank warp arrivals).
+// Degenerate case aims at the box centre instead.
+static inline Vec3 MeleeAimPoint(const Vec3& vEye, const Vec3& vBoxMins, const Vec3& vBoxMaxs)
+{
+	const Vec3 vClosest = vEye.Clamp(vBoxMins, vBoxMaxs);
+	if (vEye.DistTo(vClosest) < 1.f)
+		return (vBoxMins + vBoxMaxs) * 0.5f;
+	return vClosest;
+}
+
 std::vector<int> CAimbotMelee::GetTimeMods()
 {
 	std::vector<int> vTimeMods = {};
@@ -824,6 +837,13 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		}
 		if (vExpClosest != vPoints[0] && (iPoints < 2 || vExpClosest != vPoints[1]))
 			vPoints[iPoints++] = vExpClosest;
+		// Eye inside the box: closest-point aim degenerates to 0,0 (see
+		// MeleeAimPoint). Retarget degenerate points at the box centre.
+		for (int i = 0; i < iPoints; i++)
+		{
+			if (m_vEyePos.DistTo(vPoints[i]) < 1.f)
+				vPoints[i] = (vBoxMins + vBoxMaxs) * 0.5f;
+		}
 
 		Vec3 vRestoreOrigin = tTarget.m_pEntity->GetAbsOrigin();
 		Vec3 vRestoreMins = tTarget.m_pEntity->m_vecMins();
@@ -1276,8 +1296,10 @@ static bool WarpHitAt(const Vec3& vEye, CTFPlayer* pTarget, const Vec3& vFeet,
 	pTarget->m_vecMaxs() = vMax - PLAYER_ORIGIN_COMPRESSION;
 
 	const Vec3 vEpsilon = { 0.03125f, 0.03125f, 0.03125f };
-	const Vec3 vClamp = vEye.Clamp(vFeet + vMin, vFeet + vMax);
-	const Vec3 vExpClamp = vEye.Clamp(vFeet + vMin - vSwingMaxs + vEpsilon, vFeet + vMax - vSwingMins - vEpsilon);
+	Vec3 vClamp = MeleeAimPoint(vEye, vFeet + vMin, vFeet + vMax);
+	Vec3 vExpClamp = vEye.Clamp(vFeet + vMin - vSwingMaxs + vEpsilon, vFeet + vMax - vSwingMins - vEpsilon);
+	if (vEye.DistTo(vExpClamp) < 1.f)
+		vExpClamp = (vFeet + vMin + vFeet + vMax) * 0.5f;
 	const Vec3 vTestPoints[2] = { vClamp, vExpClamp };
 	// pAimOut requests the EXCLUSIVE closest-AABB aim (Rijin, same as trickstab): test only the
 	// closest point, no center/expanded fallback, and hand back the exact verified aim.
@@ -1463,7 +1485,23 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
                 return false;
             }
             const TickRecord* pHitRec = tCand.m_bBacktrack ? tCand.m_pRecord : nullptr;
-            const Vec3 vFeetH = pHitRec ? pHitRec->m_vOrigin : pTarget->m_vecOrigin();
+            // Lag-comp tick alignment: the server discards planted ticks older
+            // than ~200ms past latency-corrected time (player_lagcompensation.cpp
+            // :388 deltaTime guard) and substitutes processing-time pose. A warp
+            // burst is almost always older than that (plan length + ping), so
+            // verifying against the plan-start record posed a foe the server
+            // never used. Verify against the foe FORECAST at processing time
+            // (record age + candidate length + outgoing ping): both server
+            // paths (planted tick accepted, or guard override) then pose the
+            // foe at the verified forecast.
+            float flPingSec = 0.f;
+            if (auto pNC = I::EngineClient->GetNetChannelInfo())
+                flPingSec = std::max(pNC->GetLatency(FLOW_OUTGOING), 0.f);
+            const float flRecAge = pHitRec ? std::max(I::GlobalVars->curtime - pHitRec->m_flSimTime, 0.f) : 0.f;
+            const float flLead = flRecAge + TICKS_TO_TIME(iCandidateLen) + flPingSec;
+            const Vec3 vHitVel = pHitRec ? pHitRec->m_vVelocity : pTarget->m_vecVelocity();
+            const Vec3 vFeetH = (pHitRec ? pHitRec->m_vOrigin : pTarget->m_vecOrigin()) + vHitVel * flLead;
+            const float flHitSimTime = (pHitRec ? pHitRec->m_flSimTime : pTarget->m_flSimulationTime()) + flLead;
             const Vec3 vMinH = pHitRec ? pHitRec->m_vMins : vTMin;
             const Vec3 vMaxH = pHitRec ? pHitRec->m_vMaxs : vTMax;
             // Verify with the SAME two aim points CanHit's solve tested (body
@@ -1471,14 +1509,16 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
             // hit. The old body-only override re-aimed execution at a point the
             // verified trace never used when the solve had passed via the
             // expanded point - planner/execution aim desync.
-            Vec3 vVerifyAim = Math::CalcAngle(vEye, vEye.Clamp(vFeetH + vMinH, vFeetH + vMaxH));
+            Vec3 vVerifyAim = Math::CalcAngle(vEye, MeleeAimPoint(vEye, vFeetH + vMinH, vFeetH + vMaxH));
             bool bHitClosest = WarpHitAt(vEye, pTarget, vFeetH, vMinH, vMaxH,
                 flUseRange, vSwingMins, vSwingMaxs, pLocal, &vVerifyAim);
             if (!bHitClosest)
             {
                 const Vec3 vEpsilon = { 0.03125f, 0.03125f, 0.03125f };
-                const Vec3 vExpAim = Math::CalcAngle(vEye,
-                    vEye.Clamp(vFeetH + vMinH - vSwingMaxs + vEpsilon, vFeetH + vMaxH - vSwingMins - vEpsilon));
+                Vec3 vExpPt = vEye.Clamp(vFeetH + vMinH - vSwingMaxs + vEpsilon, vFeetH + vMaxH - vSwingMins - vEpsilon);
+                if (vEye.DistTo(vExpPt) < 1.f)
+                    vExpPt = (vFeetH + vMinH + vFeetH + vMaxH) * 0.5f;
+                const Vec3 vExpAim = Math::CalcAngle(vEye, vExpPt);
                 if (WarpHitAt(vEye, pTarget, vFeetH, vMinH, vMaxH,
                     flUseRange, vSwingMins, vSwingMaxs, pLocal, &vExpAim))
                 {
@@ -1522,8 +1562,8 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
             pBestEnt = pTarget;
             iBestLen = iCandidateLen;
             bBestBacktrack = tCand.m_bBacktrack && tCand.m_pRecord != nullptr;
-            flBestSimTime = bBestBacktrack ? tCand.m_pRecord->m_flSimTime : pTarget->m_flSimulationTime();
-            vBestTargetOrigin = bBestBacktrack ? tCand.m_pRecord->m_vOrigin : pTarget->m_vecOrigin();
+            flBestSimTime = flHitSimTime;
+            vBestTargetOrigin = vFeetH;
             vSolvedAngle = tCand.m_vAngleTo;
             vBestDest = vSimPos;
             vBestPlanPath = vPath;
@@ -2066,7 +2106,7 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 			else
 			{
 				const Vec3 vEye = (t < tPlan.vBestPlanPath.size() ? tPlan.vBestPlanPath[t] : tPlan.vBestDest) + vEyeOff;
-				const Vec3 vAimPos = vEye.Clamp(vFeet + tPlan.pBestEnt->m_vecMins(), vFeet + tPlan.pBestEnt->m_vecMaxs());
+				const Vec3 vAimPos = MeleeAimPoint(vEye, vFeet + tPlan.pBestEnt->m_vecMins(), vFeet + tPlan.pBestEnt->m_vecMaxs());
 				vAim = Math::CalcAngle(vEye, vAimPos);
 			}
 			const auto vCmd = MeleeWorldToCommand(vAim.y, tPlan.vBestPlanMoves[t].x, tPlan.vBestPlanMoves[t].y);

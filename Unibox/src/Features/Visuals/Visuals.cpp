@@ -1757,8 +1757,14 @@ void CVisuals::CreateMove(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* p
 	bool bEffects = F::CritHack.ShouldForceEffects(pLocal);
 	if (!bEffects && !pLocal->IsCritBoosted() && pLocal->m_pCritBoostSoundLoop())
 		S::CTFPlayerShared_UpdateCritBoostEffect.Call<void>(pLocal->m_Shared(), kCritBoost_Ignore);
-	else if (bEffects && !pLocal->m_pCritBoostSoundLoop())
+	else if (bEffects)
 	{
+		// Refresh EVERY frame, not only when the sound loop is missing: the
+		// cond is transient (restored below), and any engine UpdateCritBoostEffect
+		// call in between (condition hooks, weapon switches) destroys the
+		// particle effect again - with a create-once gate the result was a
+		// perpetual sound loop with no visible glow. Re-adding + updating per
+		// frame re-emits/recreates whichever part was torn down.
 		int iOriginalCond = pLocal->m_nPlayerCondEx();
 		pLocal->AddCond(TF_COND_CRITBOOSTED_USER_BUFF);
 		S::CTFPlayerShared_UpdateCritBoostEffect.Call<void>(pLocal->m_Shared(), kCritBoost_Ignore);
