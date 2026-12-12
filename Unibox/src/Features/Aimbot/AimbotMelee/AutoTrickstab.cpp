@@ -391,7 +391,10 @@ bool MeleeRestoreServerSnapshot(CTFPlayer* pLocal)
 	pLocal->m_nAirDucked() = tSnap.m_iAirDucked;
 	pLocal->m_vecViewOffset() = tSnap.m_vViewOffset;
 	pLocal->m_surfaceFriction() = tSnap.m_flSurfaceFriction;
-	if (tSnap.m_iGroundEnt > 0)
+	// index 0 = worldspawn (valid ground); -1 = airborne/none. Treating 0
+	// as none Terms the handle -> CheckJumpButton sees NULL ground and
+	// blocks jumps (gamemovement.cpp:2395).
+	if (tSnap.m_iGroundEnt >= 0)
 		pLocal->m_hGroundEntity().Init(tSnap.m_iGroundEnt, tSnap.m_iGroundSerial);
 	else
 		pLocal->m_hGroundEntity().Term();
@@ -485,7 +488,7 @@ void MeleeEngineEnd(CTFPlayer* pLocal)
 	pLocal->m_nAirDucked() = s_iEngineStepAirDucked;
 	pLocal->m_vecViewOffset() = s_vEngineStepViewOff;
 	pLocal->m_surfaceFriction() = s_flEngineStepSurfaceFriction;
-	if (s_iEngineStepGroundEnt > 0)
+	if (s_iEngineStepGroundEnt >= 0)
 		pLocal->m_hGroundEntity().Init(s_iEngineStepGroundEnt, s_iEngineStepGroundSerial);
 	else
 		pLocal->m_hGroundEntity().Term();
