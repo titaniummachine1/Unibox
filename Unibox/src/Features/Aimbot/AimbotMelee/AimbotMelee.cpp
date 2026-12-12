@@ -1135,7 +1135,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	for (auto pRecord : vRecords)
 	{
 		const Vec3 vRecOrigin = bPlantExact
-			? pRecord->m_vOrigin + pRecord->m_vVelocity * (2.f * TICK_INTERVAL)
+			? pRecord->m_vOrigin // K=0: server poses AT the record (targettick=rec)
 			: pRecord->m_vOrigin;
 		const Vec3 vBoxMins = vRecOrigin + pRecord->m_vMins, vBoxMaxs = vRecOrigin + pRecord->m_vMaxs;
 		const Vec3 vBodyClosest = m_vEyePos.Clamp(vBoxMins, vBoxMaxs);
@@ -1197,7 +1197,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			const bool bPredRec = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f;
 			// Exact pose (real record + tick plant) -> full range, exactly the
 			// server's swing. Forecasts keep prediction margins.
-			// Exact cap = range - 14hu error budget (foe extrapolation + interp):
+			// Exact cap = range - 14hu error budget (eye residual + record quantisation):
 			// thin traces inside it are refused (re-press closer next ticks).
 			const float flTraceRange = m_bExactRewind ? flRange - 14.f
 				: (bPredRec ? flRange * 0.50f : (bTickPlanted ? flRange * 0.90f : flRange * 0.70f));
@@ -1577,7 +1577,7 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 			const float flSmack0 = pWpn0->m_flSmackTime();
 			if (flSmack0 > 0.f && I::GlobalVars->curtime > flSmack0)
 			{
-				pCmd->tick_count = m_iMeleePlantRecordTick + TIME_TO_TICKS(std::max(F::Backtrack.GetWishLerp(), TICK_INTERVAL)) + 2;
+				pCmd->tick_count = m_iMeleePlantRecordTick + TIME_TO_TICKS(std::max(F::Backtrack.GetWishLerp(), TICK_INTERVAL)) + 0; // K=0: targettick == rec, guard age 12t
 				g_CombatTelemetry.LogEventNow("PLANT_WRITE", std::format(
 					"{{\"cmd\":{},\"ctc\":{},\"rec\":{}}}",
 					pCmd->command_number, pCmd->tick_count, m_iMeleePlantRecordTick));
@@ -4013,8 +4013,6 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_vTruthAim = tTarget.m_vAngleTo;
 			m_vTruthVel = tTarget.m_pRecord ? tTarget.m_pRecord->m_vVelocity : Vec3{};
 			m_iMeleePlantRecordTick = (m_bExactRewind && tTarget.m_bBacktrack && tTarget.m_pRecord) ? tTarget.m_pRecord->m_nTick : -1;
-			if (m_iMeleePlantRecordTick > 0 && tTarget.m_pRecord)
-				m_vTruthPosed += tTarget.m_pRecord->m_vVelocity * (2.f * TICK_INTERVAL); // truth pose == planted pose
 			m_vTruthForecastEye = m_vEyePos;
 			m_vTruthPressEye = pLocal->GetShootPos();
 			m_vTruthPressVel = pLocal->m_vecVelocity();
