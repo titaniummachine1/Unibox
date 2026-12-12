@@ -3202,6 +3202,7 @@ namespace
 						{
 							int iUUIDs = -1;
 							bool bEquipped = false;
+							bool bCleared = false;
 							if (auto pMgr = I::TFInventoryManager())
 							{
 								if (auto pInv = pMgr->GetLocalInventory())
@@ -3211,15 +3212,26 @@ namespace
 									if (!vUUIDs.empty())
 										bEquipped = pMgr->EquipItemInLoadout(TF_CLASS_DEMOMAN, 2, vUUIDs[0]);
 								}
+								if (!bEquipped)
+								{
+									// Stock weapons are not inventory items (measured uuids=0),
+									// so there is nothing to equip. Clearing the loadout slot
+									// (INVALID_ITEM_ID = (itemid_t)-1, tf_item_inventory.cpp:254
+									// "just clearing the loadout slot") falls back to the class's
+									// STOCK melee on spawn - the Demoman Bottle, which is exactly
+									// the canonical test weapon.
+									bCleared = pMgr->EquipItemInLoadout(TF_CLASS_DEMOMAN, 2, uint64_t(-1));
+									bEquipped = bCleared;
+								}
 							}
 							g_CombatTelemetry.LogEvent("BOTTLE_FORCE", std::format(
-								"{{\"try\":{},\"meleeDef\":{},\"uuids\":{},\"equipped\":{}}}",
-								s_iForceTries, iDefNow, iUUIDs, bEquipped ? 1 : 0));
+								"{{\"try\":{},\"meleeDef\":{},\"uuids\":{},\"equipped\":{},\"cleared\":{}}}",
+								s_iForceTries, iDefNow, iUUIDs, bEquipped ? 1 : 0, bCleared ? 1 : 0));
 							{
 								std::ofstream tForceFile("C:/gitProjects/amalgam-unibox/output/trickstab_unit_test.txt", std::ios_base::app);
 								if (tForceFile)
-									tForceFile << std::format("BOTTLE_FORCE try={} meleeDef={} uuids={} equipped={}\n",
-										s_iForceTries, iDefNow, iUUIDs, bEquipped ? 1 : 0);
+									tForceFile << std::format("BOTTLE_FORCE try={} meleeDef={} uuids={} equipped={} cleared={}\n",
+										s_iForceTries, iDefNow, iUUIDs, bEquipped ? 1 : 0, bCleared ? 1 : 0);
 							}
 							s_flForceDeadline = I::GlobalVars->curtime + 5.f;
 							s_iForceState = 1;
