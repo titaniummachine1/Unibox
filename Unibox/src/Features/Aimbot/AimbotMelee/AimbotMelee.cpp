@@ -3768,6 +3768,18 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				bClosureHold = true;
 		}
 
+		// Charge-distance gate (pred presses): forecast charges along the
+		// live-eye locked yaw; execution locks the forecast-eye aim yaw -
+		// parallax grows with travel (ent12: gap203, eyeErr 50.5 vs 36hu
+		// slack -> whiff). While charging, pred presses only inside
+		// range+60 where parallax error is bounded; charge continues and
+		// the press fires closer. Planted/stamp paths unaffected.
+		if (iHitPredicted && !bClosureHold && pLocal->InCond(TF_COND_SHIELD_CHARGE))
+		{
+			if (MeleeClosestGap(pLocal, tTarget.m_pEntity) > m_flRange + 60.f)
+				bClosureHold = true;
+		}
+
 		// Tiered fallback: the RC stamp already had first refusal this tick
 		// (its block returns on a successful stamp). If it did not fire -
 		// window still filling, buffer gate refused (incl. the backdated
