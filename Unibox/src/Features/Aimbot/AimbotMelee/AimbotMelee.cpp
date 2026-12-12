@@ -633,6 +633,13 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			tMv.m_vecVelocity = pLocal->GetAbsVelocity();
 			bool bCondOn = pLocal->InCond(TF_COND_SHIELD_CHARGE);
 			int iPrevBtn = I::Input->m_pCommands[tSnap.m_iAckSeq % MULTIPLAYER_BACKUP].buttons;
+			// CMoveData carry-over: engine prediction keeps a persistent
+			// CMoveData across cmds; m_nOldButtons entering the first replay
+			// step = ack cmd's buttons. Storage Initialize copied the
+			// prediction-era value (jump latched) -> replay jump blocked
+			// (gamemovement.cpp:2407) -> grounded forecast eye 45hu low on
+			// jump presses (ent8 warp press3: vel_z 0 vs actual 259).
+			tMv.m_nOldButtons = iPrevBtn;
 			for (int k = tSnap.m_iAckSeq + 1; k < iSwingPredSeq; k++)
 			{
 				const auto& tRealCmd = I::Input->m_pCommands[k % MULTIPLAYER_BACKUP];
