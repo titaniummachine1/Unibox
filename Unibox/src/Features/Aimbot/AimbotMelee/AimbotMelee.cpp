@@ -501,7 +501,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 				if (!m_iSwingTicks)
 					break;
 
-				if (tMoveStorage.m_bCharging && bSwingCancelsCharge)
+				if (tMoveStorage.m_bCharging && (bSwingCancelsCharge || (pWeapon->m_flSmackTime() < 0.f && SwingCancelsShieldCharge(pLocal)))) // swing initiation stops charge THIS tick (server rule) - DT ticks must not defer the cancel
 				{
 					tMoveStorage.m_bCharging = false;
 					tMoveStorage.m_tGround = tMoveStorage.m_tAir = { MoveModelEnum::Input };
@@ -2740,6 +2740,15 @@ static bool MeleeContactInEngine(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBas
 		bool bOn;
 		~EngineGuard_t() { if (bOn) MeleeEngineEnd(p); }
 	};
+	// Input honesty (cont.): planning captures can carry charge velocity /
+	// forecast origins from planner steps (contact 17 at 382hu gaps needs
+	// ~1000hu/s closure - that velocity was phantom). Re-anchor origin,
+	// velocity, maxspeed and charge flag to the LIVE state the executed
+	// inputs start from; only move/yaw carry over from the capture.
+	tS.m_MoveData.m_vecAbsOrigin = pLocal->m_vecOrigin();
+	tS.m_MoveData.m_vecVelocity = pLocal->m_vecVelocity();
+	tS.m_MoveData.m_flMaxSpeed = tS.m_MoveData.m_flClientMaxSpeed = pLocal->CalculateMaxSpeed();
+	tS.m_bCharging = pLocal->InCond(TF_COND_SHIELD_CHARGE);
 	EngineGuard_t tGuard{ pLocal, MeleeEngineBegin(pLocal, iSequence) };
 	if (!tGuard.bOn)
 		return MeleeContactIn(pLocal, pWeapon, pTarget, iTicks, pContact);
@@ -3686,13 +3695,20 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			}
 		}
 		const float flNearestGap = MeleeClosestGap(pLocal, pNearest);
+		float flHitGap = -1.f;
+		if (iHitEnt)
+		{
+			for (const auto& tTarget : vTargets)
+				if (tTarget.m_pEntity->entindex() == iHitEnt)
+					flHitGap = MeleeClosestGap(pLocal, tTarget.m_pEntity);
+		}
 		const int iRecs = iNearest ? int(m_mRecordMap[iNearest].size()) : 0;
 		g_CombatTelemetry.LogEvent("MELEE_DECIDE", std::format(
-			"{{\"cmd\":{},\"tick\":{},\"targets\":{},\"sim\":{},\"resolve\":{},\"recs\":{},\"range\":{:.1f},\"hit\":{},\"ent\":{},\"pred\":{},\"press\":{},\"dist\":{:.1f},\"gap\":{:.1f},\"smack\":{:.2f}}}",
+			"{{\"cmd\":{},\"tick\":{},\"targets\":{},\"sim\":{},\"resolve\":{},\"recs\":{},\"range\":{:.1f},\"hit\":{},\"ent\":{},\"pred\":{},\"press\":{},\"dist\":{:.1f},\"gap\":{:.1f},\"hitGap\":{:.1f},\"smack\":{:.2f}}}",
 			pCmd->command_number, I::GlobalVars->tickcount, int(vTargets.size()),
 			m_iSimulatedTicks, m_iSwingTicks, iRecs, m_flRange,
 			iHitResult, iHitEnt, iHitPredicted ? 1 : 0, bPressedSwing ? 1 : 0,
-			flNearest, flNearestGap, pWeapon->m_flSmackTime()));
+			flNearest, flNearestGap, flHitGap, pWeapon->m_flSmackTime()));
 	}
 
 	// Swing the claim-verified direction, not a fresh guess. The StabAt at
