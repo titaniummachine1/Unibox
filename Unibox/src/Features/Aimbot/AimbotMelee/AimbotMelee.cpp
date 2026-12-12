@@ -730,7 +730,18 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 				fStepTarget(tTarget);
 		}
 	}
-	m_vEyePos = vResolveOrigin + pLocal->m_vecViewOffset();
+	// View-offset netvar reads (0,0,0) in some charge-prediction states
+	// (EYE_FORM probe): fall back to the Initialize-captured offset, then
+	// the class stand height. Tracing from the origin instead of the eye
+	// guaranteed charge-tier whiffs (wire aim solved 68hu too low).
+	Vec3 vEyeOff710 = pLocal->m_vecViewOffset();
+	if (vEyeOff710.LengthSqr() < 1.f)
+	{
+		vEyeOff710 = mMoveStorage[pLocal->entindex()].m_vViewOffset;
+		if (vEyeOff710.LengthSqr() < 1.f)
+			vEyeOff710 = { 0.f, 0.f, 68.f };
+	}
+	m_vEyePos = vResolveOrigin + vEyeOff710;
 	// EYE_FORM anomaly probe: forecast eye missing its view offset on
 	// grounded charge presses (fEye == origin). Log only when vo != 68.
 	if (std::abs(pLocal->m_vecViewOffset().z - 68.f) > 1.f || std::abs(pLocal->m_vecViewOffset().x) > 1.f || std::abs(pLocal->m_vecViewOffset().y) > 1.f)
