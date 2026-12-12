@@ -3177,36 +3177,57 @@ namespace
 				// Bottle. No itemtest (breaks spawns). Audit below verifies:
 				// meleeDef==1 and speed==280 (Skullcutter reads 238).
 				{
+					// Force state machine. A same-class joinclass is a NO-OP on a live
+					// player (tf_player.cpp:6667 "joining the same class? return"), so the
+					// loadout change can only take effect through a real respawn - kill
+					// to force it. Bounded (3 tries, 5s each): if the equip cannot land
+					// (e.g. no Bottle item in the local inventory) the rig must still run
+					// and the audit records the melee actually used, instead of stalling
+					// SetupPhase forever.
+					static int s_iForceState = 0;   // 0 need force, 1 waiting respawn, 2 gave up
+					static int s_iForceTries = 0;
+					static float s_flForceDeadline = 0.f;
 					const int iDefNow = pWep ? pWep->m_iItemDefinitionIndex() : -1;
-					if (g_iTestPhase != 0 && iDefNow != Demoman_t_Bottle && iDefNow != Demoman_t_BottleR)
+					const bool bBottleNow = (iDefNow == Demoman_t_Bottle || iDefNow == Demoman_t_BottleR);
+					if (g_iTestPhase != 0 && !bBottleNow && s_iForceState != 2)
 					{
-						static void* s_pLastForcedWeapon = nullptr;
-						if (auto pMgr = I::TFInventoryManager())
+						if (s_iForceState == 1 && I::GlobalVars->curtime < s_flForceDeadline)
+							return false; // respawn in flight - wait
+						if (s_iForceState == 1)
 						{
-							if (auto pInv = pMgr->GetLocalInventory())
-							{
-								const auto vUUIDs = pInv->GetItemsOfItemDef(Demoman_t_Bottle);
-								if (!vUUIDs.empty())
-									pMgr->EquipItemInLoadout(TF_CLASS_DEMOMAN, 2, vUUIDs[0]);
-							}
+							// Deadline passed without a Bottle: try again, then give up.
+							s_iForceState = 0;
 						}
-						if (s_pLastForcedWeapon != pWep)
+						if (++s_iForceTries <= 3)
 						{
-							s_pLastForcedWeapon = pWep;
+							int iUUIDs = -1;
+							bool bEquipped = false;
 							if (auto pMgr = I::TFInventoryManager())
 							{
 								if (auto pInv = pMgr->GetLocalInventory())
 								{
-									if (auto pBottleView = pInv->GetFirstItemOfItemDef(Demoman_t_Bottle))
-									{
-										if (auto pView = reinterpret_cast<CEconItemView*>(pWep->GetAttributeContainerItem()))
-											S::CEconItemView_Assign.Call<void>(pView, pBottleView);
-									}
+									const auto vUUIDs = pInv->GetItemsOfItemDef(Demoman_t_Bottle);
+									iUUIDs = int(vUUIDs.size());
+									if (!vUUIDs.empty())
+										bEquipped = pMgr->EquipItemInLoadout(TF_CLASS_DEMOMAN, 2, vUUIDs[0]);
 								}
 							}
-							TrickstabTestCommand("joinclass demoman", pLocal);
+							g_CombatTelemetry.LogEvent("BOTTLE_FORCE", std::format(
+								"{{\"try\":{},\"meleeDef\":{},\"uuids\":{},\"equipped\":{}}}",
+								s_iForceTries, iDefNow, iUUIDs, bEquipped ? 1 : 0));
+							{
+								std::ofstream tForceFile("C:/gitProjects/amalgam-unibox/output/trickstab_unit_test.txt", std::ios_base::app);
+								if (tForceFile)
+									tForceFile << std::format("BOTTLE_FORCE try={} meleeDef={} uuids={} equipped={}\n",
+										s_iForceTries, iDefNow, iUUIDs, bEquipped ? 1 : 0);
+							}
+							s_flForceDeadline = I::GlobalVars->curtime + 5.f;
+							s_iForceState = 1;
+							TrickstabTestCommand("kill", pLocal);
+							return false;
 						}
-						return false; // respawn with Bottle loadout; SetupPhase re-enters
+						s_iForceState = 2;
+						SDK::Output("trickstab_test", std::format("Bottle force failed after 3 tries (melee itemdef {} still active) - running the phase with the equipped melee.", iDefNow).c_str(), SUCCESS_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST | OUTPUT_MENU | OUTPUT_DEBUG, ICON_MD_INFO);
 					}
 				}
 				static int s_iAuditedPhase = -1;
