@@ -1179,6 +1179,13 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			const float flTraceRange = m_bExactRewind ? flRange - 12.f
 				: (bPredRec ? flRange * 0.50f : (bTickPlanted ? flRange * 0.90f : flRange * 0.70f));
 			bReturn = MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange, false, bResolveCancelsCharge);
+			if (bReturn && m_bExactRewind)
+			{
+				CGameTrace trV{};
+				MeleeGameSwingTraceRaw(pWeapon, pLocal, m_vEyePos, tTarget.m_vAngleTo, trV, bResolveCancelsCharge);
+				m_flLastValidFrac = trV.fraction;
+				m_flLastValidDist = trV.startpos.DistTo(trV.endpos);
+			}
 
 			if (bReturn && bBackstab)
 				bReturn = CanBackstab(tTarget.m_pEntity, pLocal, pWeapon, tTarget.m_vAngleTo, pRecord);
@@ -3970,14 +3977,14 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_vTruthPressEye = pLocal->GetShootPos();
 			m_iTruthCond = pLocal->InCond(TF_COND_SHIELD_CHARGE) ? 1 : 0;
 			g_CombatTelemetry.LogEvent("MELEE_TRUTH_CAPTURE", std::format(
-				"{{\"ent\":{},\"tick\":{},\"pred\":{},\"cond\":{},\"bank\":{},\"willArm\":{},\"guard\":{},\"recTick\":{},\"posed\":[{:.1f},{:.1f},{:.1f}],\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}],\"gLerp\":{},\"sLerp\":{}}}",
+				"{{\"ent\":{},\"tick\":{},\"pred\":{},\"cond\":{},\"bank\":{},\"willArm\":{},\"guard\":{},\"recTick\":{},\"posed\":[{:.1f},{:.1f},{:.1f}],\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}],\"gLerp\":{},\"sLerp\":{},\"vFrac\":{:.3f},\"vDist\":{:.1f}}}",
 				m_iTruthEnt, m_iTruthTick, m_iTruthPred, m_iTruthCond,
 				F::Ticks.m_iShiftedTicks, m_bWillArmDT ? 1 : 0, m_iDTGuardFoeOff,
 				(tTarget.m_pRecord ? tTarget.m_pRecord->m_nTick : -1),
 				m_vTruthPosed.x, m_vTruthPosed.y, m_vTruthPosed.z,
 				m_vTruthForecastEye.x, m_vTruthForecastEye.y, m_vTruthForecastEye.z,
 				m_vTruthPressEye.x, m_vTruthPressEye.y, m_vTruthPressEye.z,
-				TIME_TO_TICKS(G::Lerp), TIME_TO_TICKS(std::max(F::Backtrack.GetWishLerp(), TICK_INTERVAL))));
+				TIME_TO_TICKS(G::Lerp), TIME_TO_TICKS(std::max(F::Backtrack.GetWishLerp(), TICK_INTERVAL)), m_flLastValidFrac, m_flLastValidDist));
 			m_bTruthEyeCaptured = 0;
 		}
 			F::AutoTrickstab.NotePressed();
@@ -4252,16 +4259,30 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				}
 				szBracket[18] = '\0';
 			}
-			pT->m_vecOrigin() = m_vTruthPosed;
-			pT->SetAbsOrigin(m_vTruthPosed);
+			// Validation-style comparison: pose foe EXACTLY as CanHit does
+			// (SetAbsOrigin only + compressed mins/maxs, live m_vecOrigin).
+			float flFracV = -1.f;
+			{
+				pT->m_vecOrigin() = vROrg;
+				pT->SetAbsOrigin(m_vTruthPosed);
+				pT->m_vecMins() = vRMin + PLAYER_ORIGIN_COMPRESSION;
+				pT->m_vecMaxs() = vRMax - PLAYER_ORIGIN_COMPRESSION;
+				CGameTrace trV{};
+				MeleeGameSwingTraceRaw(pWeapon, pLocal, m_vTruthForecastEye, vWireAng, trV, bClr);
+				flFracV = trV.fraction;
+				pT->m_vecMins() = vRMin;
+				pT->m_vecMaxs() = vRMax;
+				pT->m_vecOrigin() = m_vTruthPosed;
+				pT->SetAbsOrigin(m_vTruthPosed);
+			}
 			g_CombatTelemetry.LogEventNow("MELEE_SMACK_TRUTH", std::format(
-				"{{\"ent\":{},\"pred\":{},\"cond\":{},\"liveHit\":{},\"liveFrac\":{:.3f},\"liveDist\":{:.1f},\"fcHit\":{},\"fcFrac\":{:.3f},\"fcDist\":{:.1f},\"eyeErr\":{:.1f},\"idx\":{},\"pk\":{},\"brk\":\"{}\",\"ctc\":{},\"plant\":{},\"hp\":{},\"dt\":{}}}",
+				"{{\"ent\":{},\"pred\":{},\"cond\":{},\"liveHit\":{},\"liveFrac\":{:.3f},\"liveDist\":{:.1f},\"fcHit\":{},\"fcFrac\":{:.3f},\"fcDist\":{:.1f},\"eyeErr\":{:.1f},\"idx\":{},\"pk\":{},\"brk\":\"{}\",\"ctc\":{},\"plant\":{},\"hp\":{},\"dt\":{},\"vFrac2\":{:.3f}}}",
 				m_iTruthEnt, m_iTruthPred, m_iTruthCond,
 				trL.m_pEnt == pT ? 1 : 0, trL.fraction, trL.startpos.DistTo(trL.endpos),
 				trF.m_pEnt == pT ? 1 : 0, trF.fraction, trF.startpos.DistTo(trF.endpos),
 				m_vTruthForecastEye.DistTo(pLocal->GetShootPos()), m_iPressReplayIdx, int(m_vPressPlanPackets.size()), szBracket,
 				pCmd->tick_count, m_iMeleePlantRecordTick, pT->IsPlayer() ? pT->As<CTFPlayer>()->m_iHealth() : -1,
-				F::Ticks.m_bDoubletap ? 1 : 0));
+				F::Ticks.m_bDoubletap ? 1 : 0, flFracV));
 			pT->m_vecOrigin() = vROrg;
 			pT->SetAbsOrigin(vRAbs);
 			pT->m_vecMins() = vRMin;

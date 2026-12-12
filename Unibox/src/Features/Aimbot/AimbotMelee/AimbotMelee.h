@@ -120,6 +120,7 @@ public:
 	// True in CanHit when validation used a real record the smack cmd will
 	// plant tick_count to (exact server pose, full swing range).
 	bool m_bExactRewind = false;
+	float m_flLastValidFrac = -1.f, m_flLastValidDist = -1.f; // validation trace (Raw) for truth compare
 	Vec3 m_vTruthForecastEye = {}, m_vTruthPressEye = {};
 	Vec3 m_vTruthSmackEye = {};
 	int m_bTruthEyeCaptured = 0;
