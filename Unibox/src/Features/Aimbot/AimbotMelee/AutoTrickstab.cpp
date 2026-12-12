@@ -3184,7 +3184,7 @@ namespace
 							"{{\"phase\":{},\"meleeDef\":{},\"bottle\":{},\"shield\":{},\"chargePhase\":{}}}",
 							g_iTestPhase, iDef, bBottle ? 1 : 0, bShield ? 1 : 0, bChargePhase ? 1 : 0));
 					if (!bBottle)
-						SDK::Output("trickstab_test", std::format("Setup audit: melee itemdef {} active (stock Bottle {} preferred: no speed modifier, stock swing). Results may not reproduce across loadouts.", iDef, Demoman_t_Bottle).c_str(), SUCCESS_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST | OUTPUT_MENU | OUTPUT_DEBUG, ICON_MD_INFO);
+						SDK::Output("trickstab_test", std::format("Setup audit: melee itemdef {} active (stock Bottle {} preferred: no speed modifier, stock swing). Results may not reproduce across loadouts.", iDef, (int)Demoman_t_Bottle).c_str(), SUCCESS_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST | OUTPUT_MENU | OUTPUT_DEBUG, ICON_MD_INFO);
 					if (bChargePhase && !bShield)
 						SDK::Output("trickstab_test", "Setup audit: NO charge shield equipped - ChargeReach tier can never arm this phase. Equip a shield in the loadout (itemtest is NOT used: it breaks spawns).", SUCCESS_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST | OUTPUT_MENU | OUTPUT_DEBUG, ICON_MD_INFO);
 				}
