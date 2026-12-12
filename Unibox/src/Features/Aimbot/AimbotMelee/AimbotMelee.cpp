@@ -510,7 +510,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	{
 		{
 			auto& tMoveStorage = mMoveStorage[pLocal->entindex()];
-			if (i == 0 && pWeapon->m_flSmackTime() < 0.f && !m_bWillArmDT && tMoveStorage.m_bCharging && SwingCancelsShieldCharge(pLocal))
+			if (i == 0 && pWeapon->m_flSmackTime() < 0.f && tMoveStorage.m_bCharging && SwingCancelsShieldCharge(pLocal)) // always: swing initiation cancels - DT burst eye can only be ahead of this forecast
 			{
 				// Unshifted press executes THIS tick: server stops charge at the
 				// press (user rule) - cancel at forecast tick 0, not at the DT
@@ -3706,6 +3706,15 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_vPressReplayMove = { pCmd->forwardmove * flCR + pCmd->sidemove * flSR,
 				pCmd->forwardmove * flSR - pCmd->sidemove * flCR, 0.f };
 			m_iPressReplayTicks = MeleeTiming::ResolveCommands(pWeapon);
+			// Truth capture HERE: the G::Attacking==1 block below never runs on
+			// demo press ticks (IsAttacking for melee = smack-tick equality).
+			m_iTruthEnt = tTarget.m_pEntity->entindex();
+			m_iTruthTick = (tTarget.m_bBacktrack && tTarget.m_pRecord)
+				? TIME_TO_TICKS(tTarget.m_pRecord->m_flSimTime) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp())
+				: pCmd->tick_count;
+			m_iTruthAge = 0;
+			m_iTruthPred = iHitPredicted;
+			m_vTruthPosed = tTarget.m_pRecord ? tTarget.m_pRecord->m_vOrigin : tTarget.m_pEntity->m_vecOrigin();
 		}
 			F::AutoTrickstab.NotePressed();
 			m_flPressRange = m_flRange;
@@ -3744,17 +3753,6 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		{
 			if (tTarget.m_bBacktrack)
 				PlantAttackTick(pCmd, tTarget.m_pRecord->m_flSimTime);
-			if (bPressedSwing)
-			{
-				// Truth on the PLANTED tick: the smack resolves planted+14
-				// server-side, so the actual record to compare is that tick
-				// (pre-plant global tick never matched a record - 0 rows).
-				m_iTruthEnt = tTarget.m_pEntity->entindex();
-				m_iTruthTick = pCmd->tick_count;
-				m_iTruthAge = 0;
-				m_iTruthPred = iHitPredicted;
-				m_vTruthPosed = tTarget.m_pRecord ? tTarget.m_pRecord->m_vOrigin : tTarget.m_pEntity->m_vecOrigin();
-			}
 			if (pWeapon->GetWeaponID() == TF_WEAPON_KNIFE && (F::AutoTrickstab.IsCommitting() || Vars::Aimbot::Melee::AutoBackstab.Value || bPressedSwing))
 			{
 				const Vec3 vPEye = tTarget.m_pEntity->IsPlayer() ? H::Entities.GetEyeAngles(tTarget.m_pEntity->entindex()) : Vec3{};
