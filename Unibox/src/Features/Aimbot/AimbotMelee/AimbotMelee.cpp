@@ -1541,6 +1541,26 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 {
 	if (!pCmd || !I::ClientState)
 		return;
+	// Exact-rewind plant (Rijin), packet-independent (plain phase runs no
+	// forecast packets - the plant must not live inside that branch).
+	// Gate = server rule verbatim: smack resolves when curtime passes
+	// m_flSmackTime (strict >). Written on every such cmd until the swing
+	// resolves (prediction clears smackTime), so playback compression
+	// cannot skip the resolving cmd.
+	if (m_iMeleePlantRecordTick > 0 && I::GlobalVars)
+	{
+		if (auto pWpn0 = H::Entities.GetWeapon())
+		{
+			const float flSmack0 = pWpn0->m_flSmackTime();
+			if (flSmack0 > 0.f && I::GlobalVars->curtime > flSmack0)
+			{
+				pCmd->tick_count = m_iMeleePlantRecordTick + TIME_TO_TICKS(std::max(F::Backtrack.GetWishLerp(), TICK_INTERVAL)) + 3;
+				g_CombatTelemetry.LogEventNow("PLANT_WRITE", std::format(
+					"{{\"cmd\":{},\"ctc\":{},\"rec\":{}}}",
+					pCmd->command_number, pCmd->tick_count, m_iMeleePlantRecordTick));
+			}
+		}
+	}
 	const int iSequence = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
 	const bool bWarpOwned = m_iWarpPlanSequence && iSequence == m_iWarpPlanSequence;
 	if (bWarpOwned)
@@ -1550,24 +1570,6 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 		// Packet-verbatim execution (user): send the exact cmd fields the
 		// plan simulation stepped - no reconstruction. IN_ATTACK stays
 		// owned by press logic; plan attack2/jump pass through.
-		// Exact-rewind plant (Rijin), written HERE: Finalize is the last
-		// writer (after the DT shifter), and this packet IS the smack cmd
-		// (idx == ResolveCommands). tick_count = recTick + serverLerp + 3
-		// makes server targettick == recTick+3 == validated foe pose.
-		if (m_iMeleePlantRecordTick > 0)
-		{
-			if (auto pWpn0 = H::Entities.GetWeapon())
-			{
-				if (m_iPressReplayIdx == MeleeTiming::ResolveCommands(pWpn0))
-				{
-					pCmd->tick_count = m_iMeleePlantRecordTick + TIME_TO_TICKS(std::max(F::Backtrack.GetWishLerp(), TICK_INTERVAL)) + 3;
-					g_CombatTelemetry.LogEventNow("PLANT_WRITE", std::format(
-						"{{\"cmd\":{},\"ctc\":{},\"idx\":{},\"rec\":{}}}",
-						pCmd->command_number, pCmd->tick_count, m_iPressReplayIdx, m_iMeleePlantRecordTick));
-					m_iMeleePlantRecordTick = -1;
-				}
-			}
-		}
 		const auto& tPk = m_vPressPlanPackets[size_t(m_iPressReplayIdx++)];
 		pCmd->forwardmove = tPk.m_flFwd;
 		pCmd->sidemove = tPk.m_flSide;
