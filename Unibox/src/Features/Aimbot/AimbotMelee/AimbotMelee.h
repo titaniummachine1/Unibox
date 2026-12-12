@@ -117,6 +117,10 @@ public:
 	// margin exemption and closure guard all read it; mirrors the
 	// press-site arm conditions exactly - never potential alone).
 	bool m_bWillArmDT = false;
+	// 200ms lagcomp guard foe offset (ticks from press tick_count): -1 = guard
+	// does not fire this tick; >=0 = server discards the planted tick and
+	// poses the foe at processing time, validate vs foe forecast there.
+	int m_iDTGuardFoeOff = -1;
 
 	bool IsChargeBusy() const { return m_eChargeState != ChargeState::Idle; }
 	bool IsWarpActive() const { return m_bWarpCommitting; }

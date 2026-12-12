@@ -448,6 +448,26 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		&& !(Vars::Aimbot::Melee::ChargeReach.Value && pLocal->m_iClass() == TF_CLASS_DEMOMAN
 			&& pLocal->m_flChargeMeter() >= 100.f && pLocal->m_bShieldEquipped()
 			&& !pLocal->InCond(TF_COND_SHIELD_CHARGE));
+	// 200ms lagcomp guard (player_lagcompensation.cpp:388-395): burst cmds
+	// are generated 1/tick, so a bank-N burst arrives ~N ticks after its
+	// frozen tick_count. Age = N + lerp exceeds the 200ms budget for
+	// N >= ~15: the server DISCARDS the planted tick and poses the foe at
+	// processing time (arrival - correct). Validate those presses against
+	// the foe forecast at the processing tick, not the planted record
+	// (ent16: record posed, server posed ~24 ticks later, foe walked out).
+	m_iDTGuardFoeOff = -1;
+	if (m_bWillArmDT && F::Ticks.m_iShiftedTicks > 0)
+	{
+		const int iLerpTicks = TIME_TO_TICKS(F::Backtrack.GetFakeInterp());
+		int iCorrectTicks = iLerpTicks;
+		if (auto pNci = I::EngineClient->GetNetChannelInfo())
+			iCorrectTicks += std::max(TIME_TO_TICKS(std::max(pNci->GetLatency(FLOW_OUTGOING), 0.f)), 0);
+		const int iSpend = F::Ticks.m_iShiftedTicks;
+		const int iFoeOffPre = std::max(0, MeleeTiming::ResolveCommands(pWeapon) - iSpend + 1) - iLerpTicks;
+		const int iAgeTicks = iSpend - iFoeOffPre;
+		if ((iAgeTicks - iCorrectTicks) * TICK_INTERVAL > 0.2f)
+			m_iDTGuardFoeOff = iSpend - iCorrectTicks;
+	}
 	F::MoveSim.Initialize(pLocal, mMoveStorage[pLocal->entindex()], false, !m_iDoubletapTicks && !bCharging, false);
 	// Jump this tick must be visible to the sim: engine steps below read
 	// m_bBunnyHop for their jump drive, and MoveSim's ground-accel forecast
@@ -552,6 +572,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	int iMax = std::max({ m_iSimulatedTicks, m_iDoubletapTicks, MeleeTiming::ResolveCommands(pWeapon) + 1 }), iTicks = iMax; bool bSwung = false;
 	Vec3 vLocalOrigin = mMoveStorage[pLocal->entindex()].m_MoveData.m_vecAbsOrigin;
 	const int iResolveAt = std::clamp(iSmackLeft, 0, iMax);
+	const int iTargetSteps = std::max(iResolveAt, m_iDTGuardFoeOff + 4); // guard presses validate vs processing-time foe
 	Vec3 vResolveOrigin = vLocalOrigin;
 	for (int i = 0; i < iTicks; i++)
 	{
@@ -636,7 +657,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		// sim record and the eye must describe the same tick. Gating on
 		// m_iSimulatedTicks - m_iDoubletapTicks shrank the target horizon as the
 		// bank grew, silently disabling the forecast record at full bank.
-		if (i < iResolveAt)
+		if (i < iTargetSteps)
 		{
 			for (auto& tTarget : vTargets)
 				fStepTarget(tTarget);
@@ -870,6 +891,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	const int iDTFoeLag = bDTTransport
 		? std::max(0, MeleeTiming::ResolveCommands(pWeapon) - iDTBank + 1) : 0;
 	const bool bDTFullSpend = bDTTransport && iDTFoeLag == 0;
+	const bool bDTGuard = m_iDTGuardFoeOff >= 0;
 	const bool bTickPlanted = bStampContext || F::Ticks.m_bDoubletap || bDTTransport; // DT burst: tick_count frozen for spend cmds, so the resolving cmd rewinds near the press tick
 	Vec3 vSwingMins = { -flHull, -flHull, -flHull };
 	Vec3 vSwingMaxs = { flHull, flHull, flHull };
@@ -928,7 +950,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		// server poses the foe at (pressTick - lerpTicks) - select THAT record
 		// by tick, never closest-by-distance (target equals what you lag
 		// comp to): a closest old record traces a pose the burst never uses.
-		if (bDTTransport && !vRecords.empty())
+		if (bDTTransport && !bDTGuard && !vRecords.empty())
 		{
 			const int iTargetTick = (G::CurrentUserCmd ? G::CurrentUserCmd->tick_count : TIME_TO_TICKS(tTarget.m_pEntity->m_flSimulationTime()))
 				- TIME_TO_TICKS(F::Backtrack.GetFakeInterp()) + iDTFoeLag;
@@ -944,6 +966,23 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			if (pBestT)
 				vRecords.push_back(pBestT);
 		}
+		// Guard-fired DT: server poses the foe at processing time - validate
+		// against the sim record at that tick (future-dated -> pred margin).
+		if (bDTGuard && !vSimRecords.empty())
+		{
+			const int iTargetTick = (G::CurrentUserCmd ? G::CurrentUserCmd->tick_count : TIME_TO_TICKS(tTarget.m_pEntity->m_flSimulationTime())) + m_iDTGuardFoeOff;
+			TickRecord* pBestG = nullptr;
+			for (auto& tR : vSimRecords)
+			{
+				if (tR.m_bInvalid)
+					continue;
+				if (!pBestG || std::abs(tR.m_nTick - iTargetTick) < std::abs(pBestG->m_nTick - iTargetTick))
+					pBestG = &tR;
+			}
+			vRecords.clear();
+			if (pBestG)
+				vRecords.push_back(pBestG);
+		}
 		if (vRecords.empty() && vSimRecords.empty())
 			return false;
 		if (bBackstab && F::AutoTrickstab.IsCommitting() && !F::AutoTrickstab.IsOldCommit() && vRecords.size() > 1)
@@ -955,7 +994,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		// simulated at that same step (m_vEyePos = vResolveOrigin). Appending every
 		// step paired 13 different future positions with one eye, i.e. mixed times,
 		// which is why the predicted hit never validated. One tick, both actors.
-		else if (!bDTTransport && !vSimRecords.empty())
+		else if (!bDTTransport && !bDTGuard && !vSimRecords.empty())
 		{
 			auto& tResolveRecord = vSimRecords.front(); // emplace_front: newest = last step
 			if (!tResolveRecord.m_bInvalid)
