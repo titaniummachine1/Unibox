@@ -611,16 +611,17 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	// off next tick), which movement-only steps cannot run themselves.
 	if (tSwingPredGuard.bOn)
 	{
-		// Freshness: the snapshot state at its ack is frame-independent
-		// server truth; replaying ring cmds ack+1..seq-1 covers any ack
-		// advance since capture. Validity = ack inside the cmd ring window
-		// + capture within 2 ticks (per-tick capture prevents stale-ack
-		// seeds; strict ack/tick equality only sporadically holds because
-		// the prediction pass runs after Createmove in a frame).
+		// Freshness in seq space: snapshot state at its ack is fixed server
+		// truth and replaying ring cmds ack+1..seq-1 reproduces the server
+		// path exactly while the ack stays in the ring window. Capture
+		// tickcount lags Createmove tickcount by a constant under DT shift
+		// (measured 5), so tick equality/windows are unreliable; seq-ack
+		// bounds the replay (warp choke 21 + ack lag 2 -> <=32) and the
+		// 16-tick capture window excludes previous-engagement snapshots.
 		const auto& tSnap = MeleeGetServerSnapshot();
 		const int iLastAck = I::ClientState ? I::ClientState->last_command_ack : -1;
-		if (tSnap.m_bValid && tSnap.m_iTick >= I::GlobalVars->tickcount - 2 && iSwingPredSeq > 0 && tSnap.m_iAckSeq < iSwingPredSeq
-			&& tSnap.m_iAckSeq > iSwingPredSeq - MULTIPLAYER_BACKUP + 2
+		if (tSnap.m_bValid && tSnap.m_iTick >= I::GlobalVars->tickcount - 16 && iSwingPredSeq > 0 && tSnap.m_iAckSeq < iSwingPredSeq
+			&& iSwingPredSeq - tSnap.m_iAckSeq <= 32
 			&& MeleeRestoreServerSnapshot(pLocal))
 		{
 			auto& tLS = mMoveStorage[pLocal->entindex()];
