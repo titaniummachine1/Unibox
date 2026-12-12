@@ -466,8 +466,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 
 	// Local-player forecast ticks run the game's own movement (same rule as
 	// the planner/primer): ground accel, air control, friction and the jump
-	// edge-lock match the server tick-for-tick. Charge ticks keep the custom
-	// charge model until an engine charge press is verified. Target sims stay
+	// edge-lock match the server tick-for-tick. Charge ticks engine-step with the cond forced (same shared ChargeMove). Target sims stay
 	// on MoveSim (engine step is local-player only).
 	struct SwingPredEngineGuard_t
 	{
@@ -515,8 +514,25 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			if (m_iDoubletapTicks && bSimAntiWarp)
 				F::Ticks.AntiWarp(pLocal, pCmd->viewangles.y, tMoveStorage.m_MoveData.m_flForwardMove, tMoveStorage.m_MoveData.m_flSideMove, iMax - i - 1);
 
-			if (tSwingPredGuard.bOn && !tMoveStorage.m_bCharging)
+			if (tSwingPredGuard.bOn)
+			{
+				// Engine-step charge ticks too (cond forced per tick, restored
+				// after): same shared ChargeMove the server runs, not the
+				// custom MoveSim charge approximation.
+				const int iCondSave = tMoveStorage.m_bCharging ? pLocal->m_nPlayerCond() : 0;
+				const int iBitsSave = tMoveStorage.m_bCharging ? pLocal->_condition_bits() : 0;
+				if (tMoveStorage.m_bCharging)
+				{
+					pLocal->m_nPlayerCond() |= (1 << TF_COND_SHIELD_CHARGE);
+					pLocal->_condition_bits() |= (1 << TF_COND_SHIELD_CHARGE);
+				}
 				MeleeEngineStep(pLocal, tMoveStorage, iSwingPredSeq, i, false);
+				if (tMoveStorage.m_bCharging)
+				{
+					pLocal->m_nPlayerCond() = iCondSave;
+					pLocal->_condition_bits() = iBitsSave;
+				}
+			}
 			else
 				F::MoveSim.RunTick(tMoveStorage);
 
@@ -718,6 +734,12 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		flRange = 70;
 		flHull = 18;
 	}
+	// First-try margin: traces must connect at 85% of nominal range so
+	// sim/lagcomp error at the smack tick cannot turn a verified press
+	// into a whiff (user telemetry: long-gap presses on full-range sim
+	// traces whiffed first-try). Applies to warp solve and ordinary
+	// presses alike; a held press spends no cooldown (clean).
+	flRange *= 0.85f;
 	Vec3 vSwingMins = { -flHull, -flHull, -flHull };
 	Vec3 vSwingMaxs = { flHull, flHull, flHull };
 	auto& vSimRecords = m_mRecordMap[tTarget.m_pEntity->entindex()];
