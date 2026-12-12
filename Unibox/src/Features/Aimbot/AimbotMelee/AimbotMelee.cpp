@@ -461,17 +461,25 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	// the foe forecast at the processing tick, not the planted record
 	// (ent16: record posed, server posed ~24 ticks later, foe walked out).
 	m_iDTGuardFoeOff = -1;
+	m_iDTPlannedSpend = 0;
 	if (m_bWillArmDT && F::Ticks.m_iShiftedTicks > 0)
 	{
 		const int iLerpTicks = TIME_TO_TICKS(F::Backtrack.GetFakeInterp());
 		int iCorrectTicks = iLerpTicks;
 		if (auto pNci = I::EngineClient->GetNetChannelInfo())
 			iCorrectTicks += std::max(TIME_TO_TICKS(std::max(pNci->GetLatency(FLOW_OUTGOING), 0.f)), 0);
-		const int iSpend = F::Ticks.m_iShiftedTicks;
-		const int iFoeOffPre = std::max(0, MeleeTiming::ResolveCommands(pWeapon) - iSpend + 1) - iLerpTicks;
-		const int iAgeTicks = iSpend - iFoeOffPre;
+		// Transport accuracy (measured): spend only as deep as the lagcomp
+		// budget allows (age = spend - foeOffPre <= 13 + correct ticks).
+		// A deeper burst is stale on arrival: the server discards the
+		// planted tick and poses the foe at processing time, forcing a
+		// multi-tick extrapolation (ent11: 20-tick, 43hu error vs 41hu
+		// slack). Capped spend validates against a near-present record.
+		const int iMaxSpend = 13 + iCorrectTicks;
+		m_iDTPlannedSpend = std::min(F::Ticks.m_iShiftedTicks, iMaxSpend);
+		const int iFoeOffPre = std::max(0, MeleeTiming::ResolveCommands(pWeapon) - m_iDTPlannedSpend + 1) - iLerpTicks;
+		const int iAgeTicks = m_iDTPlannedSpend - iFoeOffPre;
 		if ((iAgeTicks - iCorrectTicks) * TICK_INTERVAL > 0.2f)
-			m_iDTGuardFoeOff = iSpend - iCorrectTicks;
+			m_iDTGuardFoeOff = m_iDTPlannedSpend - iCorrectTicks;
 	}
 	F::MoveSim.Initialize(pLocal, mMoveStorage[pLocal->entindex()], false, !m_iDoubletapTicks && !bCharging, false);
 	// Jump this tick must be visible to the sim: engine steps below read
@@ -893,12 +901,15 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	// near-present record - validating it against the +14 sim pose was
 	// off by (bank+lerp) ticks of foe travel (ent13 whiff, bank 10).
 	// Press site always drains the bank, so spend == bank here.
-	const int iDTBank = F::Ticks.m_iShiftedTicks;
+	const int iDTBank = m_iDTPlannedSpend > 0 ? m_iDTPlannedSpend : F::Ticks.m_iShiftedTicks;
 	const bool bDTTransport = m_bWillArmDT && iDTBank > 0;
 	const int iDTFoeLag = bDTTransport
 		? std::max(0, MeleeTiming::ResolveCommands(pWeapon) - iDTBank + 1) : 0;
 	const bool bDTFullSpend = bDTTransport && iDTFoeLag == 0;
 	const bool bDTGuard = m_iDTGuardFoeOff >= 0;
+	// Set when validation used a real record the smack cmd will plant
+	// tick_count to (exact server pose). Cleared otherwise.
+	m_bExactRewind = false;
 	const bool bTickPlanted = bStampContext || F::Ticks.m_bDoubletap || bDTTransport; // DT burst: tick_count frozen for spend cmds, so the resolving cmd rewinds near the press tick
 	Vec3 vSwingMins = { -flHull, -flHull, -flHull };
 	Vec3 vSwingMaxs = { flHull, flHull, flHull };
@@ -951,7 +962,19 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		// against the resolve-time pose - the forecast record. Real-record
 		// traces for unshifted presses verified poses the server never
 		// uses (ent6 err 43.25hu = bot travel record->resolve, whiff).
-		if (!bTickPlanted && !bLiveCommit && pWeapon->GetWeaponID() != TF_WEAPON_KNIFE)
+		// Exact-rewind melee (Rijin): the smack cmd writes tick_count =
+		// recordTick + lerp, so the server poses the foe exactly at the
+		// record we trace - no forecast, no fractional margin. Keep the
+		// newest real record (index 0) for ordinary presses; drop the rest
+		// so validation can never fall back to a predicted pose.
+		if (!bTickPlanted && !bLiveCommit && pWeapon->GetWeaponID() != TF_WEAPON_KNIFE
+			&& !vRecords.empty())
+		{
+			if (vRecords.size() > 1)
+				vRecords.resize(1);
+			m_bExactRewind = true;
+		}
+		else if (!bTickPlanted && !bLiveCommit && pWeapon->GetWeaponID() != TF_WEAPON_KNIFE)
 			vRecords.clear();
 		// Full-spend DT: burst freezes tick_count at the press tick, so the
 		// server poses the foe at (pressTick - lerpTicks) - select THAT record
@@ -1001,7 +1024,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		// simulated at that same step (m_vEyePos = vResolveOrigin). Appending every
 		// step paired 13 different future positions with one eye, i.e. mixed times,
 		// which is why the predicted hit never validated. One tick, both actors.
-		else if (!bDTTransport && !bDTGuard && !vSimRecords.empty())
+		else if (!bDTTransport && !bDTGuard && !m_bExactRewind && !vSimRecords.empty())
 		{
 			auto& tResolveRecord = vSimRecords.front(); // emplace_front: newest = last step
 			if (!tResolveRecord.m_bInvalid)
@@ -1130,7 +1153,10 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			// aimbot, AutoWarp (SolveWarpAim) and charge reach. Target is already
 			// posed to the record above; the helper poses/restores the local player.
 			const bool bPredRec = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f;
-			const float flTraceRange = bPredRec ? flRange * 0.50f : (bTickPlanted ? flRange * 0.90f : flRange * 0.70f);
+			// Exact pose (real record + tick plant) -> full range, exactly the
+			// server's swing. Forecasts keep prediction margins.
+			const float flTraceRange = bPredRec ? flRange * 0.50f
+				: (m_bExactRewind ? flRange : (bTickPlanted ? flRange * 0.90f : flRange * 0.70f));
 			bReturn = MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange, false, bResolveCancelsCharge);
 
 			if (bReturn && bBackstab)
@@ -1172,7 +1198,8 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			Aim(G::CurrentUserCmd->viewangles, vAngle, tTarget.m_vAngleTo);
 
 			const bool bPredRec2 = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f;
-				const float flTraceRange2 = bPredRec2 ? flRange * 0.50f : (bTickPlanted ? flRange * 0.90f : flRange * 0.70f);
+				const float flTraceRange2 = bPredRec2 ? flRange * 0.50f
+					: (m_bExactRewind ? flRange : (bTickPlanted ? flRange * 0.90f : flRange * 0.70f));
 			if (MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange2, false, bResolveCancelsCharge))
 				return 2;
 		}
@@ -3893,6 +3920,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_iTruthPred = iHitPredicted;
 			m_vTruthPosed = tTarget.m_pRecord ? tTarget.m_pRecord->m_vOrigin : tTarget.m_pEntity->m_vecOrigin();
 			m_vTruthAim = tTarget.m_vAngleTo;
+			m_iMeleePlantRecordTick = (tTarget.m_bBacktrack && tTarget.m_pRecord) ? tTarget.m_pRecord->m_nTick : -1;
 			m_vTruthForecastEye = m_vEyePos;
 			m_vTruthPressEye = pLocal->GetShootPos();
 			m_iTruthCond = pLocal->InCond(TF_COND_SHIELD_CHARGE) ? 1 : 0;
@@ -3934,12 +3962,11 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				// bank covers resolve+lerp+1, spend it ALL: burst cmds freeze
 				// tick_count at the press tick, resolving cmd inside the burst,
 				// server poses the foe exactly at the traced record.
-				// Always drain: spend == bank, so CanHit's foe-tick mirror
-				// (press - lerp + max(0, resolve - bank + 1)) is exact for
-				// full and partial bursts alike. A reserve made the resolving
-				// cmd tick - and thus the server's foe pose - differ from
-				// every validation model.
-				F::Ticks.m_iShiftedGoal = 0;
+				// Spend exactly the planned amount (lagcomp-budget capped):
+				// CanHit's foe-tick mirror used the same number, so the
+				// server poses the foe where validation looked.
+				const int iSpendNow = m_iDTPlannedSpend > 0 ? std::min(m_iDTPlannedSpend, iBank) : iBank;
+				F::Ticks.m_iShiftedGoal = std::max(iBank - iSpendNow, 0);
 			}
 		}
 
@@ -4002,6 +4029,15 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			pCmd->viewangles = vSwingAim;
 			SDK::FixMovement(pCmd, vCmdAngles, pCmd->viewangles);
 			G::PSilentAngles = true;
+			// Exact rewind (Rijin): lag comp reads tick_count ON the smack
+			// command and computes targettick = tick_count - lerpTicks. Plant
+			// the validated record's tick + lerp so the server poses the foe
+			// exactly at the pose the swing trace verified. DT bursts already
+			// freeze tick_count - never overwrite those.
+			if (m_iMeleePlantRecordTick > 0 && !F::Ticks.m_bDoubletap)
+				pCmd->tick_count = m_iMeleePlantRecordTick + TIME_TO_TICKS(G::Lerp);
+			else if (m_iMeleePlantRecordTick > 0 && F::Ticks.m_bDoubletap)
+				m_iMeleePlantRecordTick = -1;
 		}
 		// Swing truth for dt/pan melee, AFTER the solved aim is applied (logging at
 		// the press site traced the pre-aim rig facing - fake frac-1.0 whiffs).

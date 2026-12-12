@@ -110,6 +110,14 @@ public:
 	int m_iTruthEnt = 0, m_iTruthTick = -1, m_iTruthAge = 0, m_iTruthPred = 0;
 	Vec3 m_vTruthPosed = {};
 	Vec3 m_vTruthAim = {}; // solved aim captured at press (owns smack cmd)
+	// Exact-rewind melee (Rijin): the smack command writes
+	// tick_count = recordTick + TIME_TO_TICKS(G::Lerp), so the server's
+	// StartLagCompensation targettick == recordTick and it poses the foe
+	// exactly at the record that was traced. -1 = no plant.
+	int m_iMeleePlantRecordTick = -1;
+	// True in CanHit when validation used a real record the smack cmd will
+	// plant tick_count to (exact server pose, full swing range).
+	bool m_bExactRewind = false;
 	Vec3 m_vTruthForecastEye = {}, m_vTruthPressEye = {};
 	Vec3 m_vTruthSmackEye = {};
 	int m_bTruthEyeCaptured = 0;
@@ -122,6 +130,10 @@ public:
 	// does not fire this tick; >=0 = server discards the planted tick and
 	// poses the foe at processing time, validate vs foe forecast there.
 	int m_iDTGuardFoeOff = -1;
+	// DT spend this press is limited to the lagcomp budget (age <= ~13 +
+	// correct ticks): deeper bursts trip the 200ms guard and force a
+	// 20-tick foe extrapolation (43hu measured error vs 41hu slack).
+	int m_iDTPlannedSpend = 0;
 
 	bool IsChargeBusy() const { return m_eChargeState != ChargeState::Idle; }
 	bool IsWarpActive() const { return m_bWarpCommitting; }
