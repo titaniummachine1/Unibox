@@ -1408,7 +1408,10 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 	auto pWeapon = H::Entities.GetWeapon();
 	if (m_iTruthTick >= 0 && pLocal && pWeapon)
 	{
-		if (++m_iTruthAge > 250)
+		if ((++m_iTruthAge % 50) == 0)
+			g_CombatTelemetry.LogEvent("MELEE_TRUTH_STATE", std::format(
+				"{{\"ent\":{},\"age\":{},\"tc\":{},\"tick\":{},\"want\":{},\"captured\":{}}}", m_iTruthEnt, m_iTruthAge, I::GlobalVars->tickcount, m_iTruthTick, m_iTruthTick + MeleeTiming::ResolveCommands(pWeapon), m_bTruthEyeCaptured));
+		if (m_iTruthAge > 250)
 			{
 				g_CombatTelemetry.LogEvent("MELEE_TRUTH_TIMEOUT", std::format(
 					"{{\"ent\":{},\"tick\":{},\"captured\":{}}}", m_iTruthEnt, m_iTruthTick, m_bTruthEyeCaptured));
