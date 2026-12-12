@@ -410,6 +410,12 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		&& (pLocal->InCond(TF_COND_SHIELD_CHARGE)
 		|| (m_bChargeFired && pLocal->m_flChargeMeter() > 0.f));
 	F::MoveSim.Initialize(pLocal, mMoveStorage[pLocal->entindex()], false, !m_iDoubletapTicks && !bCharging, false);
+	// Jump this tick must be visible to the sim: engine steps below read
+	// m_bBunnyHop for their jump drive, and MoveSim's ground-accel forecast
+	// from a grounded capture is exactly what whiffs on jump ticks (real
+	// player goes airborne, sim keeps ground acceleration).
+	if (pCmd->buttons & IN_JUMP)
+		mMoveStorage[pLocal->entindex()].m_bBunnyHop = true;
 	if (bCharging)
 	{
 		auto& tLocalStorage = mMoveStorage[pLocal->entindex()];
@@ -458,6 +464,20 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		tRecord.m_flModelScale = tTarget.m_pEntity->As<CBaseAnimating>()->m_flModelScale();
 	};
 
+	// Local-player forecast ticks run the game's own movement (same rule as
+	// the planner/primer): ground accel, air control, friction and the jump
+	// edge-lock match the server tick-for-tick. Charge ticks keep the custom
+	// charge model until an engine charge press is verified. Target sims stay
+	// on MoveSim (engine step is local-player only).
+	struct SwingPredEngineGuard_t
+	{
+		CTFPlayer* p;
+		bool bOn;
+		~SwingPredEngineGuard_t() { if (bOn) MeleeEngineEnd(p); }
+	};
+	const int iSwingPredSeq = I::ClientState ? I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1 : 0;
+	SwingPredEngineGuard_t tSwingPredGuard{ pLocal, iSwingPredSeq > 0 && MeleeEngineBegin(pLocal, iSwingPredSeq) };
+
 	int iMax = std::max(m_iSimulatedTicks, m_iDoubletapTicks), iTicks = iMax; bool bSwung = false;
 	Vec3 vLocalOrigin = mMoveStorage[pLocal->entindex()].m_MoveData.m_vecAbsOrigin;
 	const int iResolveAt = std::clamp(iSmackLeft, 0, iMax);
@@ -495,7 +515,10 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			if (m_iDoubletapTicks && bSimAntiWarp)
 				F::Ticks.AntiWarp(pLocal, pCmd->viewangles.y, tMoveStorage.m_MoveData.m_flForwardMove, tMoveStorage.m_MoveData.m_flSideMove, iMax - i - 1);
 
-			F::MoveSim.RunTick(tMoveStorage);
+			if (tSwingPredGuard.bOn && !tMoveStorage.m_bCharging)
+				MeleeEngineStep(pLocal, tMoveStorage, iSwingPredSeq, i, false);
+			else
+				F::MoveSim.RunTick(tMoveStorage);
 
 			vLocalOrigin = tMoveStorage.m_MoveData.m_vecAbsOrigin;
 			if (i + 1 == iResolveAt)
