@@ -303,6 +303,20 @@ static bool SwingCancelsShieldCharge(CTFPlayer* pLocal)
 	return true;
 }
 
+// Dedicated melee press-tick predicate (user): SDK::IsAttacking for
+// non-knife melee is smack-tick equality (m_flSmackTime == tickBase-1) -
+// true only when the smack RESOLVES, never when the swing initiates.
+// Press-side logic (tick planting, swing truth) needs initiation truth:
+// attack button down, weapon ready, no swing already in flight.
+static bool IsMeleeAttacking(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, const CUserCmd* pCmd)
+{
+	if (!pLocal || !pWeapon || !pCmd || pCmd->weaponselect)
+		return false;
+	if (pWeapon->GetSlot() != SLOT_MELEE)
+		return false;
+	return G::CanPrimaryAttack && (pCmd->buttons & IN_ATTACK) && pWeapon->m_flSmackTime() < 0.f;
+}
+
 void CAimbotMelee::PlantAttackTick(CUserCmd* pCmd, float flSimTime)
 {
 	const int iTick = TIME_TO_TICKS(flSimTime) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp());
@@ -3749,7 +3763,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		if (G::Attacking = SDK::IsAttacking(pLocal, pWeapon, pCmd, true))
 			F::Aimbot.m_eRanType = EWeaponType::MELEE;
 		TryArmChargeReach(pLocal, pWeapon, pCmd, tTarget.m_pEntity->entindex());
-		if (G::Attacking == 1)
+		if (G::Attacking == 1 || (pWeapon->GetWeaponID() != TF_WEAPON_KNIFE && IsMeleeAttacking(pLocal, pWeapon, pCmd)))
 		{
 			if (tTarget.m_bBacktrack)
 				PlantAttackTick(pCmd, tTarget.m_pRecord->m_flSimTime);
@@ -3802,7 +3816,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		// the press site traced the pre-aim rig facing - fake frac-1.0 whiffs).
 		// Traces the RESOLVED state: the backtrack record the press rewinds to.
 		// Not gated on IsCapturing: dt has no warp trigger window.
-		if (bPressedSwing && G::Attacking == 1 && pWeapon->GetWeaponID() != TF_WEAPON_KNIFE)
+		if (bPressedSwing && pWeapon->GetWeaponID() != TF_WEAPON_KNIFE && IsMeleeAttacking(pLocal, pWeapon, pCmd))
 		{
 			auto pT = tTarget.m_pEntity;
 			Vec3 vROrg = pT->m_vecOrigin(), vRAbs = pT->GetAbsOrigin();
