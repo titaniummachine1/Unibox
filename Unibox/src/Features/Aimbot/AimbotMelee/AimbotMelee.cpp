@@ -1977,10 +1977,12 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 							bReAimed = true;
 						}
 					}
-					// No abort here: the warp ticks are already spent, so a withheld
-					// press would not be a clean abort (clean = refused at commit,
-					// see the planner dual-pose gate). Press with the best aim we
-					// have; the swing either way is already paid for.
+					// Abort the press when both poses miss: the warp ticks are
+					// already spent (not a clean abort by definition), but firing
+					// would also burn the swing cooldown for a trace that cannot
+					// connect. Withholding strictly wastes less.
+					else
+						bPressVerified = false;
 					g_CombatTelemetry.LogEventNow("AUTOWARP_REVERIFY", std::format(
 						"ent:{} step:{} hit:{} reaim:{} bt:{} rec:{} feet:[{:.1f},{:.1f},{:.1f}]",
 						m_iWarpEnt, m_iWarpStep, bHitNow ? 1 : 0, bReAimed ? 1 : 0, bBacktrack ? 1 : 0,
