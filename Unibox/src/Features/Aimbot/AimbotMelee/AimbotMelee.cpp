@@ -1561,6 +1561,9 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 				if (m_iPressReplayIdx == MeleeTiming::ResolveCommands(pWpn0))
 				{
 					pCmd->tick_count = m_iMeleePlantRecordTick + TIME_TO_TICKS(std::max(F::Backtrack.GetWishLerp(), TICK_INTERVAL)) + 3;
+					g_CombatTelemetry.LogEventNow("PLANT_WRITE", std::format(
+						"{{\"cmd\":{},\"ctc\":{},\"idx\":{},\"rec\":{}}}",
+						pCmd->command_number, pCmd->tick_count, m_iPressReplayIdx, m_iMeleePlantRecordTick));
 					m_iMeleePlantRecordTick = -1;
 				}
 			}
