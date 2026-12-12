@@ -367,7 +367,12 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 
 	// The current command's movement has already been predicted. PrimaryAttack
 	// ends an ordinary shield charge before the subsequent swing-delay ticks.
-	const bool bSwingCancelsCharge = !m_iDoubletapTicks && pWeapon->m_flSmackTime() < 0.f
+	// Server rule (user): ONLY swing initiation cancels charge - the moment
+	// PrimaryAttack runs, EndSpecialAction kills the cond + zeroes meter
+	// (unless the shield carries attack_not_cancel_charge). Decision
+	// forecasts therefore drop BOTH movement (tick-0 / burst-tick cancel)
+	// and range to base at swing initiation; DT potential never defers it.
+	const bool bSwingCancelsCharge = pWeapon->m_flSmackTime() < 0.f
 		&& pLocal->m_iClass() == TF_CLASS_DEMOMAN && pLocal->InCond(TF_COND_SHIELD_CHARGE)
 		&& SwingCancelsShieldCharge(pLocal);
 	if (bSwingCancelsCharge)
@@ -608,9 +613,17 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	// Range honesty mirrors movement honesty (see bCharging above):
 	// 128-range only under the live cond at decision time; armed-charge
 	// terms only while tracking a swing whose inputs were really sent.
+	// 128-range iff cond is alive AT THE SMACK. Decision context: live cond
+	// that SURVIVES swing initiation (shield without the cancel attrib -
+	// ordinary forecasts contain no post-press attack2 re-initiation, and
+	// a manually-charging player's swing-pred press must cancel properly
+	// in plan prediction: movement AND range). Tracking context keeps the
+	// armed terms: those charge inputs were really sent (ChargeReach
+	// exploit = full uncanceled charge + extended range, legally reached
+	// by press -> attack2 edge at meter==100, never by forcing).
 	const bool bChargeRangeArmed = pLocal->m_iClass() == TF_CLASS_DEMOMAN
-		&& (pLocal->InCond(TF_COND_SHIELD_CHARGE)
-			|| (pWeapon->m_flSmackTime() >= 0.f && (bLateChargeIdle || (m_bChargeFired && pLocal->m_flChargeMeter() > 0.f) || (m_eChargeState != ChargeState::Idle && pLocal->m_flChargeMeter() > 0.f))));
+		&& ((pWeapon->m_flSmackTime() < 0.f && pLocal->InCond(TF_COND_SHIELD_CHARGE) && !SwingCancelsShieldCharge(pLocal))
+			|| (pWeapon->m_flSmackTime() >= 0.f && (pLocal->InCond(TF_COND_SHIELD_CHARGE) || bLateChargeIdle || (m_bChargeFired && pLocal->m_flChargeMeter() > 0.f) || (m_eChargeState != ChargeState::Idle && pLocal->m_flChargeMeter() > 0.f))));
 	if (!bSwingCancelsCharge && (!Vars::Aimbot::Melee::ChargeReach.Value
 		|| pLocal->m_iClass() != TF_CLASS_DEMOMAN || !bChargeRangeArmed))
 	{
@@ -3346,6 +3359,10 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		m_mRecordMap.clear(); m_mPaths.clear();
 		m_vEyePos = pLocal->GetShootPos();
 		m_flRange = pWeapon->GetSwingRange();
+		// Same server rule in history: the backdated press initiates the swing
+		// there and cancels any charge active in the held commands.
+		if (pLocal->m_iClass() == TF_CLASS_DEMOMAN && pLocal->InCond(TF_COND_SHIELD_CHARGE) && SwingCancelsShieldCharge(pLocal))
+			m_flRange = SDK::AttribHookValue(0, "is_a_sword", pWeapon) ? 72.f : 48.f;
 		m_iSimulatedTicks = m_iSwingTicks = 0;
 
 		for (auto& tTarget : vTargets)
