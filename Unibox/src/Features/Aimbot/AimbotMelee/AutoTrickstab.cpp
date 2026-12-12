@@ -2879,11 +2879,14 @@ namespace
 						bool bPlaced = false;
 						for (int iTry = 0; iTry < 8 && !bPlaced; ++iTry)
 						{
-							static const float flEngageAngles[] = { 0.f, 15.f, -15.f, 30.f, -30.f, 45.f, -45.f, 60.f, -60.f, 75.f, -75.f, 90.f, -90.f, 105.f, -105.f, 120.f, -120.f, 135.f, -135.f, 150.f, -150.f, 165.f, -165.f, 180.f };
-							// Deterministic difficulty sweep (user sequence): frontal
-							// collision first, growing left/right angles, direct
-							// chase from behind last (lowest closing probability).
-							const float flBaseAng = flEngageAngles[g_iLadderEngageCount % 24];
+							// Honest angle policy (user): uniform random in the FRONT
+							// hemisphere (-90..+90 deg from bot heading), 10% direct
+							// back chase (180 deg, exercises backtrack), plus one
+							// forced back engagement every 12th so at least one
+							// backtrack check always runs in a 12-kill test.
+							const bool bForcedBack = (g_iLadderEngageCount % 12 == 11);
+							const float flBaseAng = (bForcedBack || LadderRand01() < 0.10f)
+								? 180.f : (LadderRand01() * 2.f - 1.f) * 90.f;
 							const float flHeadRad = pCand->m_vecVelocity().Length2D() > 1.f
 								? atan2f(pCand->m_vecVelocity().y, pCand->m_vecVelocity().x)
 								: Math::Deg2Rad(H::Entities.GetEyeAngles(iCandEnt).y);
