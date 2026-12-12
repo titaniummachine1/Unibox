@@ -1391,12 +1391,15 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 						const Vec3 vClosestT = vEyeT.Clamp(pE->m_vecOrigin() + pE->m_vecMins(), pE->m_vecOrigin() + pE->m_vecMaxs());
 						const float flGapNow = vEyeT.DistTo(vClosestT);
 						g_CombatTelemetry.LogEvent("MELEE_TRUTH", std::format(
-							"{{\"ent\":{},\"pred\":{},\"pressTick\":{},\"recTick\":{},\"posed\":[{:.2f},{:.2f},{:.2f}],\"actual\":[{:.2f},{:.2f},{:.2f}],\"err\":{:.2f},\"gapNow\":{:.1f}}}",
+							"{{\"ent\":{},\"pred\":{},\"pressTick\":{},\"recTick\":{},\"posed\":[{:.2f},{:.2f},{:.2f}],\"actual\":[{:.2f},{:.2f},{:.2f}],\"err\":{:.2f},\"gapNow\":{:.1f},\"cond\":{},\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}],\"nowEye\":[{:.1f},{:.1f},{:.1f}]}}",
 							m_iTruthEnt, m_iTruthPred, m_iTruthTick, pBest->m_nTick,
 							m_vTruthPosed.x, m_vTruthPosed.y, m_vTruthPosed.z,
 							pBest->m_vOrigin.x, pBest->m_vOrigin.y, pBest->m_vOrigin.z,
 							(pBest->m_vOrigin - m_vTruthPosed).Length(),
-							flGapNow));
+							flGapNow, m_iTruthCond,
+							m_vTruthForecastEye.x, m_vTruthForecastEye.y, m_vTruthForecastEye.z,
+							m_vTruthPressEye.x, m_vTruthPressEye.y, m_vTruthPressEye.z,
+							pLocal->GetShootPos().x, pLocal->GetShootPos().y, pLocal->GetShootPos().z));
 						m_iTruthTick = -1;
 					}
 				}
@@ -3746,6 +3749,9 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_iTruthAge = 0;
 			m_iTruthPred = iHitPredicted;
 			m_vTruthPosed = tTarget.m_pRecord ? tTarget.m_pRecord->m_vOrigin : tTarget.m_pEntity->m_vecOrigin();
+			m_vTruthForecastEye = m_vEyePos;
+			m_vTruthPressEye = pLocal->GetShootPos();
+			m_iTruthCond = pLocal->InCond(TF_COND_SHIELD_CHARGE) ? 1 : 0;
 		}
 			F::AutoTrickstab.NotePressed();
 			m_flPressRange = m_flRange;

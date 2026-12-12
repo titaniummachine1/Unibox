@@ -101,6 +101,8 @@ public:
 	// MELEE_TRUTH: posed foe at ordinary press vs actual record at smack tick.
 	int m_iTruthEnt = 0, m_iTruthTick = -1, m_iTruthAge = 0, m_iTruthPred = 0;
 	Vec3 m_vTruthPosed = {};
+	Vec3 m_vTruthForecastEye = {}, m_vTruthPressEye = {};
+	int m_iTruthCond = 0;
 	// Single truth for DT armability this tick (forecast cancel timing,
 	// margin exemption and closure guard all read it; mirrors the
 	// press-site arm conditions exactly - never potential alone).
