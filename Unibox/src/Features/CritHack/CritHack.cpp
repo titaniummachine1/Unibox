@@ -929,8 +929,34 @@ bool CCritHack::ShouldForceEffects(CTFPlayer* pLocal)
 	if (!pWeapon || !WeaponCanCrit(pWeapon))
 		return false;
 
-	float flTickBase = TICKS_TO_TIME(pLocal->m_nTickBase());
-	return (Vars::CritHack::ForceCrits.Value || m_bForce) && !m_bCritBanned && m_iAvailableCrits > 0 || pWeapon->m_flCritTime() > flTickBase;
+	const float flTickBase = TICKS_TO_TIME(pLocal->m_nTickBase());
+	if (pWeapon->m_flCritTime() > flTickBase)
+		return true;
+	if (m_bCritBanned || m_iAvailableCrits <= 0)
+		return false;
+	if (Vars::CritHack::ForceCrits.Value || m_bForce)
+		return true;
+
+	// Melee autocrit: GetCritRequest forces the crit seed on any aimbot swing
+	// at an enemy player (AlwaysMeleeCrit), but the effect gate never checked
+	// that path - forced melee crits landed with no crit glow at all. Mirror
+	// the forcing condition as a preview: glow while the NEXT swing will be
+	// forced (aimbot holds an enemy aim target, or manual aim with AutoShoot
+	// off), so red means exactly "this swing crits".
+	if (m_bMelee && Vars::CritHack::AlwaysMeleeCrit.Value)
+	{
+		if (G::AimTarget.m_iEntIndex)
+		{
+			if (auto pEntity = I::ClientEntityList->GetClientEntity(G::AimTarget.m_iEntIndex)->As<CBaseEntity>())
+			{
+				if (pEntity->IsPlayer() && (SDK::FriendlyFire() || pLocal->m_iTeamNum() != pEntity->m_iTeamNum()))
+					return true;
+			}
+		}
+		else if (!Vars::Aimbot::General::AutoShoot.Value && Vars::Aimbot::General::AimType.Value)
+			return true;
+	}
+	return false;
 }
 
 void CCritHack::Event(IGameEvent* pEvent, uint32_t uHash, CTFPlayer* pLocal)
