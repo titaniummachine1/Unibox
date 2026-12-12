@@ -33,7 +33,7 @@ MAKE_HOOK(CPrediction_RunSimulation, S::CPrediction_RunSimulation(), void,
 		vRealPreVel = localPlayer->m_vecVelocity();
 		// The real command's execution inputs, logged at the same point the
 		// planner's engine tick runs, so the two can be diffed field by field.
-		g_CombatTelemetry.LogEvent("REAL_ENGINE_STEP", std::format(
+		g_CombatTelemetry.LogEventNow("REAL_ENGINE_STEP", std::format(
 			"{{\"seq\":{},\"pre\":[{:.3f},{:.3f},{:.3f}],\"preVel\":[{:.2f},{:.2f},{:.2f}],\"maxSpeed\":{:.2f},\"fwd\":{:.2f},\"side\":{:.2f},\"yaw\":{:.2f},\"pitch\":{:.3f},\"btn\":{},\"flags\":{},\"groundEnt\":{},\"friction\":{:.4f},\"tickBase\":{},\"curTime\":{:.4f},\"frameTime\":{:.5f},\"ducked\":{}}}",
 			current_command,
 			vRealPre.x, vRealPre.y, vRealPre.z,
@@ -49,7 +49,7 @@ MAKE_HOOK(CPrediction_RunSimulation, S::CPrediction_RunSimulation(), void,
 	}
 	if (bTel)
 	{
-		g_CombatTelemetry.LogEvent("REAL_ENGINE_POST", std::format(
+		g_CombatTelemetry.LogEventNow("REAL_ENGINE_POST", std::format(
 			"{{\"seq\":{},\"post\":[{:.3f},{:.3f},{:.3f}],\"postVel\":[{:.2f},{:.2f},{:.2f}]}}",
 			current_command,
 			localPlayer->m_vecOrigin().x, localPlayer->m_vecOrigin().y, localPlayer->m_vecOrigin().z,

@@ -193,7 +193,7 @@ void CCreateMove::Run(int nSequenceNum, float flInputSampleFrametime)
 		// post-move and therefore one tick of travel away from path[iStep].
 		const Vec3 vPreMove = pLocal->m_vecOrigin();
 		const Vec3 vPreVel = pLocal->m_vecVelocity();
-		g_CombatTelemetry.LogEvent("CREATEMOVE_PREMOVE", std::format(
+		g_CombatTelemetry.LogEventNow("CREATEMOVE_PREMOVE", std::format(
 			"{{\"seq\":{},\"cmd\":{},\"origin\":[{:.2f},{:.2f},{:.2f}],\"vel\":[{:.2f},{:.2f},{:.2f}],\"fwd\":{:.2f},\"side\":{:.2f},\"btn\":{},\"yaw\":{:.2f}}}",
 			I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1,
 			pCmd->command_number, vPreMove.x, vPreMove.y, vPreMove.z,
