@@ -647,18 +647,39 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 				// Engine-step charge ticks too (cond forced per tick, restored
 				// after): same shared ChargeMove the server runs, not the
 				// custom MoveSim charge approximation.
-				const int iCondSave = tMoveStorage.m_bCharging ? pLocal->m_nPlayerCond() : 0;
-				const int iBitsSave = tMoveStorage.m_bCharging ? pLocal->_condition_bits() : 0;
-				if (tMoveStorage.m_bCharging)
+				// After swing-initiation cancel (storage no longer charging)
+				// the entity cond must be CLEARED for the step: SetupMove
+				// derives maxspeed from cond (charge 825 vs post-cancel
+				// 238, tf_player_shared.cpp:10422) and the forecast raced
+				// ahead at charge wish-speed (ent4 airborne: forecast avg
+				// 483 hu/s vs live 220; packet replay proven bit-identical).
+				const bool bWantCharge = tMoveStorage.m_bCharging;
+				const bool bLiveCharge = pLocal->InCond(TF_COND_SHIELD_CHARGE);
+				const bool bCondPose = bWantCharge != bLiveCharge;
+				const int iCondSave = bCondPose ? pLocal->m_nPlayerCond() : 0;
+				const int iBitsSave = bCondPose ? pLocal->_condition_bits() : 0;
+				const float flMaxSave = bCondPose && !bWantCharge ? pLocal->m_flMaxspeed() : 0.f;
+				if (bCondPose)
 				{
-					pLocal->m_nPlayerCond() |= (1 << TF_COND_SHIELD_CHARGE);
-					pLocal->_condition_bits() |= (1 << TF_COND_SHIELD_CHARGE);
+					if (bWantCharge)
+					{
+						pLocal->m_nPlayerCond() |= (1 << TF_COND_SHIELD_CHARGE);
+						pLocal->_condition_bits() |= (1 << TF_COND_SHIELD_CHARGE);
+					}
+					else
+					{
+						pLocal->m_nPlayerCond() &= ~(1 << TF_COND_SHIELD_CHARGE);
+						pLocal->_condition_bits() &= ~(1 << TF_COND_SHIELD_CHARGE);
+						pLocal->m_flMaxspeed() = tMoveStorage.m_MoveData.m_flMaxSpeed;
+					}
 				}
 				MeleeEngineStep(pLocal, tMoveStorage, iSwingPredSeq, i, false);
-				if (tMoveStorage.m_bCharging)
+				if (bCondPose)
 				{
 					pLocal->m_nPlayerCond() = iCondSave;
 					pLocal->_condition_bits() = iBitsSave;
+					if (!bWantCharge)
+						pLocal->m_flMaxspeed() = flMaxSave;
 				}
 			}
 			else
