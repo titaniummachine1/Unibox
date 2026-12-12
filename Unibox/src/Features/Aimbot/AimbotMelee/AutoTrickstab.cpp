@@ -2680,6 +2680,12 @@ namespace
 		// wasted = no warp ticks spent and no cooldown started. A warp commit
 		// spends warp ticks from its first tick, so commit start opens the
 		// window; planner-refused plans (clean aborts) never reach here.
+		// ZERO-CORRECTION RULE (intended behavior): the swing that opens a
+		// window must deal damage itself, first shot. A whiff followed by a
+		// correcting hit is a FAIL, not a pass. Windows close 0.6 s after
+		// the edge (commit->smack <=0.33 s + HP visibility; earliest
+		// correction damage is ~1.0 s out: next-swing cooldown + smack), so
+		// correction damage can never credit the first window.
 		// First tick only primes prev-edge state: a swing already in flight at
 		// load (pressed under the pre-rig config) is not this run's swing.
 		if (!g_bLadderPrimed)
@@ -2687,7 +2693,7 @@ namespace
 		else if (!bSettling && ((bSmack && !g_bLadderPrevSmack) || (bDT && !g_bLadderPrevDT) || (bWarp && !g_bLadderPrevWarp)))
 		{
 			LadderSwing_t tSwing;
-			tSwing.flDeadline = flNow + 1.5f;
+			tSwing.flDeadline = flNow + 0.6f; // zero-correction window (see above)
 			// Baseline is the PREVIOUS tick snapshot: edge detection lags the
 			// press by a tick, and a DT-instant kill is already applied by
 			// capture time — snapshotting current state would show the target
@@ -2741,7 +2747,7 @@ namespace
 					const float flD = (tSn.vPos - pLocal->m_vecOrigin()).Length();
 					if (flSnapNear < 0.f || flD < flSnapNear) { flSnapNear = flD; iSnapNearEnt = tSn.iEnt; }
 				}
-				const std::string sWhy = std::format("swing miss via {} ent:{} snapAlive:{} snapNearEnt:{} snapNear:{:.0f} (no damage within 1.5s)", tSwing.sSrc, tSwing.iEnt, iSnapAlive, iSnapNearEnt, flSnapNear);
+				const std::string sWhy = std::format("swing miss via {} ent:{} snapAlive:{} snapNearEnt:{} snapNear:{:.0f} (no damage within 0.6s of its own smack - first-shot miss, zero corrections allowed)", tSwing.sSrc, tSwing.iEnt, iSnapAlive, iSnapNearEnt, flSnapNear);
 				TrickstabTestLadderFinish(pLocal, false, sWhy.c_str());
 				return;
 			}
