@@ -1286,13 +1286,30 @@ static bool MeleeStepToward(CTFPlayer* pLocal, CTFPlayer* pTarget, float flSimTu
 	vMoves.push_back({ cosf(flRadians) * tS.m_MoveData.m_flForwardMove,
 		sinf(flRadians) * tS.m_MoveData.m_flForwardMove, 0.f });
 	vYaws.push_back(flYaw);
-	// Walk ticks run the game's own movement (SetupMove -> ProcessMovement ->
-	// FinishMove) so airborne/accel/friction match the server exactly; charge
-	// ticks keep the custom charge model until an engine charge press is
-	// verified against the server's charge movement.
+	// All ticks run the game's own movement (SetupMove -> ProcessMovement ->
+	// FinishMove) so airborne/accel/friction match the server exactly.
+	// Charge ticks force TF_COND_SHIELD_CHARGE for the tick: client
+	// ChargeMove is the same shared code the server runs (forced 750
+	// forward along view yaw), so charge arrival is server-identical.
+	// Yaw was already capped to the server charge cap above. The cond is
+	// restored after every step so forcing can never leak into real state.
 	bool bOk = true;
-	if (bEngine && !bCharge)
+	if (bEngine)
+	{
+		const int iCondSave = bCharge ? pLocal->m_nPlayerCond() : 0;
+		const int iBitsSave = bCharge ? pLocal->_condition_bits() : 0;
+		if (bCharge)
+		{
+			pLocal->m_nPlayerCond() |= (1 << TF_COND_SHIELD_CHARGE);
+			pLocal->_condition_bits() |= (1 << TF_COND_SHIELD_CHARGE);
+		}
 		bOk = MeleeEngineStep(pLocal, tS, iSequence, iStep, false);
+		if (bCharge)
+		{
+			pLocal->m_nPlayerCond() = iCondSave;
+			pLocal->_condition_bits() = iBitsSave;
+		}
+	}
 	else
 		F::MoveSim.RunTick(tS);
 	vPath.push_back(tS.m_MoveData.m_vecAbsOrigin);
