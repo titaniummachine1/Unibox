@@ -149,6 +149,7 @@ public:
 	bool m_bCachedForceEffects = false;
 
 	float GetCritDamage() { return m_iCritDamage; }
+	int GetAvailableCrits() const { return m_iAvailableCrits; }
 	float GetRangedDamage() { return m_iRangedDamage; }
 };
 

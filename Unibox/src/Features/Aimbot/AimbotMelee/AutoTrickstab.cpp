@@ -2708,7 +2708,7 @@ namespace
 			// dead and make the killing swing unresolvable (false miss).
 			tSwing.vSnap = vPrevSnap.empty() ? vCur : vPrevSnap;
 			tSwing.sSrc = (bSmack && !g_bLadderPrevSmack) ? "smack" : ((bDT && !g_bLadderPrevDT) ? "dt" : "warp");
-			tSwing.iCritsAtEdge = F::CritHack.m_iAvailableCrits;
+			tSwing.iCritsAtEdge = F::CritHack.GetAvailableCrits();
 			// Target-only credit: warp windows use the planner's ent.
 			tSwing.iEnt = (tSwing.sSrc == "warp") ? F::AimbotMelee.GetWarpEnt() : -1;
 			if (tSwing.iEnt <= 0)
