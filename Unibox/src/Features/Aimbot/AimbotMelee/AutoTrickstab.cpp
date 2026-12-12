@@ -2891,7 +2891,7 @@ namespace
 								? atan2f(pCand->m_vecVelocity().y, pCand->m_vecVelocity().x)
 								: Math::Deg2Rad(H::Entities.GetEyeAngles(iCandEnt).y);
 							const float flRad = flHeadRad + Math::Deg2Rad(flBaseAng + static_cast<float>(iTry) * 45.f);
-							Vec3 vDest = { vBot.x + cosf(flRad) * (flReach + 100.f), vBot.y + sinf(flRad) * (flReach + 100.f), vBot.z + 2.f };
+							Vec3 vDest = { vBot.x + cosf(flRad) * (flReach + 250.f), vBot.y + sinf(flRad) * (flReach + 250.f), vBot.z + 2.f };
 							CTraceFilterWorldAndPropsOnly tFl(pLocal);
 							CGameTrace tGround = {};
 							SDK::Trace(vDest + Vec3{ 0.f, 0.f, 128.f }, vDest - Vec3{ 0.f, 0.f, 512.f }, MASK_PLAYERSOLID, &tFl, &tGround);

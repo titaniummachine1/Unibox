@@ -3165,16 +3165,6 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		return;
 	}
 
-	// AutoWarp is the top of the melee hierarchy: it plans first, every tick, and a
-	// verified commit owns the tick outright (bypassing RC and swing prediction).
-	// Only when no plan validates - bank too small to shift the rest, target out of
-	// every plan's reach - do the consumers below get the tick: RC's primer/stamp
-	// when armed, otherwise swing prediction for the first ticks until banked
-	// ticks can shift the remainder. Planning used to run after the ordinary loop,
-	// where swing prediction's press always starved it.
-	if (RunAutoWarp(pLocal, pWeapon, pCmd, vTargets))
-		return;
-
 	// ── Reverse causality primer ────────────────────────────────────────────────
 	// Open the window on exactly the tick whose windup ends when the swing trace first
 	// connects - not when the target is merely near, and not permanently. The ring
@@ -3203,7 +3193,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				if (tTarget.m_iTargetType != TargetEnum::Player)
 					continue;
 				int iContact = -1;
-				if (!MeleeContactInEngine(pLocal, pWeapon, tTarget.m_pEntity, iDepth, &iContact))
+				if (!MeleeContactInEngine(pLocal, pWeapon, tTarget.m_pEntity, iDepth + iLead, &iContact)) // anticipatory: open early enough for the fill to complete before contact
 					continue;
 				// Optimistic bound: even flat-out from this instant, the earliest
 				// possible contact must still leave a full windup of fill ahead
@@ -3326,6 +3316,18 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			return;
 		}
 	}
+
+	// Economy order (user): RC stamp first (free - saves ~13 bank ticks vs
+	// warp/DT windup spend, AutoWarp+ChargeReach alike); AutoWarp plans next
+	// and a verified commit owns the tick outright (bypassing swing prediction). It plans first among BANK-SPENDING tiers, every tick, and a
+	// verified commit owns the tick outright (bypassing RC and swing prediction).
+	// Only when no plan validates - bank too small to shift the rest, target out of
+	// every plan's reach - do the consumers below get the tick: RC's primer/stamp
+	// when armed, otherwise swing prediction for the first ticks until banked
+	// ticks can shift the remainder. Planning used to run after the ordinary loop,
+	// where swing prediction's press always starved it.
+	if (RunAutoWarp(pLocal, pWeapon, pCmd, vTargets))
+		return;
 
 	UpdateInfo(pLocal, pWeapon, pCmd, vTargets);
 	bool bHitAny = false;
@@ -3503,6 +3505,12 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			const int iBank = F::Ticks.m_iShiftedTicks;
 			if (iBank > 0 && pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack
 				&& !IsChargeBusy() && !F::Ticks.m_bDoubletap && Vars::Doubletap::Doubletap.Value
+				// Economy (user): charge initiation beats DT when legally possible
+				// (meter==100 + shield + not already charging); DT is the fallback
+				// for when charge cannot initiate the swing this tick.
+				&& !(Vars::Aimbot::Melee::ChargeReach.Value && pLocal->m_iClass() == TF_CLASS_DEMOMAN
+					&& pLocal->m_flChargeMeter() >= 100.f && pLocal->m_bShieldEquipped()
+					&& !pLocal->InCond(TF_COND_SHIELD_CHARGE))
 				&& !F::Ticks.m_bWarp && !F::AutoRocketJump.IsRunning())
 			{
 				F::Ticks.m_bDoubletap = true;
