@@ -3269,6 +3269,23 @@ static bool MeleeContactInEngine(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBas
 	if (!tGuard.bOn)
 		return MeleeContactIn(pLocal, pWeapon, pTarget, iTicks, pContact);
 
+	// Anchor to seed-end state (server truth from snapshot replay): planning
+	// captures carry phantom charge velocity (contacts of 7-10 ticks at
+	// 290hu gaps = ~1600hu/s closure fiction), which starves the primer
+	// (earliest gate) and yield (contact>=lead) - windows open at phantom
+	// contacts and release unstamped. Last tick's seed end is 1 tick stale,
+	// well within forecast tolerance. Perfect-seek stepping below unchanged.
+	{
+		Vec3 vAnchOrg{}, vAnchVel{};
+		if (F::AimbotMelee.GetForecastStart(vAnchOrg, vAnchVel, 2, iSequence))
+		{
+			tS.m_MoveData.m_vecAbsOrigin = vAnchOrg;
+			tS.m_MoveData.m_vecVelocity = vAnchVel;
+			tS.m_MoveData.m_flMaxSpeed = tS.m_MoveData.m_flClientMaxSpeed = pLocal->CalculateMaxSpeed();
+			tS.m_bCharging = pLocal->InCond(TF_COND_SHIELD_CHARGE);
+		}
+	}
+
 	const Vec3 vEyeOff = pLocal->m_vecViewOffset();
 	int iContact = -1;
 	for (int k = 0; k <= iTicks; ++k)

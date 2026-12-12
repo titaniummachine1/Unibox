@@ -112,6 +112,16 @@ private:
 
 public:
 	void Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd);
+	// Seed-end forecast start (server-truth replayed state) for contact
+	// forecasts: planning captures can carry phantom charge velocity.
+	bool GetForecastStart(Vec3& vOrigin, Vec3& vVel, int iMaxAgeSeq, int iSeq) const
+	{
+		if (m_iForecastSeq < 0 || iSeq - m_iForecastSeq > iMaxAgeSeq)
+			return false;
+		vOrigin = m_vForecastStartOrigin;
+		vVel = m_vForecastStartVel;
+		return true;
+	}
 	// Public pass-through so the file-local warp planner (PlanMeleeWarp) can run
 	// the same verified swing solve without being a member.
 	bool SolveWarpAimPub(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pWeapon, const Vec3& vEye, float flRangeOverride = -1.f)
