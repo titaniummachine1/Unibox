@@ -3761,7 +3761,20 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 					continue;
 				int iContact = -1;
 				if (!MeleeContactInEngine(pLocal, pWeapon, tTarget.m_pEntity, iDepth + iLead, &iContact)) // anticipatory: open early enough for the fill to complete before contact
+				{
+					static int s_iPrimeRejectTick = -1000;
+					if (I::GlobalVars->tickcount - s_iPrimeRejectTick >= 8)
+					{
+						s_iPrimeRejectTick = I::GlobalVars->tickcount;
+						g_CombatTelemetry.LogEvent("MELEE_PRIMER_REJECT", std::format(
+							"{{\"why\":\"nocontact\",\"tick\":{},\"gap\":{:.1f},\"choked\":{},\"canPri\":{}}}",
+							I::GlobalVars->tickcount,
+							pLocal->GetShootPos().DistTo(tTarget.m_pEntity->m_vecOrigin()),
+							I::ClientState ? I::ClientState->chokedcommands : -1,
+							G::CanPrimaryAttack ? 1 : 0));
+					}
 					continue;
+				}
 				// Optimistic bound (PASS-era gate, restored): even flat-out from
 				// this instant, the earliest possible contact must still leave
 				// a full windup of fill ahead of it - otherwise the backdated
@@ -3771,7 +3784,18 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				// contact-27 openings fill and release before the foe is ever
 				// within stamp range.)
 				if (const int iEarliest = MeleeEarliestContact(pLocal, pWeapon, tTarget.m_pEntity, iDepth); iEarliest < iLead)
+				{
+					static int s_iPrimeRejectTick2 = -1000;
+					if (I::GlobalVars->tickcount - s_iPrimeRejectTick2 >= 8)
+					{
+						s_iPrimeRejectTick2 = I::GlobalVars->tickcount;
+						g_CombatTelemetry.LogEvent("MELEE_PRIMER_REJECT", std::format(
+							"{{\"why\":\"earliest\",\"tick\":{},\"earliest\":{},\"lead\":{},\"contact\":{},\"gap\":{:.1f}}}",
+							I::GlobalVars->tickcount, iEarliest, iLead, iContact,
+							pLocal->GetShootPos().DistTo(tTarget.m_pEntity->m_vecOrigin())));
+					}
 					continue;
+				}
 				// Contact forecast inside the horizon: tell Ticks to stop
 				// recharge-choking so the stream is clean for PrimeMeleeHold
 				// (and so charge tracking sees a stable choke count).
@@ -3787,6 +3811,20 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 						"{{\"ent\":{},\"lead\":{},\"depth\":{},\"gap\":{:.1f},\"contact\":{}}}",
 						tTarget.m_pEntity->entindex(), iLead, iDepth,
 						pLocal->GetShootPos().DistTo(tTarget.m_pEntity->m_vecOrigin()), iContact));
+				else
+				{
+					static int s_iPrimeRejectTick3 = -1000;
+					if (I::GlobalVars->tickcount - s_iPrimeRejectTick3 >= 8)
+					{
+						s_iPrimeRejectTick3 = I::GlobalVars->tickcount;
+						g_CombatTelemetry.LogEvent("MELEE_PRIMER_REJECT", std::format(
+							"{{\"why\":\"prime\",\"tick\":{},\"contact\":{},\"choked\":{},\"smack\":{:.3f},\"nextPri\":{:.3f},\"canPri\":{}}}",
+							I::GlobalVars->tickcount, iContact,
+							I::ClientState ? I::ClientState->chokedcommands : -1,
+							pWeapon->m_flSmackTime(), pWeapon->m_flNextPrimaryAttack(),
+							G::CanPrimaryAttack ? 1 : 0));
+					}
+				}
 				break;
 			}
 		}
