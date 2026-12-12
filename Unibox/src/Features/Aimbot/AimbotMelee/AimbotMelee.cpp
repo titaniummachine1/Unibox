@@ -433,7 +433,14 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	m_bShouldSwing = m_iDoubletapTicks <= m_iSwingTicks || Vars::Doubletap::AntiWarp.Value && pLocal->m_hGroundEntity();
 	m_bSimulatedLocal = false;
 
-	if ((!Vars::Aimbot::Melee::SwingPrediction.Value || !m_iSimulatedTicks) && !m_iDoubletapTicks || !G::CanPrimaryAttack || (pWeapon->m_flSmackTime() > 0.f && !bChargeTrackingSwing))
+	// Forecast freshness (ent15 warp): the forecast packets ARE the execution
+	// plan (packet-verbatim), so a press must never execute a stale plan.
+	// The old first clause skipped the forecast when swing-prediction was
+	// off and dtTicks==0 (warp-owned ticks) - press then replayed packets
+	// from 3 ticks earlier, a systematic ~34hu start offset at charge speed.
+	// Forecast now runs whenever a press is possible this tick; mid-swing
+	// (smackTime>0) still only tracks for charge-reach.
+	if (!G::CanPrimaryAttack || (pWeapon->m_flSmackTime() > 0.f && !bChargeTrackingSwing))
 	{
 		m_iSimulatedTicks = m_iSwingTicks = 0;
 		m_bWillArmDT = false; // no fresh press this tick: stale arm truth must not validate
@@ -695,6 +702,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 
 	m_vForecastStartOrigin = mMoveStorage[pLocal->entindex()].m_MoveData.m_vecAbsOrigin;
 	m_vForecastStartVel = mMoveStorage[pLocal->entindex()].m_MoveData.m_vecVelocity;
+	m_iForecastSeq = iSwingPredSeq;
 	m_vForecastPackets.clear();
 	m_vForecastPath.clear();
 	int iMax = std::max({ m_iSimulatedTicks, m_iDoubletapTicks, MeleeTiming::ResolveCommands(pWeapon) + 1 }), iTicks = iMax; bool bSwung = false;
@@ -4193,7 +4201,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_vTruthPressVel = pLocal->m_vecVelocity();
 			m_iTruthCond = pLocal->InCond(TF_COND_SHIELD_CHARGE) ? 1 : 0;
 			g_CombatTelemetry.LogEventNow("MELEE_TRUTH_CAPTURE", std::format(
-				"{{\"ent\":{},\"tick\":{},\"pred\":{},\"cond\":{},\"bank\":{},\"willArm\":{},\"guard\":{},\"recTick\":{},\"posed\":[{:.1f},{:.1f},{:.1f}],\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}],\"gLerp\":{},\"sLerp\":{},\"vFrac\":{:.3f},\"vDist\":{:.1f},\"pVel\":[{:.1f},{:.1f},{:.1f}],\"sOrg\":[{:.1f},{:.1f},{:.1f}],\"sVel\":[{:.1f},{:.1f},{:.1f}],\"duck\":{},\"duckT\":{:.3f},\"duckJ\":{:.3f},\"voZ\":{:.1f},\"netOrg\":[{:.1f},{:.1f},{:.1f}]}}",
+				"{{\"ent\":{},\"tick\":{},\"pred\":{},\"cond\":{},\"bank\":{},\"willArm\":{},\"guard\":{},\"recTick\":{},\"posed\":[{:.1f},{:.1f},{:.1f}],\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}],\"gLerp\":{},\"sLerp\":{},\"vFrac\":{:.3f},\"vDist\":{:.1f},\"pVel\":[{:.1f},{:.1f},{:.1f}],\"sOrg\":[{:.1f},{:.1f},{:.1f}],\"sVel\":[{:.1f},{:.1f},{:.1f}],\"duck\":{},\"duckT\":{:.3f},\"duckJ\":{:.3f},\"voZ\":{:.1f},\"netOrg\":[{:.1f},{:.1f},{:.1f}],\"fcAge\":{}}}",
 				m_iTruthEnt, m_iTruthTick, m_iTruthPred, m_iTruthCond,
 				F::Ticks.m_iShiftedTicks, m_bWillArmDT ? 1 : 0, m_iDTGuardFoeOff,
 				(tTarget.m_pRecord ? tTarget.m_pRecord->m_nTick : -1),
@@ -4205,7 +4213,8 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				m_vForecastStartOrigin.x, m_vForecastStartOrigin.y, m_vForecastStartOrigin.z,
 				m_vForecastStartVel.x, m_vForecastStartVel.y, m_vForecastStartVel.z,
 				pLocal->IsDucking() ? 1 : 0, pLocal->m_flDucktime(), pLocal->m_flDuckJumpTime(), pLocal->m_vecViewOffset().z,
-				GetLastNetworkedOrigin(pLocal).x, GetLastNetworkedOrigin(pLocal).y, GetLastNetworkedOrigin(pLocal).z));
+				GetLastNetworkedOrigin(pLocal).x, GetLastNetworkedOrigin(pLocal).y, GetLastNetworkedOrigin(pLocal).z,
+				pCmd->command_number - m_iForecastSeq));
 			{
 				std::string szPath;
 				for (const auto& vPth : m_vForecastPath)
