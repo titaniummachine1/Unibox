@@ -4101,7 +4101,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				for (const auto& vPth : m_vForecastPath)
 					szPath += std::format("{:.1f},{:.1f},{:.1f};", vPth.x, vPth.y, vPth.z);
 				g_CombatTelemetry.LogEventNow("FORECAST_PATH", std::format(
-					"{{\"ent\":{},\"rix\":{},\"pts\":\"{}\"}}", m_iTruthEnt, m_iForecastResolveIdx, szPath));
+					"{{\"ent\":{},\"rix\":{},\"pts\":\"{}\",\"eOrg\":[{:.1f},{:.1f},{:.1f}]}}", m_iTruthEnt, m_iForecastResolveIdx, szPath, pLocal->m_vecOrigin().x, pLocal->m_vecOrigin().y, pLocal->m_vecOrigin().z));
 			}
 			m_bTruthEyeCaptured = 0;
 		}
