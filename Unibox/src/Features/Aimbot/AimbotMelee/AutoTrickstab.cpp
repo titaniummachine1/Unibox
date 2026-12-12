@@ -353,8 +353,6 @@ static bool s_bEngineStepDucked = false, s_bEngineStepDucking = false;
 static float s_flEngineStepDucktime = 0.f, s_flEngineStepDuckJumpTime = 0.f, s_flEngineStepDuckTimer = 0.f;
 static int s_iEngineStepAirDucked = 0;
 static Vec3 s_vEngineStepViewOff = {};
-static float s_flEngineStepSurfaceFriction = 1.f;
-static int s_iEngineStepGroundEnt = -1, s_iEngineStepGroundSerial = 0;
 
 // Server snapshot (filled by CPrediction_RunSimulation at the first
 // replayed command of each prediction pass). Forecast init restores this
@@ -481,9 +479,6 @@ bool MeleeEngineBegin(CTFPlayer* pLocal, int iSequence)
 	s_flEngineStepDuckTimer = pLocal->m_flDuckTimer();
 	s_iEngineStepAirDucked = pLocal->m_nAirDucked();
 	s_vEngineStepViewOff = pLocal->m_vecViewOffset();
-	s_flEngineStepSurfaceFriction = pLocal->m_surfaceFriction();
-	s_iEngineStepGroundEnt = pLocal->m_hGroundEntity().Get() ? pLocal->m_hGroundEntity().Get()->entindex() : -1;
-	s_iEngineStepGroundSerial = pLocal->m_hGroundEntity().GetSerialNumber();
 	s_vEngineStepOrg = pLocal->m_vecOrigin();
 	s_vEngineStepAbsOrg = pLocal->GetAbsOrigin();
 	s_vEngineStepVel = pLocal->m_vecVelocity();
@@ -535,11 +530,6 @@ void MeleeEngineEnd(CTFPlayer* pLocal)
 	pLocal->m_flDuckTimer() = s_flEngineStepDuckTimer;
 	pLocal->m_nAirDucked() = s_iEngineStepAirDucked;
 	pLocal->m_vecViewOffset() = s_vEngineStepViewOff;
-	pLocal->m_surfaceFriction() = s_flEngineStepSurfaceFriction;
-	if (s_iEngineStepGroundEnt >= 0)
-		pLocal->m_hGroundEntity().Init(s_iEngineStepGroundEnt, s_iEngineStepGroundSerial);
-	else
-		pLocal->m_hGroundEntity().Term();
 }
 
 // One tick of the walk: load the planned state, run the game's movement, read the
