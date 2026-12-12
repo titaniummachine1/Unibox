@@ -19,8 +19,6 @@ private:
 	void GetHitboxInfo(HitscanHitbox_t& tHitbox, CBaseEntity* pTarget, matrix3x4* aBones = nullptr, const matrix3x4** pTransform = nullptr, Vec3* pMins = nullptr, Vec3* pMaxs = nullptr);
 	float GetMultipointScale(CBaseEntity* pTarget, CTFWeaponBase* pWeapon, int nHitbox);
 	int CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pWeapon, const CUserCmd* pCmd, const Vec3* pEyePos = nullptr);
-	bool FindTargetFrom(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, const CUserCmd* pCmd, const Vec3& vEyePos, Target_t& tTarget);
-
 	bool Aim(const Vec3& vCurAngle, Vec3 vToAngle, Vec3& vOut, int iMethod = Vars::Aimbot::General::AimType.Value);
 	void Aim(CUserCmd* pCmd, Vec3& vAngles, int iMethod = Vars::Aimbot::General::AimType.Value);
 	bool ShouldFire(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd, const Target_t& tTarget);
@@ -36,6 +34,8 @@ public:
 	void Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd);
 
 	void BacktrackToCrosshair(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd);
+
+	bool FindTargetFrom(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, const CUserCmd* pCmd, const Vec3& vEyePos, Target_t& tTarget);
 };
 
 ADD_FEATURE(CAimbotHitscan, AimbotHitscan);
