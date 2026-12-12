@@ -3805,7 +3805,11 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_vTruthPressEye = pLocal->GetShootPos();
 			m_iTruthCond = pLocal->InCond(TF_COND_SHIELD_CHARGE) ? 1 : 0;
 			g_CombatTelemetry.LogEvent("MELEE_TRUTH_CAPTURE", std::format(
-				"{{\"ent\":{},\"tick\":{},\"pred\":{},\"cond\":{}}}", m_iTruthEnt, m_iTruthTick, m_iTruthPred, m_iTruthCond));
+				"{{\"ent\":{},\"tick\":{},\"pred\":{},\"cond\":{},\"posed\":[{:.1f},{:.1f},{:.1f}],\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}]}}",
+				m_iTruthEnt, m_iTruthTick, m_iTruthPred, m_iTruthCond,
+				m_vTruthPosed.x, m_vTruthPosed.y, m_vTruthPosed.z,
+				m_vTruthForecastEye.x, m_vTruthForecastEye.y, m_vTruthForecastEye.z,
+				m_vTruthPressEye.x, m_vTruthPressEye.y, m_vTruthPressEye.z));
 			m_bTruthEyeCaptured = 0;
 		}
 			F::AutoTrickstab.NotePressed();
@@ -4033,12 +4037,6 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 	// No record search (track lifecycle/unload timing starved the old emit):
 	// pred presses compare against resolve pose ~= live origin at smack;
 	// planted presses compare against the record the server rewinds to.
-	{
-		static int s_iRunAlive = 0;
-		if ((++s_iRunAlive % 25) == 0)
-			g_CombatTelemetry.LogEvent("RUN_ALIVE", std::format(
-				"{{\"tc\":{},\"truthTick\":{},\"age\":{},\"smack\":{:.2f},\"loc\":{},\"wep\":{}}}", I::GlobalVars->tickcount, m_iTruthTick, m_iTruthAge, pWeapon ? pWeapon->m_flSmackTime() : -99.f, pLocal ? 1 : 0, pWeapon ? 1 : 0));
-	}
 	if (m_iTruthTick >= 0 && pLocal && pWeapon)
 	{
 		if (++m_iTruthAge > 250)
