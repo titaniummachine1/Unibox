@@ -99,10 +99,8 @@ MAKE_HOOK(CHLClient_FrameStageNotify, U::Memory.GetVirtual(I::Client, 35), void,
 		// Server snapshot capture for forecast init: engine original above
 		// applied snapshot netvars (entity == server state at last ack);
 		// prediction replay has not run yet this frame.
-		// BISECT STEP 8: capture disabled to test plain foundation; restore
-		// the call when reintroducing snapshot seed for warp.
-		// if (auto pLocalCap = H::Entities.GetLocal(); pLocalCap && pLocalCap->IsPlayer())
-		// 	MeleeCaptureServerSnapshot(pLocalCap->As<CTFPlayer>());
+		if (auto pLocalCap = H::Entities.GetLocal(); pLocalCap && pLocalCap->IsPlayer())
+			MeleeCaptureServerSnapshot(pLocalCap->As<CTFPlayer>());
 		{ PROJ_ZONE(EntityStore); H::Entities.Store(); }
 		{ PERF_SCOPE("WorldTracker.Update"); F::WorldTracker.OnNetUpdateEnd(); }
 		{ PROJ_ZONE(PlayerStore); F::PlayerUtils.Store(); }
