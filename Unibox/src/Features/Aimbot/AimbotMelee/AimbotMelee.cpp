@@ -1355,6 +1355,7 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 		// tick of the swing window - rig steering / user keys must not
 		// rewrite the path the press was proven on. Same world-wishdir
 		// projection warp plans use; highest movement priority.
+		pCmd->viewangles.y = m_flPressReplayYaw;
 		PlantWarpRecorded(pCmd, m_vPressReplayMove);
 		--m_iPressReplayTicks;
 	}
@@ -3680,6 +3681,21 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			}
 		}
 
+		// Charge-bend bound (pred records while charging): forecast charge
+		// travel assumes constant storage yaw; executed charge follows cmd
+		// yaw per tick. Bend error ~ travel*sin(aim-vs-steering delta) must
+		// fit the margin slack, else hold clean (ent14: pred press at
+		// hitGap 205 whiffed on exactly this divergence).
+		if (iHitPredicted && !bClosureHold && pLocal->InCond(TF_COND_SHIELD_CHARGE))
+		{
+			const float flGapNow = MeleeClosestGap(pLocal, tTarget.m_pEntity);
+			const float flDeltaYaw = std::abs(Math::DeltaAngle(tTarget.m_vAngleTo.y, pCmd->viewangles.y));
+			const float flTravel = std::max(flGapNow - m_flRange, 0.f);
+			const float flBendErr = flTravel * sinf(Math::Deg2Rad(flDeltaYaw));
+			if (flBendErr > m_flRange * 0.4f)
+				bClosureHold = true;
+		}
+
 		// Tiered fallback: the RC stamp already had first refusal this tick
 		// (its block returns on a successful stamp). If it did not fire -
 		// window still filling, buffer gate refused (incl. the backdated
@@ -3720,6 +3736,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_vPressReplayMove = { pCmd->forwardmove * flCR + pCmd->sidemove * flSR,
 				pCmd->forwardmove * flSR - pCmd->sidemove * flCR, 0.f };
 			m_iPressReplayTicks = MeleeTiming::ResolveCommands(pWeapon);
+			m_flPressReplayYaw = tTarget.m_vAngleTo.y;
 			// Truth capture HERE: the G::Attacking==1 block below never runs on
 			// demo press ticks (IsAttacking for melee = smack-tick equality).
 			m_iTruthEnt = tTarget.m_pEntity->entindex();

@@ -3179,13 +3179,15 @@ namespace
 					const bool bBottle = (iDef == Demoman_t_Bottle || iDef == Demoman_t_BottleR);
 					const bool bShield = pLocal->m_bShieldEquipped();
 					int iShieldDef = -1;
+					bool bShieldCancels = true; // no shield found: server rule applies (cancel on swing)
 					{
 						auto& vWearables = pLocal->m_hMyWearables();
 						for (int i = 0; i < vWearables.Count(); ++i)
 						{
 							auto pW = vWearables[i].Get();
 							if (pW && pW->GetClassID() == ETFClassID::CTFWearableDemoShield)
-								iShieldDef = pW->m_iItemDefinitionIndex();
+								iShieldDef = pW->m_iItemDefinitionIndex(),
+								bShieldCancels = SDK::AttribHookValue(0.f, "attack_not_cancel_charge", pW) <= 0.f;
 						}
 					}
 					const bool bChargePhase = (g_iTestPhase == 1 || g_iTestPhase == 8 || g_iTestPhase == 9 || g_iTestPhase == 10);
@@ -3193,12 +3195,12 @@ namespace
 					// gated version never landed. The test-txt append is the
 					// always-on record sitting next to every result line.
 					g_CombatTelemetry.LogEvent("SETUP_AUDIT", std::format(
-						"{{\"phase\":{},\"meleeDef\":{},\"bottle\":{},\"shield\":{},\"shieldDef\":{},\"chargePhase\":{}}}",
-						g_iTestPhase, iDef, bBottle ? 1 : 0, bShield ? 1 : 0, iShieldDef, bChargePhase ? 1 : 0));
+						"{{\"phase\":{},\"meleeDef\":{},\"bottle\":{},\"shield\":{},\"shieldDef\":{},\"shieldCancels\":{},\"chargePhase\":{}}}",
+						g_iTestPhase, iDef, bBottle ? 1 : 0, bShield ? 1 : 0, iShieldDef, bShieldCancels ? 1 : 0, bChargePhase ? 1 : 0));
 					{
 						std::ofstream tAuditFile("C:/gitProjects/amalgam-unibox/output/trickstab_unit_test.txt", std::ios_base::app);
 						if (tAuditFile)
-							tAuditFile << std::format("SETUP phase={} meleeDef={} bottle={} shield={} shieldDef={} chargePhase={}\n", g_iTestPhase, iDef, bBottle ? 1 : 0, bShield ? 1 : 0, iShieldDef, bChargePhase ? 1 : 0);
+							tAuditFile << std::format("SETUP phase={} meleeDef={} bottle={} shield={} shieldDef={} shieldCancels={} chargePhase={}\n", g_iTestPhase, iDef, bBottle ? 1 : 0, bShield ? 1 : 0, iShieldDef, bShieldCancels ? 1 : 0, bChargePhase ? 1 : 0);
 					}
 					if (!bBottle)
 						SDK::Output("trickstab_test", std::format("Setup audit: melee itemdef {} active (stock Bottle {} preferred: no speed modifier, stock swing). Results may not reproduce across loadouts.", iDef, (int)Demoman_t_Bottle).c_str(), SUCCESS_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST | OUTPUT_MENU | OUTPUT_DEBUG, ICON_MD_INFO);
