@@ -39,6 +39,8 @@
 #include "../Features/Misc/NamedPipe/NamedPipe.h"
 #endif 
 
+void MeleeCaptureServerSnapshot(CTFPlayer* pLocal);
+
 MAKE_HOOK(CHLClient_FrameStageNotify, U::Memory.GetVirtual(I::Client, 35), void,
 	void* rcx, ClientFrameStage_t curStage)
 {
@@ -94,6 +96,11 @@ MAKE_HOOK(CHLClient_FrameStageNotify, U::Memory.GetVirtual(I::Client, 35), void,
 	}
 	case FRAME_NET_UPDATE_END:
 	{
+		// Server snapshot capture for forecast init: engine original above
+		// applied snapshot netvars (entity == server state at last ack);
+		// prediction replay has not run yet this frame.
+		if (auto pLocalCap = H::Entities.GetLocal(); pLocalCap && pLocalCap->IsPlayer())
+			MeleeCaptureServerSnapshot(pLocalCap->As<CTFPlayer>());
 		{ PROJ_ZONE(EntityStore); H::Entities.Store(); }
 		{ PERF_SCOPE("WorldTracker.Update"); F::WorldTracker.OnNetUpdateEnd(); }
 		{ PROJ_ZONE(PlayerStore); F::PlayerUtils.Store(); }

@@ -369,6 +369,54 @@ MeleeServerSnapshot_t& MeleeGetServerSnapshot()
 	return s_tServerSnapshot;
 }
 
+// Capture server-truth local state. Called from FRAME_NET_UPDATE_END
+// (engine has applied the snapshot netvars; prediction replay has not run
+// yet): entity state here IS the server state at the last acked command.
+// Capturing at RunSimulation entry instead reads the pre-restore burst
+// prediction chain (engine restores ack state inside the original) -
+// replay from that snapshot reproduces prediction, not the server.
+void MeleeCaptureServerSnapshot(CTFPlayer* pLocal)
+{
+	if (!pLocal || !I::GlobalVars || !I::ClientState || !I::MemAlloc)
+		return;
+	auto& tSnap = s_tServerSnapshot;
+	tSnap.m_bValid = true;
+	tSnap.m_iTick = I::GlobalVars->tickcount;
+	tSnap.m_iAckSeq = I::ClientState->last_command_ack;
+	tSnap.m_vOrigin = pLocal->m_vecOrigin();
+	tSnap.m_vAbsOrigin = pLocal->GetAbsOrigin();
+	tSnap.m_vVel = pLocal->m_vecVelocity();
+	tSnap.m_vAbsVel = pLocal->GetAbsVelocity();
+	tSnap.m_nFlags = pLocal->m_fFlags();
+	tSnap.m_iGroundEnt = pLocal->m_hGroundEntity().Get() ? pLocal->m_hGroundEntity().Get()->entindex() : -1;
+	tSnap.m_iGroundSerial = pLocal->m_hGroundEntity().GetSerialNumber();
+	tSnap.m_flSurfaceFriction = pLocal->m_surfaceFriction();
+	tSnap.m_nCond = pLocal->m_nPlayerCond();
+	tSnap.m_nCondBits = pLocal->_condition_bits();
+	tSnap.m_nTickBase = pLocal->m_nTickBase();
+	tSnap.m_flMaxspeed = pLocal->m_flMaxspeed();
+	tSnap.m_bDucked = pLocal->m_bDucked();
+	tSnap.m_bDucking = pLocal->m_bDucking();
+	tSnap.m_flDucktime = pLocal->m_flDucktime();
+	tSnap.m_flDuckJumpTime = pLocal->m_flDuckJumpTime();
+	tSnap.m_flDuckTimer = pLocal->m_flDuckTimer();
+	tSnap.m_iAirDucked = pLocal->m_nAirDucked();
+	tSnap.m_vViewOffset = pLocal->m_vecViewOffset();
+	if (auto pMap = pLocal->GetPredDescMap(); pMap)
+	{
+		const size_t iSize = pLocal->GetIntermediateDataSize();
+		if (!tSnap.m_pData)
+			tSnap.m_pData = reinterpret_cast<byte*>(I::MemAlloc->Alloc(iSize)), tSnap.m_iSize = iSize;
+		else if (tSnap.m_iSize != iSize)
+			tSnap.m_pData = reinterpret_cast<byte*>(I::MemAlloc->Realloc(tSnap.m_pData, iSize)), tSnap.m_iSize = iSize;
+		if (tSnap.m_pData && tSnap.m_iSize == iSize)
+		{
+			CPredictionCopy tSave = { PC_EVERYTHING, tSnap.m_pData, PC_DATA_PACKED, pLocal, PC_DATA_NORMAL };
+			tSave.TransferData("ServerSnapshotCapture", pLocal->entindex(), pMap);
+		}
+	}
+}
+
 bool MeleeRestoreServerSnapshot(CTFPlayer* pLocal)
 {
 	auto& tSnap = s_tServerSnapshot;
