@@ -18,7 +18,6 @@ private:
 	bool FindNearestBuildPoint(CBaseObject* pBuilding, CTFPlayer* pLocal, Vec3& vPoint);
 	bool RunSapper(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd);
 	bool SolveWarpAim(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pWeapon, const Vec3& vEye, float flRangeOverride = -1.f);
-	void ResetWarp();
 	void TryArmChargeReach(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd, int iTargetEnt);
 	bool RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd, const std::vector<Target_t>& vTargets);
 	// Thin verbatim executor for an active warp commit: replays the plan's
@@ -143,6 +142,7 @@ public:
 
 	bool IsChargeBusy() const { return m_eChargeState != ChargeState::Idle; }
 	bool IsWarpActive() const { return m_bWarpCommitting; }
+	void ResetWarp();
 	// Set by the RC primer forecast while a predicted contact is inside the
 	// hold horizon. Ticks::Recharge pauses bank charging while this is set:
 	// recharge choke cycles keep chokedcommands != 0, and PrimeMeleeHold can

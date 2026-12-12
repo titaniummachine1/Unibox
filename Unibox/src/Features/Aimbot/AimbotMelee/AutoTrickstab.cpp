@@ -2689,6 +2689,22 @@ namespace
 			g_flLadderNextJump = flNow + 1.f + LadderRand01() * 4.f;
 		}
 
+		// Opening teleport FIRST (user): player goes to the defined start
+		// spot (TRICKSTAB_TEST_POS) before any engagement begins - on fresh
+		// spawn the bots are not visible, so engagements cannot open from
+		// there. Physically before the warp early-return below: stale warp
+		// state must never starve the teleport (it starved it for a whole
+		// 300s attempt after a map change). Bounded retries as before.
+		if (g_flTestReturnAt > 0.f && flNow >= g_flTestReturnAt)
+		{
+			if (TrickstabTestAtSpot(pLocal) || g_iTestReturnTries >= 3)
+				g_flTestReturnAt = 0.f;
+			else if (TrickstabTestTeleport(pLocal))
+				++g_iTestReturnTries;
+			return;
+		}
+
+
 		// Enemy tracking: alive -> dead transitions are the kills.
 		const auto vCur = LadderSnapshotEnemies(pLocal);
 		const int iKillsBeforeTick = g_iLadderKills;
@@ -2849,17 +2865,6 @@ namespace
 		// A warp owns the sequence: never touch movement.
 		if (bWarp)
 			return;
-
-		// Opening teleport to the walkway middle so bots are live (same spot
-		// the dt phase uses, once, with bounded retries).
-		if (g_flTestReturnAt > 0.f && flNow >= g_flTestReturnAt)
-		{
-			if (TrickstabTestAtSpot(pLocal) || g_iTestReturnTries >= 3)
-				g_flTestReturnAt = 0.f;
-			else if (TrickstabTestTeleport(pLocal))
-				++g_iTestReturnTries;
-			return;
-		}
 
 				// Random-angle engagement (unit-test only): pick a bot with >=1 s
 		// continuous straight-line visibility, teleport to max-reach+100hu
@@ -3498,6 +3503,10 @@ void CAutoTrickstab::RunUnitTest(CTFPlayer* pLocal, CUserCmd* pCmd)
 	if (!g_bTestPhaseReady)
 	{
 		g_bTestPhaseReady = true;
+		// Fresh phase owns fresh state: a warp commit interrupted by map
+		// change/menu drop would otherwise stay latched and LadderTick's
+		// warp return would starve teleports/engagements all phase.
+		F::AimbotMelee.ResetWarp();
 		g_flTestReturnAt = I::GlobalVars->curtime + 0.5f; // one teleport when the phase starts
 		g_iTestReturnTries = 0;
 		g_flTestIdleSince = I::GlobalVars->curtime;
