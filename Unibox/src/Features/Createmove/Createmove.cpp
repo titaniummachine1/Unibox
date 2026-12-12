@@ -237,11 +237,15 @@ void CCreateMove::Run(int nSequenceNum, float flInputSampleFrametime)
 		{ PERF_SCOPE("Visuals.LocalAnimations"); F::Visuals.LocalAnimations(pLocal, pWeapon, pCmd); }
 #endif
 	}
+	// Smart avoidance refines the wish first; movement precedence runs after
+	// it so validated replays (melee packet-verbatim, trickstab plans) are
+	// the final word. SmartAvoid overwriting forward/side AFTER the
+	// precedence writes made prediction/server step different inputs than
+	// the simulation validated (ent16 charge DT: live eye ~85hu off the
+	// forecast path, wire packets perfect - a whiff the sim never saw).
+	{ PERF_SCOPE("Misc.SmartAvoid"); SmartAvoidRun(pLocal, pCmd); }
 	// Movement precedence, lowest priority first; see ApplyMovementPrecedence.
 	ApplyMovementPrecedence(pCmd);
-	// Smart avoidance runs last and treats the precedence result (user or trickstab)
-	// as its input wish, refining only forward/side to evade collisions in sync.
-	{ PERF_SCOPE("Misc.SmartAvoid"); SmartAvoidRun(pLocal, pCmd); }
 	// Attack tick is the LAST writer (Rijin interpolation_manager::post_create_move):
 	// re-apply the registered backtrack rewind after every module has run, so no
 	// later writer can undo the tick the swing was verified against.
