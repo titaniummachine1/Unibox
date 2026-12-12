@@ -851,8 +851,8 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	// smack resolves on the first NATURAL cmd after the burst at the resolve-
 	// time pose - telemetry: burst ctc frozen 12 cmds (ent8), resolving cmd
 	// natural -> every pred0 DT press whiffed, every pred1 press hit.
-	const bool bTickPlanted = bStampContext || F::Ticks.m_bDoubletap
-		|| (m_bWillArmDT && F::Ticks.m_iShiftedTicks >= MeleeTiming::ResolveCommands(pWeapon) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp()) + 1); // full-spend burst: resolving cmd frozen at press tick
+	const bool bDTFullSpend = m_bWillArmDT && F::Ticks.m_iShiftedTicks >= MeleeTiming::ResolveCommands(pWeapon) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp()) + 1;
+	const bool bTickPlanted = bStampContext || F::Ticks.m_bDoubletap || bDTFullSpend; // full-spend burst: resolving cmd frozen at press tick
 	Vec3 vSwingMins = { -flHull, -flHull, -flHull };
 	Vec3 vSwingMaxs = { flHull, flHull, flHull };
 	auto& vSimRecords = m_mRecordMap[tTarget.m_pEntity->entindex()];
@@ -898,6 +898,25 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		// uses (ent6 err 43.25hu = bot travel record->resolve, whiff).
 		if (!bTickPlanted && !bLiveCommit && pWeapon->GetWeaponID() != TF_WEAPON_KNIFE)
 			vRecords.clear();
+		// Full-spend DT: burst freezes tick_count at the press tick, so the
+		// server poses the foe at (pressTick - lerpTicks) - select THAT record
+		// by tick, never closest-by-distance (target equals what you lag
+		// comp to): a closest old record traces a pose the burst never uses.
+		if (bDTFullSpend && !vRecords.empty())
+		{
+			const int iTargetTick = (G::CurrentUserCmd ? G::CurrentUserCmd->tick_count : TIME_TO_TICKS(tTarget.m_pEntity->m_flSimulationTime())) - TIME_TO_TICKS(F::Backtrack.GetFakeInterp());
+			TickRecord* pBestT = nullptr;
+			for (auto pR : vRecords)
+			{
+				if (!pR || pR->m_bInvalid)
+					continue;
+				if (!pBestT || std::abs(pR->m_nTick - iTargetTick) < std::abs(pBestT->m_nTick - iTargetTick))
+					pBestT = pR;
+			}
+			vRecords.clear();
+			if (pBestT)
+				vRecords.push_back(pBestT);
+		}
 		if (vRecords.empty() && vSimRecords.empty())
 			return false;
 		if (bBackstab && F::AutoTrickstab.IsCommitting() && !F::AutoTrickstab.IsOldCommit() && vRecords.size() > 1)
@@ -909,7 +928,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		// simulated at that same step (m_vEyePos = vResolveOrigin). Appending every
 		// step paired 13 different future positions with one eye, i.e. mixed times,
 		// which is why the predicted hit never validated. One tick, both actors.
-		else if (!vSimRecords.empty())
+		else if (!bDTFullSpend && !vSimRecords.empty())
 		{
 			auto& tResolveRecord = vSimRecords.front(); // emplace_front: newest = last step
 			if (!tResolveRecord.m_bInvalid)
@@ -1443,23 +1462,26 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 						if (!pBest || std::abs(pR->m_nTick - iWantTick) < std::abs(pBest->m_nTick - iWantTick))
 							pBest = pR;
 					}
-					if (pBest && (std::abs(pBest->m_nTick - iWantTick) <= 12 || m_iTruthAge >= 30)) // fallback: emit with nearest record + recDiff instead of dying silent at unload
+					if (m_iTruthAge >= 30 || (pBest && std::abs(pBest->m_nTick - iWantTick) <= 12)) // fallback: emit with nearest record + recDiff instead of dying silent at unload
 					{
 						const Vec3 vEyeT = pLocal->GetShootPos();
 						const Vec3 vClosestT = vEyeT.Clamp(pE->m_vecOrigin() + pE->m_vecMins(), pE->m_vecOrigin() + pE->m_vecMaxs());
 						const float flGapNow = vEyeT.DistTo(vClosestT);
 						const float flEyeErr = m_vTruthForecastEye.DistTo(m_vTruthSmackEye);
+						const Vec3 vActualT = pBest ? pBest->m_vOrigin : pE->m_vecOrigin();
+						const int iRecTickT = pBest ? pBest->m_nTick : -1;
+						const int iRecDiffT = pBest ? pBest->m_nTick - iWantTick : 9999;
 						g_CombatTelemetry.LogEvent("MELEE_TRUTH", std::format(
 							"{{\"ent\":{},\"pred\":{},\"pressTick\":{},\"recTick\":{},\"posed\":[{:.2f},{:.2f},{:.2f}],\"actual\":[{:.2f},{:.2f},{:.2f}],\"err\":{:.2f},\"gapNow\":{:.1f},\"cond\":{},\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}],\"nowEye\":[{:.1f},{:.1f},{:.1f}],\"smackEye\":[{:.1f},{:.1f},{:.1f}],\"eyeErr\":{:.1f},\"recDiff\":{}}}",
-							m_iTruthEnt, m_iTruthPred, m_iTruthTick, pBest->m_nTick,
+							m_iTruthEnt, m_iTruthPred, m_iTruthTick, iRecTickT,
 							m_vTruthPosed.x, m_vTruthPosed.y, m_vTruthPosed.z,
-							pBest->m_vOrigin.x, pBest->m_vOrigin.y, pBest->m_vOrigin.z,
-							(pBest->m_vOrigin - m_vTruthPosed).Length(),
+							vActualT.x, vActualT.y, vActualT.z,
+							(vActualT - m_vTruthPosed).Length(),
 							flGapNow, m_iTruthCond,
 							m_vTruthForecastEye.x, m_vTruthForecastEye.y, m_vTruthForecastEye.z,
 							m_vTruthPressEye.x, m_vTruthPressEye.y, m_vTruthPressEye.z,
 							pLocal->GetShootPos().x, pLocal->GetShootPos().y, pLocal->GetShootPos().z,
-							m_vTruthSmackEye.x, m_vTruthSmackEye.y, m_vTruthSmackEye.z, flEyeErr, pBest->m_nTick - iWantTick));
+							m_vTruthSmackEye.x, m_vTruthSmackEye.y, m_vTruthSmackEye.z, flEyeErr, iRecDiffT));
 						m_iTruthTick = -1;
 					}
 				}
