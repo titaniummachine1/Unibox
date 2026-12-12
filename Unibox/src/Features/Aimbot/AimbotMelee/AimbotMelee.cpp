@@ -4081,6 +4081,19 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			int iContactY = -1;
 			if (MeleeContactInEngine(pLocal, pWeapon, tTarget.m_pEntity, iDepthY, &iContactY) && iContactY >= iLeadY)
 				bRCYield = true;
+			else
+			{
+				static int s_iYieldRejectTick = -1000;
+				if (I::GlobalVars && I::GlobalVars->tickcount - s_iYieldRejectTick >= 4)
+				{
+					s_iYieldRejectTick = I::GlobalVars->tickcount;
+					g_CombatTelemetry.LogEvent("MELEE_YIELD_REJECT", std::format(
+						"{{\"tick\":{},\"contact\":{},\"lead\":{},\"held\":{},\"gap\":{:.1f}}}",
+						I::GlobalVars->tickcount, iContactY, iLeadY,
+						I::ClientState->chokedcommands,
+						pLocal->GetShootPos().DistTo(tTarget.m_pEntity->m_vecOrigin())));
+				}
+			}
 		}
 
 		// Closure bound: a real-record hit whose live gap cannot honestly
