@@ -3034,7 +3034,7 @@ namespace
 			Vars::Doubletap::RechargeLimit.Value = 22;
 			Vars::Aimbot::General::AutoShoot.Value = true;
 			Vars::Aimbot::General::AimType.Value = Vars::Aimbot::General::AimTypeEnum::Silent;
-			Vars::Aimbot::Melee::SwingPrediction.Value = false;
+			Vars::Aimbot::Melee::SwingPrediction.Value = true; // forecast packets + exact plant (user: plain uses swing prediction, more reliable)
 			Vars::Aimbot::Melee::ReverseCausality.Value = false;
 			Vars::Fakelag::FakeLagBuffer.Value = false;
 			Vars::Aimbot::Melee::AutoWarp.Value = false;
