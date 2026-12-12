@@ -1445,9 +1445,6 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
     bool bBestBacktrack = false;
     bool bBestPreCapture = false;
     bool bFound = false;
-    bool bDeepFound = false;
-    float flBestMargin = 1e9f;
-    int iFirstHitP = -1;
     MoveStorage tBestInit = {};
     int iBestSeq = 0, iBestPre = 0;
     bool bHasBestInit = false;
@@ -1466,7 +1463,7 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
     // Phase 2 (charge-first only): full-budget plain fallback when no charge
     // plan validates - the documented last fallback (RunAutoWarp comment).
     const int iPhases = bChargeFirst ? 3 : 2;
-    for (int iPhase = 0; iPhase < iPhases && !bDeepFound; ++iPhase)
+    for (int iPhase = 0; iPhase < iPhases && !bFound; ++iPhase)
     {
         bPlanCharge = (iPhase == 1) && bChargeReachReady;
         if (iPhase == 1 && !bChargeReachReady)
@@ -1652,16 +1649,6 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
                     vSimPos.x, vSimPos.y, vSimPos.z, iCandidateLen, tCand.m_bBacktrack ? 1 : 0));
             }
 
-            // Margin-preferred selection: first-hit commits arrived at
-            // trace edge (frac ~0.86 of range) and whiffed on any target
-            // deviation, wasting the bank's remaining ticks. Keep the
-            // deepest verified arrival (eye closest to the forecast
-            // centre); accept immediately only when deep (<=80% of range),
-            // otherwise keep scanning and take the best at scan end.
-            const float flMargin = vEye.DistTo(vFeetH + (vMinH + vMaxH) * 0.5f);
-            if (flMargin >= flBestMargin)
-                return false;
-            flBestMargin = flMargin;
             bFound = true;
             bBestCharge = bPlanCharge;
             bBestEarly = bPlanCharge && bEarlyCharge;
@@ -1677,9 +1664,7 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
             vBestPlanPath = vPath;
             vBestPlanMoves = vMoves;
             vBestPlanYaws = vYaws;
-            iBestPre = iCandidateLen - iSmackTicks - 1;
-            bHasBestInit = true;
-            return flMargin <= flUseRange * 0.80f;
+            return true;
         };
 
         MoveStorage tLS = {};
@@ -1796,25 +1781,16 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
             const bool bHit = (bPlanCharge && bEarlyCharge)
                 ? fTryEarlyFrom(tPre, P, vPrePath, vPreMoves, vPreYaws)
                 : fTryLatePlain(tPre, P, vPrePath, vPreMoves, vPreYaws);
-            if (bHasBestInit)
+            if (bHit)
             {
                 tBestInit = tLS;
                 iBestSeq = iSequence;
-            }
-            if (bHit)
-            {
-                bDeepFound = true;
+                iBestPre = P;
+                bHasBestInit = true;
                 break;
             }
-            // Cap the margin-improvement scan: extra ticks lengthen the
-            // forecast lead, and past ~6 ticks the extrapolation error
-            // against stopping/turning foes eats the margin gained.
-            if (bFound && iFirstHitP < 0)
-                iFirstHitP = P;
-            if (iFirstHitP >= 0 && P >= iFirstHitP + 6)
-                break;
         }
-        if (bDeepFound)
+        if (bFound)
             break;
     }
     }
