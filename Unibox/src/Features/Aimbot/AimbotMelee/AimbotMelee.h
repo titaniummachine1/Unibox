@@ -123,6 +123,7 @@ public:
 	bool m_bExactRewind = false;
 	float m_flLastValidFrac = -1.f, m_flLastValidDist = -1.f; // validation trace (Raw) for truth compare
 	Vec3 m_vTruthForecastEye = {}, m_vTruthPressEye = {};
+	Vec3 m_vTruthPressVel = {}; // live velocity at press (eye divergence audit)
 	Vec3 m_vTruthSmackEye = {};
 	int m_bTruthEyeCaptured = 0;
 	int m_iTruthCond = 0;

@@ -3983,6 +3983,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				m_vTruthPosed += tTarget.m_pRecord->m_vVelocity * (2.f * TICK_INTERVAL); // truth pose == planted pose
 			m_vTruthForecastEye = m_vEyePos;
 			m_vTruthPressEye = pLocal->GetShootPos();
+			m_vTruthPressVel = pLocal->m_vecVelocity();
 			m_iTruthCond = pLocal->InCond(TF_COND_SHIELD_CHARGE) ? 1 : 0;
 			g_CombatTelemetry.LogEvent("MELEE_TRUTH_CAPTURE", std::format(
 				"{{\"ent\":{},\"tick\":{},\"pred\":{},\"cond\":{},\"bank\":{},\"willArm\":{},\"guard\":{},\"recTick\":{},\"posed\":[{:.1f},{:.1f},{:.1f}],\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}],\"gLerp\":{},\"sLerp\":{},\"vFrac\":{:.3f},\"vDist\":{:.1f},\"pVel\":[{:.1f},{:.1f},{:.1f}],\"sOrg\":[{:.1f},{:.1f},{:.1f}],\"sVel\":[{:.1f},{:.1f},{:.1f}]}}",
@@ -4322,11 +4323,19 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				const Vec3 vActual = pE->m_vecOrigin();
 				const Vec3 vClosestT = vNowEye.Clamp(vActual + pE->m_vecMins(), vActual + pE->m_vecMaxs());
 				g_CombatTelemetry.LogEventNow("MELEE_TRUTH", std::format(
-					"{{\"ent\":{},\"pred\":{},\"cond\":{},\"err\":{:.2f},\"eyeErr\":{:.2f},\"gapNow\":{:.1f}}}",
+					"{{\"ent\":{},\"pred\":{},\"cond\":{},\"err\":{:.2f},\"eyeErr\":{:.2f},\"gapNow\":{:.1f},\"fEye\":[{:.1f},{:.1f},{:.1f}],\"lEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}],\"sOrg\":[{:.1f},{:.1f},{:.1f}],\"sVel\":[{:.1f},{:.1f},{:.1f}],\"pVel\":[{:.1f},{:.1f},{:.1f}],\"posed\":[{:.1f},{:.1f},{:.1f}],\"act\":[{:.1f},{:.1f},{:.1f}]}}",
 					m_iTruthEnt, m_iTruthPred, m_iTruthCond,
 					(vActual - m_vTruthPosed).Length(),
 					m_vTruthForecastEye.DistTo(vNowEye),
-					vNowEye.DistTo(vClosestT)));
+					vNowEye.DistTo(vClosestT),
+					m_vTruthForecastEye.x, m_vTruthForecastEye.y, m_vTruthForecastEye.z,
+					vNowEye.x, vNowEye.y, vNowEye.z,
+					m_vTruthPressEye.x, m_vTruthPressEye.y, m_vTruthPressEye.z,
+					m_vForecastStartOrigin.x, m_vForecastStartOrigin.y, m_vForecastStartOrigin.z,
+					m_vForecastStartVel.x, m_vForecastStartVel.y, m_vForecastStartVel.z,
+					m_vTruthPressVel.x, m_vTruthPressVel.y, m_vTruthPressVel.z,
+					m_vTruthPosed.x, m_vTruthPosed.y, m_vTruthPosed.z,
+					vActual.x, vActual.y, vActual.z));
 			}
 			m_iTruthTick = -1;
 		}
