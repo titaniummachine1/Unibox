@@ -3325,12 +3325,16 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		if (pWeapon->GetWeaponID() != TF_WEAPON_KNIFE && tTarget.m_pEntity->IsPlayer())
 		{
 			auto pEntV = tTarget.m_pEntity->As<CTFPlayer>();
-			// Velocity stability: record-era velocity vs live velocity. A foe
-			// already turning/stopping/surging makes every extrapolation in
-			// this gate fiction — hold the press (clean: nothing spent).
-			if (tTarget.m_pRecord)
+			// Velocity stability: MEASURED record velocity vs live velocity. (Not
+			// tTarget.m_pRecord: for predicted presses that is a future SIM
+			// record whose velocity is synthetic extrapolation — it always
+			// agrees with live-at-sim-start and the check would be blind.)
+			// A foe already turning/stopping/surging makes every extrapolation
+			// fiction — hold the press (clean: nothing spent).
+			const TickRecord* pMeasV = F::Backtrack.GetFirstValidRecord(pEntV);
+			if (pMeasV)
 			{
-				const Vec3& vVr = tTarget.m_pRecord->m_vVelocity;
+				const Vec3& vVr = pMeasV->m_vVelocity;
 				const Vec3 vVl = pEntV->m_vecVelocity();
 				const float flSpR = vVr.Length2D();
 				const float flSpL = vVl.Length2D();
@@ -3349,12 +3353,12 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 					// Facing stability: a foe yawing through the window invalidates
 					// both extrapolations even at constant velocity.
 					const float flYawLive = H::Entities.GetEyeAngles(tTarget.m_pEntity->entindex()).y;
-					if (std::abs(Math::DeltaAngle(flYawLive, tTarget.m_pRecord->m_vEyeAngles.y)) > 25.f)
+					if (std::abs(Math::DeltaAngle(flYawLive, pMeasV->m_vEyeAngles.y)) > 25.f)
 					{
 						g_CombatTelemetry.LogEvent("SWINGPRED_VERIFY_ABORT", std::format(
 							"ent:{} eye:[{:.1f},{:.1f},{:.1f}] yawing rec:{:.1f} live:{:.1f}",
 							tTarget.m_pEntity->entindex(), m_vEyePos.x, m_vEyePos.y, m_vEyePos.z,
-							tTarget.m_pRecord->m_vEyeAngles.y, flYawLive));
+							pMeasV->m_vEyeAngles.y, flYawLive));
 						continue;
 					}
 				}
