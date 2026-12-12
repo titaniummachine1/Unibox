@@ -1115,6 +1115,13 @@ static float CalcChargeTurnCap(CTFPlayer* pLocal)
 
 void CAimbotMelee::ResetWarp()
 {
+	// Correction accounting: re-aims + held presses during this commit.
+	// First-try perfect = a commit that ends with both at zero and hit.
+	if (m_bWarpCommitting && (m_iWarpReaims > 0 || m_iWarpPressHolds > 0 || m_bWarpSwung))
+		g_CombatTelemetry.LogEventNow("AUTOWARP_CORRECTION", std::format(
+			"ent:{} step:{} reaims:{} holds:{} swung:{} smacked:{} charge:{}",
+			m_iWarpEnt, m_iWarpStep, m_iWarpReaims, m_iWarpPressHolds,
+			m_bWarpSwung ? 1 : 0, m_bWarpSmacked ? 1 : 0, m_bWarpUsesCharge ? 1 : 0));
 	// Drop the client-side charge prediction we forced for the warp so it does not leak into
 	// repositioning (the real server cond reconciles on its own). Only if this warp used charge.
 	if (m_bWarpUsesCharge)
@@ -1140,6 +1147,8 @@ void CAimbotMelee::ResetWarp()
 	m_iWarpChargePressStep = 0;
 	m_iWarpChargeFiredStep = -1;
 	m_bWarpChargePlanted = false;
+	m_iWarpReaims = 0;
+	m_iWarpPressHolds = 0;
 	m_iWarpPlanSequence = 0;
 	m_flWarpSimTime = 0.f;
 	m_bWarpBacktrack = false;
@@ -2040,12 +2049,16 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 							vReAim = vAimOut;
 							vAim = vAimOut;
 							bReAimed = true;
+							++m_iWarpReaims;
 						}
 					}
 					// Abort only the INITIAL press when both poses miss; later
 					// window ticks keep re-aiming as records arrive.
 					else if (bShouldPress)
+					{
 						bPressVerified = false;
+						++m_iWarpPressHolds;
+					}
 					g_CombatTelemetry.LogEventNow("AUTOWARP_REVERIFY", std::format(
 						"ent:{} step:{} hit:{} reaim:{} bt:{} rec:{} feet:[{:.1f},{:.1f},{:.1f}]",
 						m_iWarpEnt, m_iWarpStep, bHitNow ? 1 : 0, bReAimed ? 1 : 0, bBacktrack ? 1 : 0,
@@ -2424,6 +2437,8 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	m_iWarpChargePressStep = tPlan.bBestCharge ? (m_iWarpPressAt + WarpChargePressStep(tPlan.bBestEarly, iSmackTicks)) : 0;
 	m_iWarpChargeFiredStep = -1;
 	m_bWarpChargePlanted = false;
+	m_iWarpReaims = 0;
+	m_iWarpPressHolds = 0;
 	m_flWarpSimTime = tPlan.flBestSimTime;
 	m_bWarpBacktrack = tPlan.bBestBacktrack;
 	m_bWarpSwung = pWeapon->m_flSmackTime() > 0.f;

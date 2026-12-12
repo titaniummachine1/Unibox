@@ -54,6 +54,8 @@ private:
 	int m_iWarpChargePressStep = 0;
 	int m_iWarpChargeFiredStep = -1;
 	bool m_bWarpChargePlanted = false;
+	int m_iWarpReaims = 0;       // execution re-aim corrections this commit
+	int m_iWarpPressHolds = 0;   // initial presses held by re-verify this commit
 	int m_iWarpPlanSequence = 0;
 	Vec3 m_vWarpCurrentMove = {};
 	float m_flWarpSimTime = 0.f;
