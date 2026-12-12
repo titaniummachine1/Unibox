@@ -1159,18 +1159,18 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	const bool bPlantExact = m_bExactRewind;
 	for (auto pRecord : vRecords)
 	{
-		// Adaptive plant offset: smallest K keeping server guard age
+		// Adaptive plant offset: K = clamp(recAge-1, 0, 3) puts guard age
 		// (14 + recAge - K ticks vs correct=lerp+latency; latency cancels
-		// in the delta) at most 13 so the plant is accepted, minimizing
-		// foe extrapolation to the server pose tick rec+K (foe turns
-		// inside the window are the residual: ent4 plain >28hu in 3 ticks).
+		// in the delta) at 15 (accepted, delta -0.195) with the foe pose
+		// tick at press-1: known from records (recAge<=1 => pose is the
+		// record itself, ZERO extrapolation - aligned means 0.0).
 		int iExactK = 3;
 		if (bPlantExact)
 		{
 			const int iLatTicks = I::EngineClient->GetNetChannelInfo()
 				? std::max(TIME_TO_TICKS(std::max(I::EngineClient->GetNetChannelInfo()->GetLatency(FLOW_OUTGOING), 0.f)), 0) : 0;
 			const int iRecAge = std::max(0, I::GlobalVars->tickcount - pRecord->m_nTick - iLatTicks);
-			iExactK = std::clamp(iRecAge, 1, 3); // age = 14+recAge-K <= 14 (delta<=0.18) for recAge<=4
+			iExactK = std::clamp(iRecAge - 1, 0, 3); // age = 14+recAge-K = 15 (accepted, delta -0.195); pose tick = press-1 (known from records, zero extrapolation when recAge<=1)
 			m_iExactK = iExactK;
 		}
 		// Foe pose at rec+K: velocity + acceleration terms from the record
