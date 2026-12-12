@@ -24,6 +24,13 @@
 #define SEED_ATTEMPTS 4096
 #define BUCKET_ATTEMPTS 1000
 
+// Exact server crit-bucket simulation (client bucket netvar is frozen):
+// reset to tf_weapon_criticals_bucket_default on weapon create/respawn,
+// +base damage per CalcIsAttackCritical (every swing), spend on granted.
+static float s_flSimBucket = -1.f;
+static void* s_pSimWeapon = nullptr;
+static bool s_bSimWasAlive = false;
+
 int CCritHack::GetCritCommand(CTFWeaponBase* pWeapon, int iCommandNumber, bool bCrit, bool bSafe)
 {
 	for (int i = iCommandNumber; i < iCommandNumber + SEED_ATTEMPTS; i++)
@@ -119,6 +126,15 @@ void CCritHack::UpdateWeaponInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 	if (pWeapon == pOldWeapon && flBucket == flLastBucket && iCritChecks == iLastCritChecks && iCritSeedRequests == iLastCritSeedRequests)
 		return;
 
+	if (s_flSimBucket < 0.f || pWeapon != s_pSimWeapon || (pLocal->IsAlive() && !s_bSimWasAlive))
+	{
+		static auto pBucketDef = H::ConVars.FindVar("tf_weapon_criticals_bucket_default");
+		s_flSimBucket = pBucketDef ? pBucketDef->GetFloat() : 300.f;
+		s_pSimWeapon = pWeapon;
+	}
+	s_bSimWasAlive = pLocal->IsAlive();
+	const float flBucketSim = s_flSimBucket;
+
 	static auto tf_weapon_criticals_bucket_cap = H::ConVars.FindVar("tf_weapon_criticals_bucket_cap");
 	const float flBucketCap = tf_weapon_criticals_bucket_cap->GetFloat();
 	bool bRapidFire = pWeapon->IsRapidFire();
@@ -147,7 +163,7 @@ void CCritHack::UpdateWeaponInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 	int iAvailableCrits = 0;
 	{
 		int iTestShots = iCritChecks, iTestCrits = iCritSeedRequests;
-		float flTestBucket = flBucket;
+		float flTestBucket = flBucketSim;
 		for (int i = 0; i < BUCKET_ATTEMPTS; i++)
 		{
 			iTestShots++; iTestCrits++;
@@ -167,7 +183,7 @@ void CCritHack::UpdateWeaponInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 	if (iAvailableCrits != iPotentialCrits)
 	{
 		int iTestShots = iCritChecks, iTestCrits = iCritSeedRequests;
-		float flTestBucket = flBucket;
+		float flTestBucket = flBucketSim;
 		float flTickBase = I::GlobalVars->curtime;
 		float flLastRapidFireCritCheckTime = pWeapon->m_flLastRapidFireCritCheckTime();
 		for (int i = 0; i < BUCKET_ATTEMPTS; i++)
@@ -842,6 +858,13 @@ void CCritHack::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 				pCmd->random_seed = MD5_PseudoRandom(iNonCrit) & std::numeric_limits<int>::max();
 				flLastRefillTime = flRealTime;
 				flNextRefillTime = flRealTime + std::max(pWeapon->GetFireRate(), pWeapon->GetSmackDelay()) + TICK_INTERVAL;
+				if (s_flSimBucket >= 0.f)
+				{
+					static auto pCapR = H::ConVars.FindVar("tf_weapon_criticals_bucket_cap");
+					const float flCapR = pCapR ? pCapR->GetFloat() : 1000.f;
+					if (s_flSimBucket < flCapR)
+						s_flSimBucket = std::min(s_flSimBucket + m_flDamage, flCapR);
+				}
 				g_CombatTelemetry.LogEvent("CRIT_REFILL_SWING", std::format(
 					"{{\"cmd\":{},\"available\":{},\"target\":{},\"potential\":{},\"bucket\":{:.1f},\"window\":{:.3f}}}",
 					iNonCrit, m_iAvailableCrits, iRefillTarget, m_iPotentialCrits,
@@ -897,6 +920,38 @@ void CCritHack::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 			pCmd->random_seed = MD5_PseudoRandom(iCommand) & std::numeric_limits<int>::max();
 			if (iCommand > iOrigNum)
 				s_iCmdShiftOffset = iCommand - iOrigNum, s_iCmdShiftPressSeq = iOrigNum, s_iCmdShiftUntilSeq = iOrigNum + 16;
+		}
+		// Exact bucket transaction (server order: deposit base damage, roll
+		// from FINAL wire number, withdraw iff granted+afforded). Charge crits
+		// (cond survives initiation) bypass deposit+bucket entirely.
+		if (bAttacking && pWeapon->m_flSmackTime() < 0.f && s_flSimBucket >= 0.f)
+		{
+			bool bChargeCrit = false;
+			if (pLocal->InCond(TF_COND_SHIELD_CHARGE))
+			{
+				bool bCancels = true;
+				auto& vWear = pLocal->m_hMyWearables();
+				for (int i = 0; i < vWear.Count(); ++i)
+				{
+					auto pW = vWear[i].Get();
+					if (pW && pW->GetClassID() == ETFClassID::CTFWearableDemoShield)
+						bCancels = SDK::AttribHookValue(0, "attack_not_cancel_charge", pW) <= 0;
+				}
+				bChargeCrit = !bCancels;
+			}
+			if (!bChargeCrit)
+			{
+				static auto pBucketCap = H::ConVars.FindVar("tf_weapon_criticals_bucket_cap");
+				static auto pBucketBottom = H::ConVars.FindVar("tf_weapon_criticals_bucket_bottom");
+				const float flCapS = pBucketCap ? pBucketCap->GetFloat() : 1000.f;
+				if (s_flSimBucket < flCapS)
+					s_flSimBucket = std::min(s_flSimBucket + m_flDamage, flCapS);
+				if (IsCritCommand(pCmd->command_number, pWeapon, true, false) && m_flCost <= s_flSimBucket)
+				{
+					s_flSimBucket -= m_flCost;
+					s_flSimBucket = std::max(s_flSimBucket, pBucketBottom ? pBucketBottom->GetFloat() : -250.f);
+				}
+			}
 		}
 	}
 	else if (Vars::Misc::Game::AntiCheatCritHack.Value)
