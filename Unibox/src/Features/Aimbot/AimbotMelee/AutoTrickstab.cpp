@@ -2882,6 +2882,11 @@ namespace
 							CTraceFilterWorldAndPropsOnly tFl(pLocal);
 							CGameTrace tGround = {};
 							SDK::Trace(vDest + Vec3{ 0.f, 0.f, 128.f }, vDest - Vec3{ 0.f, 0.f, 512.f }, MASK_PLAYERSOLID, &tFl, &tGround);
+							CTraceFilterWorldAndPropsOnly tLos(pLocal);
+							CGameTrace tLosTr = {};
+							SDK::Trace(vBot + Vec3{ 0.f, 0.f, 64.f }, vDest + Vec3{ 0.f, 0.f, 64.f }, MASK_SHOT, &tLos, &tLosTr);
+							if (tLosTr.fraction < 0.99f)
+								continue;
 							if (tGround.fraction >= 1.f)
 								continue;
 							const float flYaw = Math::CalcAngle(vDest, vBot).y;
@@ -2948,7 +2953,7 @@ namespace
 		// Angle phase: hold still off-lane (bots walk the lane straight past
 		// us); silent planner yaw does the aiming, charge commits must
 		// steer across the lane under the server yaw cap.
-		if (g_iTestPhase == 10)
+		if (g_iTestPhase == 10 && g_iLadderEngageEnt <= 0)
 		{
 			// Re-spot between kills: a charge carries us across the lane, so
 			// each engagement must restart from the same off-lane geometry.
