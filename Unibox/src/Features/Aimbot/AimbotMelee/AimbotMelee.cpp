@@ -1161,7 +1161,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	for (auto pRecord : vRecords)
 	{
 		const Vec3 vRecOrigin = bPlantExact
-			? pRecord->m_vOrigin // K=0: server poses AT the record (targettick=rec)
+			? pRecord->m_vOrigin + pRecord->m_vVelocity * (3.f * TICK_INTERVAL) // K=3: server poses at rec+3 (guard-safe age)
 			: pRecord->m_vOrigin;
 		const Vec3 vBoxMins = vRecOrigin + pRecord->m_vMins, vBoxMaxs = vRecOrigin + pRecord->m_vMaxs;
 		const Vec3 vBodyClosest = m_vEyePos.Clamp(vBoxMins, vBoxMaxs);
@@ -1603,7 +1603,7 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 			const float flSmack0 = pWpn0->m_flSmackTime();
 			if (flSmack0 > 0.f && I::GlobalVars->curtime > flSmack0)
 			{
-				pCmd->tick_count = m_iMeleePlantRecordTick + TIME_TO_TICKS(std::max(F::Backtrack.GetWishLerp(), TICK_INTERVAL)) + 0; // K=0: targettick == rec, guard age 12t
+				pCmd->tick_count = m_iMeleePlantRecordTick + TIME_TO_TICKS(std::max(F::Backtrack.GetWishLerp(), TICK_INTERVAL)) + 3; // K=3: targettick == rec+3, guard age ~13t (K=0 age ~16 trips the 200ms discard)
 				g_CombatTelemetry.LogEventNow("PLANT_WRITE", std::format(
 					"{{\"cmd\":{},\"ctc\":{},\"rec\":{}}}",
 					pCmd->command_number, pCmd->tick_count, m_iMeleePlantRecordTick));
@@ -4042,6 +4042,8 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_vTruthAim = tTarget.m_vAngleTo;
 			m_vTruthVel = tTarget.m_pRecord ? tTarget.m_pRecord->m_vVelocity : Vec3{};
 			m_iMeleePlantRecordTick = (m_bExactRewind && tTarget.m_bBacktrack && tTarget.m_pRecord) ? tTarget.m_pRecord->m_nTick : -1;
+			if (m_iMeleePlantRecordTick > 0 && tTarget.m_pRecord)
+				m_vTruthPosed += tTarget.m_pRecord->m_vVelocity * (3.f * TICK_INTERVAL); // truth pose == planted pose
 			m_vTruthForecastEye = m_vEyePos;
 			m_vTruthPressEye = pLocal->GetShootPos();
 			m_vTruthPressVel = pLocal->m_vecVelocity();
