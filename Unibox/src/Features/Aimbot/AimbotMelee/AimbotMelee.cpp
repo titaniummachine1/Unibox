@@ -584,6 +584,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	m_vForecastStartOrigin = mMoveStorage[pLocal->entindex()].m_MoveData.m_vecAbsOrigin;
 	m_vForecastStartVel = mMoveStorage[pLocal->entindex()].m_MoveData.m_vecVelocity;
 	m_vForecastPackets.clear();
+	m_vForecastPath.clear();
 	int iMax = std::max({ m_iSimulatedTicks, m_iDoubletapTicks, MeleeTiming::ResolveCommands(pWeapon) + 1 }), iTicks = iMax; bool bSwung = false;
 	Vec3 vLocalOrigin = mMoveStorage[pLocal->entindex()].m_MoveData.m_vecAbsOrigin;
 	// Eye captures AFTER the smack cmd's movement (server traces in
@@ -686,6 +687,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 				F::MoveSim.RunTick(tMoveStorage);
 
 			vLocalOrigin = tMoveStorage.m_MoveData.m_vecAbsOrigin;
+			m_vForecastPath.push_back(vLocalOrigin);
 			if (i + 1 == iResolveAt - 1)
 				m_vForecastOriginPrev = vLocalOrigin;
 			if (i + 1 == iResolveAt)
@@ -4029,6 +4031,13 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				pLocal->m_vecVelocity().x, pLocal->m_vecVelocity().y, pLocal->m_vecVelocity().z,
 				m_vForecastStartOrigin.x, m_vForecastStartOrigin.y, m_vForecastStartOrigin.z,
 				m_vForecastStartVel.x, m_vForecastStartVel.y, m_vForecastStartVel.z));
+			{
+				std::string szPath;
+				for (const auto& vPth : m_vForecastPath)
+					szPath += std::format("{:.1f},{:.1f},{:.1f};", vPth.x, vPth.y, vPth.z);
+				g_CombatTelemetry.LogEventNow("FORECAST_PATH", std::format(
+					"{{\"ent\":{},\"rix\":{},\"pts\":\"{}\"}}", m_iTruthEnt, m_iForecastResolveIdx, szPath));
+			}
 			m_bTruthEyeCaptured = 0;
 		}
 			F::AutoTrickstab.NotePressed();
