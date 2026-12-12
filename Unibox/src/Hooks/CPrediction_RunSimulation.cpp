@@ -24,15 +24,16 @@ MAKE_HOOK(CPrediction_RunSimulation, S::CPrediction_RunSimulation(), void,
 	if (F::Ticks.AdjustTickbase(localPlayer, current_command))
 		curtime = TICKS_TO_TIME(localPlayer->m_nTickBase());
 
-	// Server-snapshot capture (forecast init): a new prediction pass starts
-	// at the first replayed command after a sequence discontinuity; entity
-	// state at that entry is the server state at the last acked command,
-	// before replay diverges from it.
+	// Server-snapshot capture (forecast init): at the first RunSimulation
+	// call of each tick (prediction pass start), entity state is the server
+	// state at the last acked command, before replay steps it forward.
+	// Seq-discontinuity detection alone misses seq-continuous passes and
+	// leaves a stale snapshot (ent10 warp: seeded 170hu from server truth).
 	{
 		static int s_iLastRunSeq = -1;
-		if (localPlayer && cmd && current_command != s_iLastRunSeq + 1)
+		auto& tSnap = MeleeGetServerSnapshot();
+		if (localPlayer && cmd && (current_command != s_iLastRunSeq + 1 || I::GlobalVars->tickcount != tSnap.m_iTick))
 		{
-			auto& tSnap = MeleeGetServerSnapshot();
 			tSnap.m_bValid = true;
 			tSnap.m_iTick = I::GlobalVars->tickcount;
 			tSnap.m_iAckSeq = current_command - 1;

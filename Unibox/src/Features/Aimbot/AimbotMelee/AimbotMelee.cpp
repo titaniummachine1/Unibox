@@ -612,7 +612,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	if (tSwingPredGuard.bOn)
 	{
 		const auto& tSnap = MeleeGetServerSnapshot();
-		if (tSnap.m_bValid && iSwingPredSeq > 0 && tSnap.m_iAckSeq < iSwingPredSeq
+		if (tSnap.m_bValid && tSnap.m_iTick == I::GlobalVars->tickcount && iSwingPredSeq > 0 && tSnap.m_iAckSeq < iSwingPredSeq
 			&& tSnap.m_iAckSeq > iSwingPredSeq - MULTIPLAYER_BACKUP + 2
 			&& MeleeRestoreServerSnapshot(pLocal))
 		{
@@ -655,6 +655,11 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			tLS.m_bCharging = bCondOn;
 			if (bCondOn)
 				tLS.m_tGround.m_iModel = MoveModelEnum::Charge;
+			g_CombatTelemetry.LogEventNow("SNAPSHOT_SEED", std::format(
+				"{{\"ack\":{},\"seq\":{},\"steps\":{},\"org\":[{:.1f},{:.1f},{:.1f}],\"vel\":[{:.1f},{:.1f},{:.1f}],\"cond\":{}}}",
+				tSnap.m_iAckSeq, iSwingPredSeq, iSwingPredSeq - tSnap.m_iAckSeq - 1,
+				tMv.m_vecAbsOrigin.x, tMv.m_vecAbsOrigin.y, tMv.m_vecAbsOrigin.z,
+				tMv.m_vecVelocity.x, tMv.m_vecVelocity.y, tMv.m_vecVelocity.z, bCondOn ? 1 : 0));
 			tMv.m_flForwardMove = flSaveFwd;
 			tMv.m_flSideMove = flSaveSide;
 			tMv.m_vecViewAngles = vSaveAngles;
