@@ -2847,7 +2847,11 @@ namespace
 		// geometry guarantees primer prep time; random teleports break it randomly.
 		if (!bSettling && !g_bLadderEngageFallback && g_iTestPhase != 6 && g_iTestPhase != 7)
 		{
-			g_bLadderEngageInit = true; // (no global speed convar: it would cap the player too; measured-speed fallback below gates instead)
+			// Bots capped by CLASS, not convar: sv_maxspeed is global and would cap
+			// the player too. Soldier (3) = 230 hu/s; player keeps normal demo
+			// speed and can always catch up. Measured-speed fallback below gates.
+			if (!g_bLadderEngageInit && TrickstabTestCommand("bot_changeclass 3", pLocal))
+				g_bLadderEngageInit = true;
 			CTFPlayer* pEngage = nullptr;
 			if (g_iLadderEngageEnt > 0)
 			{
