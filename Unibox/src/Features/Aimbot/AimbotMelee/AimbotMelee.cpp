@@ -4033,6 +4033,12 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 	// No record search (track lifecycle/unload timing starved the old emit):
 	// pred presses compare against resolve pose ~= live origin at smack;
 	// planted presses compare against the record the server rewinds to.
+	{
+		static int s_iRunAlive = 0;
+		if ((++s_iRunAlive % 25) == 0)
+			g_CombatTelemetry.LogEvent("RUN_ALIVE", std::format(
+				"{{\"tc\":{},\"truthTick\":{},\"age\":{},\"smack\":{:.2f},\"loc\":{},\"wep\":{}}}", I::GlobalVars->tickcount, m_iTruthTick, m_iTruthAge, pWeapon ? pWeapon->m_flSmackTime() : -99.f, pLocal ? 1 : 0, pWeapon ? 1 : 0));
+	}
 	if (m_iTruthTick >= 0 && pLocal && pWeapon)
 	{
 		if (++m_iTruthAge > 250)
