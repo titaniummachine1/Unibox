@@ -4047,7 +4047,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_vTruthPressVel = pLocal->m_vecVelocity();
 			m_iTruthCond = pLocal->InCond(TF_COND_SHIELD_CHARGE) ? 1 : 0;
 			g_CombatTelemetry.LogEvent("MELEE_TRUTH_CAPTURE", std::format(
-				"{{\"ent\":{},\"tick\":{},\"pred\":{},\"cond\":{},\"bank\":{},\"willArm\":{},\"guard\":{},\"recTick\":{},\"posed\":[{:.1f},{:.1f},{:.1f}],\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}],\"gLerp\":{},\"sLerp\":{},\"vFrac\":{:.3f},\"vDist\":{:.1f},\"pVel\":[{:.1f},{:.1f},{:.1f}],\"sOrg\":[{:.1f},{:.1f},{:.1f}],\"sVel\":[{:.1f},{:.1f},{:.1f}]}}",
+				"{{\"ent\":{},\"tick\":{},\"pred\":{},\"cond\":{},\"bank\":{},\"willArm\":{},\"guard\":{},\"recTick\":{},\"posed\":[{:.1f},{:.1f},{:.1f}],\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}],\"gLerp\":{},\"sLerp\":{},\"vFrac\":{:.3f},\"vDist\":{:.1f},\"pVel\":[{:.1f},{:.1f},{:.1f}],\"sOrg\":[{:.1f},{:.1f},{:.1f}],\"sVel\":[{:.1f},{:.1f},{:.1f}],\"duck\":{},\"duckT\":{:.3f},\"duckJ\":{:.3f},\"voZ\":{:.1f}}}",
 				m_iTruthEnt, m_iTruthTick, m_iTruthPred, m_iTruthCond,
 				F::Ticks.m_iShiftedTicks, m_bWillArmDT ? 1 : 0, m_iDTGuardFoeOff,
 				(tTarget.m_pRecord ? tTarget.m_pRecord->m_nTick : -1),
@@ -4057,7 +4057,8 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				TIME_TO_TICKS(G::Lerp), TIME_TO_TICKS(std::max(F::Backtrack.GetWishLerp(), TICK_INTERVAL)), m_flLastValidFrac, m_flLastValidDist,
 				pLocal->m_vecVelocity().x, pLocal->m_vecVelocity().y, pLocal->m_vecVelocity().z,
 				m_vForecastStartOrigin.x, m_vForecastStartOrigin.y, m_vForecastStartOrigin.z,
-				m_vForecastStartVel.x, m_vForecastStartVel.y, m_vForecastStartVel.z));
+				m_vForecastStartVel.x, m_vForecastStartVel.y, m_vForecastStartVel.z,
+				pLocal->IsDucking() ? 1 : 0, pLocal->m_flDucktime(), pLocal->m_flDuckJumpTime(), pLocal->m_vecViewOffset().z));
 			{
 				std::string szPath;
 				for (const auto& vPth : m_vForecastPath)
