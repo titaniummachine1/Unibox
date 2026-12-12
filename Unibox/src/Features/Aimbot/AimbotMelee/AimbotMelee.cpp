@@ -1194,9 +1194,25 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			}
 		}
 		const float flKT = float(bPlantExact ? iExactK : 0) * TICK_INTERVAL;
-		const Vec3 vRecOrigin = pRecord->m_vOrigin + pRecord->m_vVelocity * flKT + vAccel * (0.5f * flKT * flKT);
+		Vec3 vRecOrigin = pRecord->m_vOrigin + pRecord->m_vVelocity * flKT + vAccel * (0.5f * flKT * flKT);
 		if (bPlantExact)
+		{
+			// Prefer the movement-simulated foe record at rec+K (physics-exact
+			// stepping of the foe) over trajectory extrapolation when the
+			// forecast sim covers the pose tick (ent15 plain: 3 linear-extrap
+			// whiffs at 44hu on a fleeing bot, Bottle range 48).
+			const int iPoseTick = pRecord->m_nTick + iExactK;
+			const TickRecord* pSimPose = nullptr;
+			int iSimDt = 0x7fffffff;
+			for (const auto& tSimRec : vSimRecords)
+			{
+				const int iDt = tSimRec.m_nTick - iPoseTick;
+				if (std::abs(iDt) < std::abs(iSimDt)) { pSimPose = &tSimRec; iSimDt = iDt; }
+			}
+			if (pSimPose && std::abs(iSimDt) <= 2)
+				vRecOrigin = pSimPose->m_vOrigin + pSimPose->m_vVelocity * (float(-iSimDt) * TICK_INTERVAL);
 			m_vExactPose = vRecOrigin;
+		}
 		const Vec3 vBoxMins = vRecOrigin + pRecord->m_vMins, vBoxMaxs = vRecOrigin + pRecord->m_vMaxs;
 		const Vec3 vBodyClosest = m_vEyePos.Clamp(vBoxMins, vBoxMaxs);
 		const Vec3 vEpsilon = { 0.03125f, 0.03125f, 0.03125f };
