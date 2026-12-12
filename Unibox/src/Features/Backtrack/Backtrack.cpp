@@ -151,6 +151,12 @@ void CBacktrack::SendLerp()
 	if (m_flSentInterp != flTarget)
 	{
 		m_flSentInterp = flTarget;
+		// Sync fake interp at the source: server m_fLerpTime follows the
+		// sent cl_interp (player_lagcompensation.cpp:376), and rewind math
+		// (warp plant, GetRewindTick) reads fake - it must track sent
+		// whenever sent changes, not only on player_spawn (desync when
+		// interp var changes per phase: warp pose tick off by delta ticks).
+		m_flFakeInterp = flTarget;
 
 		auto pNetChan = reinterpret_cast<CNetChannel*>(I::EngineClient->GetNetChannelInfo());
 		if (pNetChan && I::EngineClient->IsConnected())
