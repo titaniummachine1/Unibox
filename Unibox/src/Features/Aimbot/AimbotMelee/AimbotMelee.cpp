@@ -617,10 +617,15 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		// (measured 5), so tick equality/windows are unreliable; seq-ack
 		// bounds the replay (warp choke 21 + ack lag 2 -> <=32) and the
 		// 16-tick capture window excludes previous-engagement snapshots.
+		// Replay bound = the real command being built. iSwingPredSeq
+		// (lastoutgoing+choked+1) lags it under DT/warp choke manipulation
+		// (ent11 charge: bound stopped ~6 cmds early, seed end origin 62hu
+		// behind server press origin at equal velocity).
+		const int iPressSeq = pCmd->command_number;
 		const auto& tSnap = MeleeGetServerSnapshot();
 		const int iLastAck = I::ClientState ? I::ClientState->last_command_ack : -1;
-		if (tSnap.m_bValid && tSnap.m_iTick >= I::GlobalVars->tickcount - 16 && iSwingPredSeq > 0 && tSnap.m_iAckSeq < iSwingPredSeq
-			&& iSwingPredSeq - tSnap.m_iAckSeq <= 32
+		if (tSnap.m_bValid && tSnap.m_iTick >= I::GlobalVars->tickcount - 16 && iPressSeq > 0 && tSnap.m_iAckSeq < iPressSeq
+			&& iPressSeq - tSnap.m_iAckSeq <= 32
 			&& MeleeRestoreServerSnapshot(pLocal))
 		{
 			auto& tLS = mMoveStorage[pLocal->entindex()];
@@ -639,7 +644,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			// (gamemovement.cpp:2407) -> grounded forecast eye 45hu low on
 			// jump presses (ent8 warp press3: vel_z 0 vs actual 259).
 			tMv.m_nOldButtons = iPrevBtn;
-			for (int k = tSnap.m_iAckSeq + 1; k < iSwingPredSeq; k++)
+			for (int k = tSnap.m_iAckSeq + 1; k < iPressSeq; k++)
 			{
 				const auto& tRealCmd = I::Input->m_pCommands[k % MULTIPLAYER_BACKUP];
 				tMv.m_flForwardMove = tRealCmd.forwardmove;
@@ -671,7 +676,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 				tLS.m_tGround.m_iModel = MoveModelEnum::Charge;
 			g_CombatTelemetry.LogEventNow("SNAPSHOT_SEED", std::format(
 				"{{\"ack\":{},\"seq\":{},\"steps\":{},\"org\":[{:.1f},{:.1f},{:.1f}],\"vel\":[{:.1f},{:.1f},{:.1f}],\"cond\":{}}}",
-				tSnap.m_iAckSeq, iSwingPredSeq, iSwingPredSeq - tSnap.m_iAckSeq - 1,
+				tSnap.m_iAckSeq, iPressSeq, iPressSeq - tSnap.m_iAckSeq - 1,
 				tMv.m_vecAbsOrigin.x, tMv.m_vecAbsOrigin.y, tMv.m_vecAbsOrigin.z,
 				tMv.m_vecVelocity.x, tMv.m_vecVelocity.y, tMv.m_vecVelocity.z, bCondOn ? 1 : 0));
 			tMv.m_flForwardMove = flSaveFwd;
@@ -687,7 +692,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 				s_iSnapSkipTick = I::GlobalVars->tickcount;
 				g_CombatTelemetry.LogEventNow("SNAPSHOT_SKIP", std::format(
 					"{{\"ack\":{},\"lastAck\":{},\"seq\":{},\"valid\":{},\"tick\":{},\"snapTick\":{}}}",
-					tSnap.m_iAckSeq, iLastAck, iSwingPredSeq, tSnap.m_bValid ? 1 : 0, I::GlobalVars->tickcount, tSnap.m_iTick));
+					tSnap.m_iAckSeq, iLastAck, iPressSeq, tSnap.m_bValid ? 1 : 0, I::GlobalVars->tickcount, tSnap.m_iTick));
 			}
 		}
 	}
