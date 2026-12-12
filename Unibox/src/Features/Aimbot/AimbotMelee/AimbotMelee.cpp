@@ -3889,8 +3889,10 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_vTruthPressEye = pLocal->GetShootPos();
 			m_iTruthCond = pLocal->InCond(TF_COND_SHIELD_CHARGE) ? 1 : 0;
 			g_CombatTelemetry.LogEvent("MELEE_TRUTH_CAPTURE", std::format(
-				"{{\"ent\":{},\"tick\":{},\"pred\":{},\"cond\":{},\"posed\":[{:.1f},{:.1f},{:.1f}],\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}]}}",
+				"{{\"ent\":{},\"tick\":{},\"pred\":{},\"cond\":{},\"bank\":{},\"willArm\":{},\"guard\":{},\"recTick\":{},\"posed\":[{:.1f},{:.1f},{:.1f}],\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}]}}",
 				m_iTruthEnt, m_iTruthTick, m_iTruthPred, m_iTruthCond,
+				F::Ticks.m_iShiftedTicks, m_bWillArmDT ? 1 : 0, m_iDTGuardFoeOff,
+				(tTarget.m_pRecord ? tTarget.m_pRecord->m_nTick : -1),
 				m_vTruthPosed.x, m_vTruthPosed.y, m_vTruthPosed.z,
 				m_vTruthForecastEye.x, m_vTruthForecastEye.y, m_vTruthForecastEye.z,
 				m_vTruthPressEye.x, m_vTruthPressEye.y, m_vTruthPressEye.z));
