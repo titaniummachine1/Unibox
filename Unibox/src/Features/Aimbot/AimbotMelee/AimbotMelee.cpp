@@ -1857,6 +1857,18 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			ResetWarp();
 			return false;
 		}
+		// Target teleported away mid-execution (died and respawned far side
+		// during the warp): pressing at the old dest wastes the cooldown on
+		// air. Abort the commit (warp ticks already spent; cooldown saved).
+		if (!m_bWarpSwung && (pTarget->m_vecOrigin() - m_vWarpDest).Length2D() > 256.f)
+		{
+			g_CombatTelemetry.LogEventNow("AUTOWARP_ABORT_TELEPORT", std::format(
+				"ent:{} step:{} dest:[{:.1f},{:.1f},{:.1f}] tgt:[{:.1f},{:.1f},{:.1f}]",
+				m_iWarpEnt, m_iWarpStep, m_vWarpDest.x, m_vWarpDest.y, m_vWarpDest.z,
+				pTarget->m_vecOrigin().x, pTarget->m_vecOrigin().y, pTarget->m_vecOrigin().z));
+			ResetWarp();
+			return false;
+		}
 
 		if (m_iWarpStep < m_iWarpPressAt && pWeapon->m_flSmackTime() < 0.f && !bSmackTickGrace)
 			pCmd->buttons &= ~IN_ATTACK;
