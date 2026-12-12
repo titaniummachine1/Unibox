@@ -1462,6 +1462,11 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 						if (!pBest || std::abs(pR->m_nTick - iWantTick) < std::abs(pBest->m_nTick - iWantTick))
 							pBest = pR;
 					}
+					if (!m_bTruthEyeCaptured) { /* unreachable (snapshot above) */ }
+					static thread_local int s_iTruthBranchLog = 0;
+					if ((++s_iTruthBranchLog % 20) == 1)
+						g_CombatTelemetry.LogEvent("MELEE_TRUTH_BRANCH", std::format(
+							"{{\"ent\":{},\"age\":{},\"recs\":{},\"best\":{},\"want\":{}}}", m_iTruthEnt, m_iTruthAge, int(vMTruthRecs.size()), pBest ? pBest->m_nTick : -1, iWantTick));
 					if (m_iTruthAge >= 30 || (pBest && std::abs(pBest->m_nTick - iWantTick) <= 12)) // fallback: emit with nearest record + recDiff instead of dying silent at unload
 					{
 						const Vec3 vEyeT = pLocal->GetShootPos();
