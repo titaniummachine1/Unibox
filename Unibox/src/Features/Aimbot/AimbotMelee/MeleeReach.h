@@ -106,7 +106,7 @@ namespace MeleeReach
 		// means the charge cannot be in this sequence at all.
 		const bool bChargeToggle = Vars::Aimbot::Melee::ChargeReach.Value || Vars::Aimbot::Melee::ChargeBot.Value;
 		t.m_bChargeUsable = bChargeToggle && pLocal->m_bShieldEquipped() && !bAir
-			&& pLocal->m_flChargeMeter() > 20.f;
+			&& pLocal->m_flChargeMeter() >= 100.f;   // server CanCharge: meter == 100 exactly
 		if (t.m_bChargeUsable)
 		{
 			// "Early" charges before the press, so the whole sequence rides the charge

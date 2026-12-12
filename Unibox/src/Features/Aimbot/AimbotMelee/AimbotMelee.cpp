@@ -1460,7 +1460,10 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
     float flFbRange = flRange;
     int iSolveFail = 0, iHitFail = 0, iStepFail = 0;
 
-    for (int iPhase = 0; iPhase < 2 && !bFound; ++iPhase)
+    // Phase 2 (charge-first only): full-budget plain fallback when no charge
+    // plan validates - the documented last fallback (RunAutoWarp comment).
+    const int iPhases = bChargeFirst ? 3 : 2;
+    for (int iPhase = 0; iPhase < iPhases && !bFound; ++iPhase)
     {
         bPlanCharge = (iPhase == 1) && bChargeReachReady;
         if (iPhase == 1 && !bChargeReachReady)
@@ -1468,7 +1471,11 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
         if (iPhase == 0 && bChargeFirst && !bPlainPass)
             continue;
         flUseRange = bPlanCharge ? std::max(flRange, kChargeReachDistance) : flRange;
-        flSimTurnCap = 360.f;
+        // Charge sim turns at the SERVER's charge yaw cap (~1.16 deg/cmd,
+        // tf_playermove.cpp SetupMove clamp), never instantly: a plan that
+        // steers faster than the server allows arrives somewhere the
+        // verification never traced.
+        flSimTurnCap = bPlanCharge ? CalcChargeTurnCap(pLocal) * 0.95f : 360.f;
     for (const auto& tTarget : vTargets)
     {
         if (tTarget.m_iTargetType != TargetEnum::Player || !tTarget.m_pEntity)
@@ -1879,7 +1886,7 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		// 48 range from ~150 hu (GetSwingRange returns 128 ONLY under TF_COND_SHIELD_CHARGE). Plant the
 		// IN_ATTACK2 edge here at the exact step the plan simulated so the server ChargeMove starts
 		// where the plan counted on it. Tick-count locked, never wall time.
-		if (m_bWarpUsesCharge && !m_bWarpChargePlanted && m_iWarpStep >= m_iWarpChargePressStep)
+		if (m_bWarpUsesCharge && !m_bWarpChargePlanted && m_bWarpSwung && m_iWarpStep >= m_iWarpChargePressStep)
 		{
 			pCmd->buttons |= IN_ATTACK2;
 			m_bWarpChargePlanted = true;
@@ -1897,7 +1904,7 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		// the client walks (450) while the server charges (750) and the arrival desyncs. Driving the
 		// gate from the plan step (not the runtime fire step) keeps prediction aligned with the plan
 		// on every attempt. ResetWarp clears it so it never leaks into repositioning.
-		if (m_bWarpUsesCharge && m_iWarpStep > m_iWarpChargePressStep)
+		if (m_bWarpUsesCharge && m_bWarpChargePlanted && m_iWarpStep > m_iWarpChargePressStep)
 		{
 			pLocal->m_nPlayerCond() |= (1 << TF_COND_SHIELD_CHARGE);
 			pLocal->_condition_bits() |= (1 << TF_COND_SHIELD_CHARGE);
@@ -2278,7 +2285,8 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		&& pLocal->m_flChargeMeter() >= 100.f
 		&& !pLocal->InCond(TF_COND_SHIELD_CHARGE);
 	const bool bEarlyCharge = bChargeReachReady
-		&& Vars::Aimbot::Melee::ChargeTiming.Value == Vars::Aimbot::Melee::ChargeTimingEnum::Early;
+		&& Vars::Aimbot::Melee::ChargeTiming.Value == Vars::Aimbot::Melee::ChargeTimingEnum::Early
+		&& iSmackTicks >= kEarlyChargePressStep + 1;
 	// ChargeReach-preferred (user): when enabled and charge is ready, the charge
 	// sequence is THE plan - one sim, planned and executed as a unit. Plain is
 	// used only when the target is hittable without warp budget (P=0 instant
@@ -2313,6 +2321,7 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	if (tPlan.bFound && tPlan.pBestEnt)
 	{
 		const int iPressAt = std::max(tPlan.iBestLen - iSmackTicks - 1, 0);
+		const int iChargePressAbs = tPlan.bBestCharge ? (iPressAt + WarpChargePressStep(tPlan.bBestEarly, iSmackTicks)) : -1;
 		const Vec3 vFeet = (tPlan.bBestBacktrack && tPlan.vBestTargetOrigin.Length2D() > 1.f)
 			? tPlan.vBestTargetOrigin : tPlan.pBestEnt->m_vecOrigin();
 		for (size_t t = 0; t < tPlan.vBestPlanMoves.size(); ++t)
@@ -2332,6 +2341,14 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 				const Vec3 vEye = (t < tPlan.vBestPlanPath.size() ? tPlan.vBestPlanPath[t] : tPlan.vBestDest) + vEyeOff;
 				const Vec3 vAimPos = MeleeAimPoint(vEye, vFeet + tPlan.pBestEnt->m_vecMins(), vFeet + tPlan.pBestEnt->m_vecMaxs());
 				vAim = Math::CalcAngle(vEye, vAimPos);
+				// Charge steps replay the PLANNER yaw verbatim (turn-capped sim):
+				// the server moves along cmd viewangles.y while charging, so a
+				// recomputed forecast-aim yaw here bends the charge off the
+				// verified path. The press-step tick IS the rotate tick: it
+				// carries the launch yaw, charge movement starts next tick.
+				if (tPlan.bBestCharge && int(t) >= iChargePressAbs)
+					vAim = { 0.f, int(t) == iChargePressAbs ? tPlan.flPlannedLaunchYaw
+						: (t < tPlan.vBestPlanYaws.size() ? tPlan.vBestPlanYaws[t] : vAim.y), 0.f };
 			}
 			const auto vCmd = MeleeWorldToCommand(vAim.y, tPlan.vBestPlanMoves[t].x, tPlan.vBestPlanMoves[t].y);
 			m_vWarpPlanCmds.push_back({ vAim, vCmd[0], vCmd[1] });
@@ -2858,7 +2875,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				if (bTriggerCharge)
 				{
 					bool bBaseAlreadyHits = false;
-					if (!bEarly && !m_bWarpCommitting && m_iChargeTarget > 0)
+					if (!m_bWarpCommitting && m_iChargeTarget > 0)
 					{
 						if (auto pE = I::ClientEntityList->GetClientEntity(m_iChargeTarget); pE && !pE->IsDormant())
 						{
