@@ -3280,7 +3280,9 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		// Trace from the predicted resolve eye with the press aim against BOTH
 		// the record pose CanHit used and the live velocity-extrapolated pose
 		// at resolve time; press only if both connect. Retry next tick otherwise.
-		if (pWeapon->GetWeaponID() != TF_WEAPON_KNIFE && tTarget.m_pEntity->IsPlayer())
+		// BISECT 2026-12-12: gate disabled to isolate warp-phase whiff regression
+		// (passes predated it). Re-enable once the responsible sub-check is found.
+		if (false && pWeapon->GetWeaponID() != TF_WEAPON_KNIFE && tTarget.m_pEntity->IsPlayer())
 		{
 			auto pEntV = tTarget.m_pEntity->As<CTFPlayer>();
 			float flPingV = 0.f;
