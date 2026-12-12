@@ -2619,6 +2619,10 @@ namespace
 	void TrickstabTestLadderTick(CTFPlayer* pLocal, CUserCmd* pCmd)
 	{
 		const float flNow = I::GlobalVars->curtime;
+		// Settle window: no swing windows and no kill credit during the first
+		// 2 s after phase start (load/teleport/bot spawn transients; swings the
+		// aimbot fires before rig control stabilizes are not ladder swings).
+		const bool bSettling = flNow - g_flTestPhaseStart < 2.f;
 		if (!g_bLadderSeeded)
 		{
 			g_bLadderSeeded = true;
@@ -2628,7 +2632,7 @@ namespace
 
 		// Enemy tracking: alive -> dead transitions are the kills.
 		const auto vCur = LadderSnapshotEnemies(pLocal);
-		if (g_bLadderSeeded && !g_vLadderPrev.empty())
+		if (g_bLadderSeeded && !g_vLadderPrev.empty() && !bSettling)
 		{
 			for (const auto& tPrev : g_vLadderPrev)
 			{
@@ -2674,7 +2678,7 @@ namespace
 		// load (pressed under the pre-rig config) is not this run's swing.
 		if (!g_bLadderPrimed)
 			g_bLadderPrimed = true;
-		else if ((bSmack && !g_bLadderPrevSmack) || (bDT && !g_bLadderPrevDT) || (bWarp && !g_bLadderPrevWarp))
+		else if (!bSettling && ((bSmack && !g_bLadderPrevSmack) || (bDT && !g_bLadderPrevDT) || (bWarp && !g_bLadderPrevWarp)))
 		{
 			LadderSwing_t tSwing;
 			tSwing.flDeadline = flNow + 1.5f;
