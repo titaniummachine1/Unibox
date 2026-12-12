@@ -1942,11 +1942,11 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 				: -1.f;
 			Target_t tLive{ pTarget, TargetEnum::Player, pTarget->GetCenter(), Math::CalcAngle(vEyeNow, pTarget->GetCenter()), 0.f, 0.f, 0 };
 			const bool bSolvedLive = !bChargePending && SolveWarpAim(tLive, pLocal, pWeapon, vEyeNow, flLiveRange);
-			// The plan is authoritative (trickstab pattern): a committed warp knows its
-			// own movement exactly, and backtrack freezes the foe at the verified record.
-			// So the swing uses the plan's aim + record - NOT a live re-solve, which would
-			// pick a different record/aim than the one the hit was verified against and whiff.
-			// bSolvedLive is kept only as a charge-steering/telemetry hint.
+			// The plan aim is the default (trickstab pattern): a committed warp knows
+			// its own movement exactly, and backtrack freezes the foe at the verified
+			// record. The one sanctioned deviation is the execution-time re-verify
+			// below, which re-aims ONLY from a trace that connects this tick (never
+			// a blind live re-solve). bSolvedLive is a charge-steering/telemetry hint.
 
 			// Execution-time re-verify/re-aim, EVERY tick of the swing window:
 			// the resolving command is written during execution, so aim
@@ -2208,8 +2208,8 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	//   verbatim (angles + forward/side) and the charge press at the plan's
 	//   step; the swing tick rewinds tick_count to the verified record
 	//   (PlantAttackTick) so the server resolves the foe at exactly the
-	//   simulated state. Do NOT re-aim live inside a commit - it desyncs
-	//   execution from the verified plan.
+	//   simulated state. Execution-time re-verify may re-aim (trace-verified
+	//   only) when the foe deviated from the forecast pose mid-flight.
 	// ────────────────────────────────────────────────────────────────────────
 	if (!Vars::Aimbot::Melee::AutoWarp.Value || pWeapon->GetWeaponID() == TF_WEAPON_KNIFE)
 	{
