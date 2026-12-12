@@ -3953,13 +3953,14 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_vTruthPressEye = pLocal->GetShootPos();
 			m_iTruthCond = pLocal->InCond(TF_COND_SHIELD_CHARGE) ? 1 : 0;
 			g_CombatTelemetry.LogEvent("MELEE_TRUTH_CAPTURE", std::format(
-				"{{\"ent\":{},\"tick\":{},\"pred\":{},\"cond\":{},\"bank\":{},\"willArm\":{},\"guard\":{},\"recTick\":{},\"posed\":[{:.1f},{:.1f},{:.1f}],\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}]}}",
+				"{{\"ent\":{},\"tick\":{},\"pred\":{},\"cond\":{},\"bank\":{},\"willArm\":{},\"guard\":{},\"recTick\":{},\"posed\":[{:.1f},{:.1f},{:.1f}],\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}],\"gLerp\":{},\"sLerp\":{}}}",
 				m_iTruthEnt, m_iTruthTick, m_iTruthPred, m_iTruthCond,
 				F::Ticks.m_iShiftedTicks, m_bWillArmDT ? 1 : 0, m_iDTGuardFoeOff,
 				(tTarget.m_pRecord ? tTarget.m_pRecord->m_nTick : -1),
 				m_vTruthPosed.x, m_vTruthPosed.y, m_vTruthPosed.z,
 				m_vTruthForecastEye.x, m_vTruthForecastEye.y, m_vTruthForecastEye.z,
-				m_vTruthPressEye.x, m_vTruthPressEye.y, m_vTruthPressEye.z));
+				m_vTruthPressEye.x, m_vTruthPressEye.y, m_vTruthPressEye.z,
+				TIME_TO_TICKS(G::Lerp), TIME_TO_TICKS(std::max(F::Backtrack.GetWishLerp(), TICK_INTERVAL))));
 			m_bTruthEyeCaptured = 0;
 		}
 			F::AutoTrickstab.NotePressed();
@@ -4063,7 +4064,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			// exactly at the pose the swing trace verified. DT bursts already
 			// freeze tick_count - never overwrite those.
 			if (m_iMeleePlantRecordTick > 0 && !F::Ticks.m_bDoubletap)
-				pCmd->tick_count = m_iMeleePlantRecordTick + TIME_TO_TICKS(G::Lerp) + 3; // +3: inside 200ms guard budget (see bPlantExact)
+				pCmd->tick_count = m_iMeleePlantRecordTick + TIME_TO_TICKS(std::max(F::Backtrack.GetWishLerp(), TICK_INTERVAL)) + 3; // server lerp (MAX(sent,1/rate)) + guard offset
 			else if (m_iMeleePlantRecordTick > 0 && F::Ticks.m_bDoubletap)
 				m_iMeleePlantRecordTick = -1;
 		}
@@ -4230,7 +4231,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				int iPos = 0;
 				for (int iE = 0; iE < 3; iE++)
 				{
-					for (int iF = -1; iF <= 1; iF++)
+					for (int iF = -2; iF <= 2; iF++)
 					{
 						const Vec3 vFoeP = m_vTruthPosed + m_vTruthVel * (float(iF) * TICK_INTERVAL);
 						pT->m_vecOrigin() = vFoeP;
@@ -4241,7 +4242,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 					}
 					szBracket[iPos++] = '/';
 				}
-				szBracket[12] = '\0';
+				szBracket[18] = '\0';
 			}
 			pT->m_vecOrigin() = m_vTruthPosed;
 			pT->SetAbsOrigin(m_vTruthPosed);
