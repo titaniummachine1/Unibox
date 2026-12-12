@@ -3171,6 +3171,44 @@ namespace
 				// schemas and wrecks spawn setup. Charge phases (warp/charge/angle)
 				// additionally require a shield; without one ChargeReach can never
 				// arm, so warn loudly instead of letting the phase whiff mysteriously.
+				// Force canonical test melee (user): stock Bottle via the engine's
+				// own loadout equip (EquipItemInLoadout) + immediate active-weapon
+				// view assign, then one joinclass respawn so the weapon spawns as
+				// Bottle. No itemtest (breaks spawns). Audit below verifies:
+				// meleeDef==1 and speed==280 (Skullcutter reads 238).
+				{
+					const int iDefNow = pWep ? pWep->m_iItemDefinitionIndex() : -1;
+					if (g_iTestPhase != 0 && iDefNow != Demoman_t_Bottle && iDefNow != Demoman_t_BottleR)
+					{
+						static void* s_pLastForcedWeapon = nullptr;
+						if (auto pMgr = I::TFInventoryManager())
+						{
+							if (auto pInv = pMgr->GetLocalInventory())
+							{
+								const auto vUUIDs = pInv->GetItemsOfItemDef(Demoman_t_Bottle);
+								if (!vUUIDs.empty())
+									pMgr->EquipItemInLoadout(TF_CLASS_DEMOMAN, 2, vUUIDs[0]);
+							}
+						}
+						if (s_pLastForcedWeapon != pWep)
+						{
+							s_pLastForcedWeapon = pWep;
+							if (auto pMgr = I::TFInventoryManager())
+							{
+								if (auto pInv = pMgr->GetLocalInventory())
+								{
+									if (auto pBottleView = pInv->GetFirstItemOfItemDef(Demoman_t_Bottle))
+									{
+										if (auto pView = reinterpret_cast<CEconItemView*>(pWep->GetAttributeContainerItem()))
+											S::CEconItemView_Assign.Call<void>(pView, pBottleView);
+									}
+								}
+							}
+							TrickstabTestCommand("joinclass demoman", pLocal);
+						}
+						return false; // respawn with Bottle loadout; SetupPhase re-enters
+					}
+				}
 				static int s_iAuditedPhase = -1;
 				if (g_iTestPhase != 0 && s_iAuditedPhase != g_iTestPhase)
 				{
@@ -3200,7 +3238,7 @@ namespace
 					{
 						std::ofstream tAuditFile("C:/gitProjects/amalgam-unibox/output/trickstab_unit_test.txt", std::ios_base::app);
 						if (tAuditFile)
-							tAuditFile << std::format("SETUP phase={} meleeDef={} bottle={} shield={} shieldDef={} shieldCancels={} chargePhase={}\n", g_iTestPhase, iDef, bBottle ? 1 : 0, bShield ? 1 : 0, iShieldDef, bShieldCancels ? 1 : 0, bChargePhase ? 1 : 0);
+							tAuditFile << std::format("SETUP phase={} meleeDef={} bottle={} shield={} shieldDef={} shieldCancels={} speed={:.0f} chargePhase={}\n", g_iTestPhase, iDef, bBottle ? 1 : 0, bShield ? 1 : 0, iShieldDef, bShieldCancels ? 1 : 0, pLocal->CalculateMaxSpeed(), bChargePhase ? 1 : 0);
 					}
 					if (!bBottle)
 						SDK::Output("trickstab_test", std::format("Setup audit: melee itemdef {} active (stock Bottle {} preferred: no speed modifier, stock swing). Results may not reproduce across loadouts.", iDef, (int)Demoman_t_Bottle).c_str(), SUCCESS_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST | OUTPUT_MENU | OUTPUT_DEBUG, ICON_MD_INFO);
