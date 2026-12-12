@@ -102,6 +102,8 @@ public:
 	int m_iTruthEnt = 0, m_iTruthTick = -1, m_iTruthAge = 0, m_iTruthPred = 0;
 	Vec3 m_vTruthPosed = {};
 	Vec3 m_vTruthForecastEye = {}, m_vTruthPressEye = {};
+	Vec3 m_vTruthSmackEye = {};
+	int m_bTruthEyeCaptured = 0;
 	int m_iTruthCond = 0;
 	// Single truth for DT armability this tick (forecast cancel timing,
 	// margin exemption and closure guard all read it; mirrors the

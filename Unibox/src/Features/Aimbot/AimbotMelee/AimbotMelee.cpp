@@ -1370,6 +1370,11 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 			m_iTruthTick = -1;
 		else if (I::GlobalVars->tickcount >= m_iTruthTick + MeleeTiming::ResolveCommands(pWeapon) + 6) // ungated like DECIDE; +6 lets the smack-tick record arrive over the network
 		{
+			if (!m_bTruthEyeCaptured)
+			{
+				m_vTruthSmackEye = pLocal->GetShootPos(); // actual eye at ~smack tick (turn-back-free divergence measure)
+				m_bTruthEyeCaptured = 1;
+			}
 			if (auto pE = reinterpret_cast<CBaseEntity*>(I::ClientEntityList->GetClientEntity(m_iTruthEnt)))
 			{
 				static thread_local std::vector<TickRecord*> vMTruthRecs = {};
@@ -1390,8 +1395,9 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 						const Vec3 vEyeT = pLocal->GetShootPos();
 						const Vec3 vClosestT = vEyeT.Clamp(pE->m_vecOrigin() + pE->m_vecMins(), pE->m_vecOrigin() + pE->m_vecMaxs());
 						const float flGapNow = vEyeT.DistTo(vClosestT);
+						const float flEyeErr = m_vTruthForecastEye.DistTo(m_vTruthSmackEye);
 						g_CombatTelemetry.LogEvent("MELEE_TRUTH", std::format(
-							"{{\"ent\":{},\"pred\":{},\"pressTick\":{},\"recTick\":{},\"posed\":[{:.2f},{:.2f},{:.2f}],\"actual\":[{:.2f},{:.2f},{:.2f}],\"err\":{:.2f},\"gapNow\":{:.1f},\"cond\":{},\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}],\"nowEye\":[{:.1f},{:.1f},{:.1f}]}}",
+							"{{\"ent\":{},\"pred\":{},\"pressTick\":{},\"recTick\":{},\"posed\":[{:.2f},{:.2f},{:.2f}],\"actual\":[{:.2f},{:.2f},{:.2f}],\"err\":{:.2f},\"gapNow\":{:.1f},\"cond\":{},\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}],\"nowEye\":[{:.1f},{:.1f},{:.1f}],\"smackEye\":[{:.1f},{:.1f},{:.1f}],\"eyeErr\":{:.1f}}}",
 							m_iTruthEnt, m_iTruthPred, m_iTruthTick, pBest->m_nTick,
 							m_vTruthPosed.x, m_vTruthPosed.y, m_vTruthPosed.z,
 							pBest->m_vOrigin.x, pBest->m_vOrigin.y, pBest->m_vOrigin.z,
@@ -1399,7 +1405,8 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 							flGapNow, m_iTruthCond,
 							m_vTruthForecastEye.x, m_vTruthForecastEye.y, m_vTruthForecastEye.z,
 							m_vTruthPressEye.x, m_vTruthPressEye.y, m_vTruthPressEye.z,
-							pLocal->GetShootPos().x, pLocal->GetShootPos().y, pLocal->GetShootPos().z));
+							pLocal->GetShootPos().x, pLocal->GetShootPos().y, pLocal->GetShootPos().z,
+							m_vTruthSmackEye.x, m_vTruthSmackEye.y, m_vTruthSmackEye.z, flEyeErr));
 						m_iTruthTick = -1;
 					}
 				}
@@ -1444,7 +1451,7 @@ static bool MeleeStepToward(CTFPlayer* pLocal, CTFPlayer* pTarget, float flSimTu
 	const bool bMove = vTo.Length2D() >= 1.f;
 	float flYaw = bMove ? Math::Rad2Deg(atan2f(vTo.y, vTo.x)) : tS.m_flViewYaw;
 	if (bCharge)
-		flYaw = Math::NormalizeAngle(tS.m_flViewYaw + std::clamp(Math::DeltaAngle(flYaw, tS.m_flViewYaw), -flSimTurnCap, flSimTurnCap));
+		flYaw = tS.m_flViewYaw; // yaw LOCKED at launch (user): set >=1 tick before charge initiation, never adjusted during the plan - execution replays it verbatim
 	tS.m_flViewYaw = flYaw;
 	tS.m_MoveData.m_vecViewAngles = { 0.f, flYaw, 0.f };
 	tS.m_MoveData.m_flForwardMove = bMove ? 450.f : 0.f;
@@ -1897,6 +1904,11 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
             if (vToC.Length2D() >= 1.f)
             {
                 const float flLaunchYaw = Math::Rad2Deg(atan2f(vToC.y, vToC.x));
+                if (std::abs(Math::DeltaAngle(flLaunchYaw, tCharge.m_flViewYaw)) > flSimTurnCap)
+                {
+                    iStepFail++;
+                    return false; // lock-on not achieved >=1 tick before charge: plan invalid, keep searching
+                }
                 tCharge.m_flViewYaw = flLaunchYaw;
                 tCharge.m_MoveData.m_vecViewAngles = { 0.f, flLaunchYaw, 0.f };
             }
@@ -1931,7 +1943,13 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
                     Vec3 vTo = vCoastL.Clamp(vFeetL + pTarget->m_vecMins(), vFeetL + pTarget->m_vecMaxs()) - vCoastL;
                     vTo.z = 0.f;
                     if (vTo.Length2D() >= 1.f)
-                        tL.m_flViewYaw = Math::Rad2Deg(atan2f(vTo.y, vTo.x));
+                        { const float flLaunchYawL = Math::Rad2Deg(atan2f(vTo.y, vTo.x));
+                        if (std::abs(Math::DeltaAngle(flLaunchYawL, tL.m_flViewYaw)) > flSimTurnCap)
+                        {
+                            iStepFail++;
+                            return false; // lock-on not achieved >=1 tick before charge: plan invalid, keep searching
+                        }
+                        tL.m_flViewYaw = flLaunchYawL; }
                     flPlannedLaunchYaw = tL.m_flViewYaw;
                     fStartChargeSim(tL);
                 }
@@ -3752,6 +3770,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_vTruthForecastEye = m_vEyePos;
 			m_vTruthPressEye = pLocal->GetShootPos();
 			m_iTruthCond = pLocal->InCond(TF_COND_SHIELD_CHARGE) ? 1 : 0;
+			m_bTruthEyeCaptured = 0;
 		}
 			F::AutoTrickstab.NotePressed();
 			m_flPressRange = m_flRange;
