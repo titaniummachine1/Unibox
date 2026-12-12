@@ -24,6 +24,18 @@ struct SentBatch_t
 	int m_iBy = -1;
 };
 
+// Every writer of m_bWarp must name itself here. Only the peek owns the
+// command stream through an active FakePeek roll, so only Peek is exempt from
+// yielding the roll when a warp takes the stream.
+enum class EWarpOwner
+{
+	None,
+	Peek,
+	Generic,
+	Melee,
+	Trickstab
+};
+
 class CTicks
 {
 private:
@@ -36,7 +48,7 @@ private:
 	};
 	CIndicatorCache<DrawCache_t> m_tDrawCache = {};
 
-	void SendMoveFunc();
+	bool SendMoveFunc();
 	bool CanSendMove(bool bFinalTick);
 	void MoveFunc(float accumulated_extra_samples, bool bFinalTick);
 	void MoveManage();
@@ -102,6 +114,18 @@ public:
 	Vec3* GetShootAngle();
 	bool IsTimingUnsure();
 
+	// Shared warp-goal arithmetic: goal that releases exactly iTicks. Every
+	// claim site uses it so the bank math cannot silently drift apart.
+	int ReleaseGoal(int iTicks);
+
+	// Post-warp recharge blackout: HoldRecharge starts a hold at warp release
+	// (skipped if damage landed since the claim tick, so a mid-warp stab
+	// resumes recharge instantly); enemy damage/kill clears it, kills also
+	// spike +4 bank clamped to max.
+	void HoldRecharge(int iTicks, int iSinceTick);
+	void OnEnemyDamage(IGameEvent* pEvent);
+	void OnEnemyKill(IGameEvent* pEvent);
+
 	static double PacketTime(bool bLoopback);
 	void ObserveServerTick();
 	bool AdjustTickbase(CTFPlayer* pPlayer, int iCommand);
@@ -109,6 +133,7 @@ public:
 
 	bool m_bDoubletap = false;
 	bool m_bWarp = false;
+	EWarpOwner m_eWarpOwner = EWarpOwner::None;
 	bool m_bRecharge = false;
 	bool m_bRechargeQueue = false;
 	bool m_bAntiWarp = false;
@@ -122,6 +147,12 @@ public:
 	int m_iMaxUsrCmdProcessTicks = 24;
 	int m_iMaxShift = MAX_COMMANDS;
 	int m_iDeficit = 0;
+	int m_iPostWarpHold = 0;
+	int m_iLastDamageTick = 0;
+	// Sequence-active blackout end (same cadence as damage): recharge resumes
+	// after execution + damage, else 7 ticks past sequence end.
+	int m_iSequenceEndTick = 0;
+	int m_iSequenceStartTick = 0;
 };
 
 ADD_FEATURE(CTicks, Ticks);

@@ -459,6 +459,7 @@
     <ClCompile Include="src\Features\Aimbot\AimbotGlobal\AimbotGlobal.cpp" />
     <ClCompile Include="src\Features\Aimbot\AimbotHitscan\AimbotHitscan.cpp" />
     <ClCompile Include="src\Features\Aimbot\AimbotMelee\AimbotMelee.cpp" />
+    <ClCompile Include="src\Features\Aimbot\AimbotMelee\AutoTrickstab.cpp" />
     <ClCompile Include="src\Features\Aimbot\AimbotProjectile\AimbotProjectile.cpp" />
     <ClCompile Include="src\Features\Aimbot\AimbotProjectile\AimbotSpecial.cpp" />
     <ClCompile Include="src\Features\Aimbot\AimbotProjectile\AimbotPasstime.cpp" />
@@ -537,6 +538,7 @@
     <ClCompile Include="src\Features\PacketManip\AntiAim\AntiAim.cpp" />
     <ClCompile Include="src\Features\PacketManip\FakeLag\FakeLag.cpp" />
     <ClCompile Include="src\Features\PacketManip\PacketManip.cpp" />
+    <ClCompile Include="src\Features\PacketManip\PacketBuffer\PacketBuffer.cpp" />
     <ClCompile Include="src\Features\Players\PlayerCore.cpp" />
     <ClCompile Include="src\Features\Players\PlayerUtils.cpp" />
     <ClCompile Include="src\Features\Resolver\Resolver.cpp" />
@@ -755,6 +757,8 @@
     <ClInclude Include="src\Features\Aimbot\AimbotGlobal\AimbotGlobal.h" />
     <ClInclude Include="src\Features\Aimbot\AimbotHitscan\AimbotHitscan.h" />
     <ClInclude Include="src\Features\Aimbot\AimbotMelee\AimbotMelee.h" />
+    <ClInclude Include="src\Features\Aimbot\AimbotMelee\AutoTrickstab.h" />
+    <ClInclude Include="src\Features\Aimbot\AimbotMelee\MeleePreview.h" />
     <ClInclude Include="src\Features\Aimbot\AimbotProjectile\AimbotProjectile.h" />
     <ClInclude Include="src\Features\Aimbot\AimbotProjectile\ProjProfiler.h" />
     <ClInclude Include="src\Features\Aimbot\AutoAirblast\AutoAirblast.h" />
@@ -812,6 +816,7 @@
     <ClInclude Include="src\Features\PacketManip\AntiAim\AntiAim.h" />
     <ClInclude Include="src\Features\PacketManip\FakeLag\FakeLag.h" />
     <ClInclude Include="src\Features\PacketManip\PacketManip.h" />
+    <ClInclude Include="src\Features\PacketManip\PacketBuffer\PacketBuffer.h" />
     <ClInclude Include="src\Features\Resolver\Resolver.h" />
     <ClInclude Include="src\Features\Simulation\CartSim\CartSim.h" />
     <ClInclude Include="src\Features\Simulation\MovementSimulation\MovementSimulation.h" />
@@ -1136,6 +1141,11 @@
     <None Include="src\Features\Visuals\Glow\BuildShaders.ps1" />
   </ItemGroup>
   <ItemGroup>
+  </ItemGroup>
+  <ItemGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64' and '$(UniboxUnitTest)'=='true'">
+    <ClCompile Update="src\Features\Aimbot\AimbotMelee\AutoTrickstab.cpp;src\Features\Createmove\Createmove.cpp;src\Hooks\CHLClient_FrameStageNotify.cpp">
+      <PreprocessorDefinitions>TRICKSTAB_UNIT_TEST;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+    </ClCompile>
   </ItemGroup>
   <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
   <ImportGroup Label="ExtensionTargets">

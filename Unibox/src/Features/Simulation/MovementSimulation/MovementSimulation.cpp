@@ -2076,6 +2076,99 @@ bool CMovementSimulation::Initialize(CBaseEntity* pEntity, MoveStorage& tMoveSto
 	return true;
 }
 
+// RCS (resolved-coast steering) is a direction probe, not an extra game tick:
+//   1. Copy only the physical state needed for one tick; clear player input.
+//   2. Apply the same gravity, friction, speed caps and forced charge movement
+//      as StepTick, but do not trace, collide, jump, cache or mutate tSource.
+//   3. Return the unobstructed end position. The caller aims from that point,
+//      then runs the real tick from the unchanged original state with the
+//      selected input. Only that second tick performs collision handling.
+// A shield charge is an engine-imposed force, not user input, and therefore
+// still accelerates during the neutral-input probe.
+Vec3 MeleeRcsCoastNoCollision(const MoveStorage& tSource)
+{
+	MoveStorage tProbe = {};
+	tProbe.m_MoveData = tSource.m_MoveData;
+	tProbe.m_tPhysics = tSource.m_tPhysics;
+	tProbe.m_bLocal = tSource.m_bLocal;
+	tProbe.m_bOnGround = tSource.m_bOnGround;
+	tProbe.m_bDucked = tSource.m_bDucked;
+	tProbe.m_iWaterLevel = tSource.m_iWaterLevel;
+	tProbe.m_flSurfaceFriction = tSource.m_flSurfaceFriction;
+	tProbe.m_bLostFooting = tSource.m_bLostFooting;
+	tProbe.m_bAirCurrent = tSource.m_bAirCurrent;
+	tProbe.m_bParachute = tSource.m_bParachute;
+	tProbe.m_bCharging = tSource.m_bCharging && tSource.m_flChargeMeter - tSource.m_flChargeDrain > 0.f;
+	tProbe.m_flViewYaw = tSource.m_flViewYaw;
+	tProbe.m_tGround = tProbe.m_tAir = { tProbe.m_bCharging ? MoveModelEnum::Charge : MoveModelEnum::Input };
+	tProbe.m_MoveData.m_flForwardMove = tProbe.m_MoveData.m_flSideMove = tProbe.m_MoveData.m_flUpMove = 0.f;
+	if (tSource.m_bCharging && !tProbe.m_bCharging)
+	{
+		tProbe.m_MoveData.m_flMaxSpeed = tSource.m_flChargeExitSpeed;
+		tProbe.m_tPhysics.m_flAirCap = tSource.m_flChargeExitCap;
+	}
+
+	auto& mv = tProbe.m_MoveData;
+	const auto& physics = tProbe.m_tPhysics;
+	Vec3& v = mv.m_vecVelocity;
+	const bool bWater = tProbe.m_iWaterLevel > 1;
+	const float flHalfGravity = physics.m_flGravity * TICK_INTERVAL * 0.5f;
+	if (tProbe.m_bParachute && !tProbe.m_bOnGround && !bWater && v.z < 0.f)
+	{
+		v.z = std::max(v.z, physics.m_flParachuteZ);
+		const float flDrag = physics.m_flParachuteXY;
+		const float flX = fabsf(v.x) > flDrag ? (fabsf(v.x) - flDrag) / 3.f - 10.f : 0.f;
+		const float flY = fabsf(v.y) > flDrag ? (fabsf(v.y) - flDrag) / 3.f - 10.f : 0.f;
+		v.x = std::clamp(v.x, -flDrag - flX, flDrag + flX);
+		v.y = std::clamp(v.y, -flDrag - flY, flDrag + flY);
+	}
+	if (!tProbe.m_bOnGround && !bWater)
+		v.z -= flHalfGravity;
+	ClampVelocity(v, physics.m_flMaxVelocity);
+
+	Vec3 vWish = {};
+	float flWishSpeed = 0.f;
+	if (bWater)
+	{
+		GetWish(tProbe, tProbe.m_bOnGround, vWish, flWishSpeed);
+		if (flWishSpeed > 0.f)
+			flWishSpeed = std::min(flWishSpeed, mv.m_flMaxSpeed) * 0.8f;
+		else
+			vWish = { 0.f, 0.f, -1.f }, flWishSpeed = 48.f;
+		float flNewSpeed = 0.f;
+		const float flSpeed = v.Length();
+		if (flSpeed > 0.f)
+		{
+			flNewSpeed = std::max(0.f, flSpeed - TICK_INTERVAL * flSpeed * physics.m_flFriction * tProbe.m_flSurfaceFriction);
+			if (flNewSpeed < 0.1f) flNewSpeed = 0.f;
+			v *= flNewSpeed / flSpeed;
+		}
+		const float flMissing = flWishSpeed - flNewSpeed;
+		if (flWishSpeed >= 0.1f && flMissing > 0.f)
+			v += vWish * std::min(physics.m_flAccelerate * flWishSpeed * TICK_INTERVAL * tProbe.m_flSurfaceFriction, flMissing);
+	}
+	else if (tProbe.m_bOnGround)
+	{
+		v.z = 0.f;
+		GroundFriction(v, tProbe.m_flSurfaceFriction, physics);
+		GetWish(tProbe, true, vWish, flWishSpeed);
+		GroundAccelerate(v, vWish, flWishSpeed, tProbe.m_flSurfaceFriction, tProbe.m_bLostFooting, physics);
+		const float flCap = GroundCap(mv.m_flMaxSpeed, tProbe.m_bLostFooting, tProbe.m_bCharging, physics.m_flChargeSpeed);
+		ClampSpeed2D(v, flCap);
+		ClampBackSpeed(v, mv.m_vecViewAngles.y, flCap, physics);
+		if (v.Length() < 1.f)
+			v = {};
+	}
+	else
+	{
+		GetWish(tProbe, false, vWish, flWishSpeed);
+		const float flCurrent = tProbe.m_bAirCurrent ? physics.m_flAirCurrentFriction : 1.f;
+		const float flAccel = physics.m_flAirAccelerate * (tProbe.m_bAirCurrent ? physics.m_flAirCurrentControl : 1.f);
+		AirAccelerate(v, vWish, flWishSpeed, physics.m_flAirCap, flAccel, tProbe.m_flSurfaceFriction * flCurrent);
+	}
+	return mv.m_vecAbsOrigin + v * TICK_INTERVAL;
+}
+
 void CMovementSimulation::StepTick(MoveStorage& tMoveStorage, bool bPath, RunTickCallback* pCallback)
 {
 	PROJ_ZONE(MoveTick);

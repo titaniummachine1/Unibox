@@ -3,11 +3,14 @@
 #ifndef TEXTMODE
 
 #include "Components.h"
+#include "../../CritHack/CritRefillSettings.h"
+#include "../../Aimbot/AimbotMelee/MeleePreview.h"
 #include "../../AntiCheatCompatibility/AntiCheatCompatibility.h"
 #include "../../Configs/Configs.h"
 #include "../../Binds/Binds.h"
 #include "../../Players/PlayerUtils.h"
 #include "../../Misc/AutoQueue/MvmQueue.h"
+#include "../../Misc/SmartAvoid.h"
 #include "../../Misc/Radio/Radio.h"
 #include "../../Simulation/ProjectileSimulation/ProjectileSimulation.h"
 #include "../../../Utils/Log/Log.h"
@@ -165,6 +168,11 @@ static void AimbotGeneral()
 			FToggle(Vars::CritHack::ForceCrits);
 			FToggle(Vars::CritHack::AvoidRandomCrits);
 			FToggle(Vars::CritHack::AlwaysMeleeCrit);
+			FToggle(Vars::CritHack::MeleeRefillEnabled);
+			PushTransparent(!Vars::CritHack::MeleeRefillEnabled.Value);
+			FSlider(Vars::CritHack::MeleeRefillTarget);
+			FTooltip("Maintain this many available melee crits by swinging at air when no target can be reached before the swing and cooldown finish. 0 disables.");
+			PopTransparent();
 			FToggle(Vars::CritHack::CritEffects);
 		}
 		PopDisabled();
@@ -198,6 +206,7 @@ static void AimbotGeneral()
 			if (DebugRow("Backtrack"))
 			{
 				FSlider(Vars::Backtrack::Offset);
+				FToggle(Vars::Backtrack::AllowFutureTicks);
 
 				EndPopup();
 			}
@@ -231,6 +240,8 @@ static void AimbotWeapons()
 		PushTransparent(!Vars::Aimbot::Hitscan::SpreadOptimization.Value);
 		{
 			FSlider(Vars::Aimbot::Hitscan::SpreadHitChance);
+			FToggle(Vars::Aimbot::Hitscan::SpreadFullPattern);
+			FTooltip("Gate on the WHOLE pattern landing instead of at least one pellet. Stricter: only reachable while the target is wide enough to swallow the spread cone, i.e. close range.");
 		}
 		PopTransparent();
 	} EndSection();
@@ -239,7 +250,47 @@ static void AimbotWeapons()
 		FToggle(Vars::Aimbot::Melee::AutoBackstab);
 		FToggle(Vars::Aimbot::Melee::IgnoreRazorback);
 		FToggle(Vars::Aimbot::Melee::SwingPrediction);
+		// Reverse causality is its own feature, not a sub-option of swing prediction: when it
+		// is armed it owns the press, and swing prediction is inert. It must be toggleable on
+		// its own so it can be tested with prediction switched off entirely.
+		FToggle(Vars::Aimbot::Melee::ReverseCausality);
+		FTooltip("Reverse causality swing: the press and its proven aim are written back into the held command window, so the smack resolves on the newest command instead of 13 ticks after the press. Needs Fakelag -> Fake lag buffer. While it is armed, swing prediction does not run.");
 		FToggle(Vars::Aimbot::Melee::WhipTeam);
+		FToggle(Vars::Aimbot::Melee::AutoTrickstab);
+		PushTransparent(!Vars::Aimbot::Melee::AutoTrickstab.Value);
+		{
+			FToggle(Vars::Aimbot::Melee::TrickstabDraw);
+			FTooltip("Shows the current simulated stab paths, with one marker per simulated tick.");
+			FColorPicker(Vars::Aimbot::Melee::TrickstabPathColor);
+			FToggle(Vars::Aimbot::Melee::TrickstabAssist);
+			PushTransparent(!Vars::Aimbot::Melee::TrickstabAssist.Value);
+			{
+				FDropdown(Vars::Aimbot::Melee::TrickstabSide);
+			}
+			PopTransparent();
+		}
+		PopTransparent();
+		FToggle(Vars::Aimbot::Melee::AutoWarp);
+		PushTransparent(!Vars::Aimbot::Melee::AutoWarp.Value);
+		{
+			FToggle(Vars::Aimbot::Melee::WarpDraw);
+			FTooltip("Tick marks show the simulated foot path to impact. The white cross marks your live position. Green/red shows whether the simulation passed the melee check.");
+			FColorPicker(Vars::Aimbot::Melee::WarpInRangeColor);
+			FColorPicker(Vars::Aimbot::Melee::WarpOutOfRangeColor);
+		}
+		PopTransparent();
+		FToggle(Vars::Aimbot::Melee::ChargeReach);
+		PushTransparent(!Vars::Aimbot::Melee::ChargeReach.Value);
+		{
+			FDropdown(Vars::Aimbot::Melee::ChargeTiming);
+		}
+		PopTransparent();
+		FToggle(Vars::Aimbot::Melee::ChargeBot);
+		PushTransparent(!Vars::Aimbot::Melee::ChargeBot.Value);
+		{
+			FSlider(Vars::Aimbot::Melee::ChargeBotFOV);
+		}
+		PopTransparent();
 	} EndSection();
 	if (Vars::Debug::Options.Value)
 	{
@@ -686,7 +737,7 @@ static void VisualsView()
 			FSlider(Vars::Visuals::UI::FieldOfView);
 		}
 		PopTransparent();
-		PushTransparent(!Vars::Visuals::UI::ZoomFieldOfView.Value);
+		PushTransparent(!Vars::Visuals::UI::ZoomFieldOfView.Value || Vars::Visuals::Removals::NoZoom.Value);
 		{
 			FSlider(Vars::Visuals::UI::ZoomFieldOfView);
 		}
@@ -816,6 +867,7 @@ static void VisualsWorld()
 		FToggle(Vars::Visuals::Removals::Disguises);
 		FToggle(Vars::Visuals::Removals::Taunts);
 		FToggle(Vars::Visuals::Removals::Scope);
+		FToggle(Vars::Visuals::Removals::NoZoom);
 		FToggle(Vars::Visuals::Removals::PostProcessing);
 		FToggle(Vars::Visuals::Removals::ScreenOverlays);
 		FToggle(Vars::Visuals::Removals::ScreenEffects);
@@ -963,6 +1015,13 @@ static void HvHTicks()
 		PushDisabled(F::AntiCheatCompatibility.Active());
 		{
 			FToggle(Vars::AutoPeek::Warp);
+			FToggle(Vars::AutoPeek::FakePeek);
+			PushDisabled(!Vars::AutoPeek::FakePeek.Value);
+			{
+				FDropdown(Vars::AutoPeek::PeekPreference);
+				FTooltip("Prefer range: zoom as late as the rifle allows, so the window moves un-scoped for as long as possible (shot un-charged). Prefer charge: zoom on the oldest command so focus accrues while you hold, at the cost of the scoped speed cap.");
+			}
+			PopDisabled();
 		}
 		PopDisabled();
 	} EndSection();
@@ -986,6 +1045,9 @@ static void HvHTicks()
 			PopTransparent();
 			FToggle(Vars::Fakelag::UnchokeOnAttack);
 			FToggle(Vars::Fakelag::RetainBlastJump);
+			FToggle(Vars::Fakelag::FakeDuck);
+			FToggle(Vars::Fakelag::FakeLagBuffer);
+			FTooltip("Master switch for the packet buffer: may the rolling window hold commands at all. Nothing is buffered without it - auto peek and the melee reverse-causality swing each still need their own toggle on top of this one.");
 		}
 		PopDisabled();
 	} EndSection();
@@ -1103,8 +1165,11 @@ static void MiscMain()
 
 		Subheader("Jumping");
 		FToggle(Bunnyhop);
+		FToggle(SmartAvoid);
 		FToggle(EdgeJump);
 		FToggle(AutoJumpbug);
+		FToggle(AutoJump);
+		FToggle(AirDuck);
 		FToggle(BreakJump);
 		FToggle(AutoRocketJump);
 		FToggle(AutoCTap);

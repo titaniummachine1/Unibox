@@ -2,6 +2,8 @@
 
 #include "../../Ticks/Ticks.h"
 #include "../../Aimbot/AutoRocketJump/AutoRocketJump.h"
+#include "../../Aimbot/AimbotMelee/CombatTelemetry.h"
+#include "../PacketBuffer/PacketBuffer.h"
 
 bool CFakeLag::IsAllowed(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 {
@@ -14,17 +16,22 @@ bool CFakeLag::IsAllowed(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 		return true;
 	}
 
-	if (!(Vars::Fakelag::Fakelag.Value || m_bUnducking)
+	const bool bPeekChoke = F::PacketBuffer.PeekWantsChoke(pLocal);
+	const bool bMeleeChoke = F::PacketBuffer.MeleeWantsChoke(pLocal, pWeapon);
+
+	if (!(Vars::Fakelag::Fakelag.Value || m_bUnducking || bPeekChoke || bMeleeChoke)
 		|| !F::Ticks.CanChoke(false, F::Ticks.m_iMaxShift)
 		|| F::Ticks.m_iShiftedGoal != F::Ticks.m_iShiftedTicks || F::Ticks.m_bRecharge)
 		return false;
 
-	if (G::Attacking == 1 && Vars::Fakelag::UnchokeOnAttack.Value || F::AutoRocketJump.IsRunning()
+	if (G::Attacking == 1 && Vars::Fakelag::UnchokeOnAttack.Value
+		|| F::PacketBuffer.HasPendingMeleeSwing()
+		|| F::AutoRocketJump.IsRunning()
 		|| Vars::Fakelag::Options.Value & Vars::Fakelag::OptionsEnum::NotAirborne && !pLocal->m_hGroundEntity()
 		|| pWeapon && pWeapon->m_iItemDefinitionIndex() == Soldier_m_TheBeggarsBazooka && pCmd->buttons & IN_ATTACK && !(G::LastUserCmd->buttons & IN_ATTACK)) // try to prevent issues
 		return false;
 
-	if (m_bUnducking)
+	if (m_bUnducking || bPeekChoke || bMeleeChoke)
 		return true;
 	
 	const bool bMoving = !(Vars::Fakelag::Options.Value & Vars::Fakelag::OptionsEnum::OnlyMoving) || pLocal->m_vecVelocity().Length2D() > 10.f;
@@ -87,6 +94,20 @@ void CFakeLag::Prediction(CTFPlayer* pLocal, CUserCmd* pCmd)
 
 void CFakeLag::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 {
+	// The tick shifter alone owns packet timing during a burst. In particular,
+	// blast-jump preservation must not bypass the normal FakeLag guards.
+	if (F::Ticks.m_bWarp || F::Ticks.m_bDoubletap)
+	{
+		if (g_CombatTelemetry.IsCapturing())
+			g_CombatTelemetry.LogEvent("SHIFT_FAKELAG_SUPPRESSED", std::format(
+				"{{\"cmd\":{},\"warp\":{},\"doubletap\":{},\"choke\":{}}}",
+				pCmd->command_number, F::Ticks.m_bWarp ? 1 : 0, F::Ticks.m_bDoubletap ? 1 : 0,
+				I::ClientState->chokedcommands));
+		m_iGoal = 0;
+		m_bUnducking = m_bPreservingBlast = false;
+		m_vLastPosition = pLocal->m_vecOrigin();
+		return;
+	}
 	if (!m_iGoal)
 	{
 		switch (Vars::Fakelag::Fakelag.Value)
@@ -107,4 +128,18 @@ void CFakeLag::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 	}
 
 	G::SendPacket = false;
+	if (!g_CombatTelemetry.IsCapturing())
+	{
+		static int s_iLastLog = -1000;
+		const int iTick = I::GlobalVars ? I::GlobalVars->tickcount : 0;
+		if (iTick - s_iLastLog >= 8)
+		{
+			s_iLastLog = iTick;
+			g_CombatTelemetry.LogEvent("FAKELAG_CHOKE", std::format(
+				"{{\"goal\":{},\"preserve\":{},\"unduck\":{},\"lag\":{},\"choke\":{},\"shift\":{},\"goalShift\":{},\"dt\":{},\"warp\":{},\"cmd\":{}}}",
+				m_iGoal, m_bPreservingBlast ? 1 : 0, m_bUnducking ? 1 : 0, Vars::Fakelag::Fakelag.Value,
+				I::ClientState->chokedcommands, F::Ticks.m_iShiftedTicks, F::Ticks.m_iShiftedGoal,
+				F::Ticks.m_bDoubletap ? 1 : 0, F::Ticks.m_bWarp ? 1 : 0, pCmd->command_number));
+		}
+	}
 }

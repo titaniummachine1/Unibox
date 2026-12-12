@@ -370,6 +370,11 @@ NAMESPACE_BEGIN(Vars)
 			CVar(TapfireDistance, "Tapfire distance", 1000.f, SLIDER_MIN | SLIDER_PRECISION, 250.f, 1000.f, 50.f);
 			CVar(SpreadOptimization, "Spread optimization", false);
 			CVar(SpreadHitChance, "Spread hit chance", 0.f, SLIDER_CLAMP | SLIDER_PRECISION, 0.f, 100.f, 5.f, "%g%%");
+			// Gate on the whole pattern landing (GetPerfect) instead of at least one
+			// pellet (GetGuarantee). Reachable only while the target's angular
+			// silhouette is wider than the spread cone - i.e. up close - but when it
+			// is reachable, 100 means every pellet of every plausible seed connects.
+			CVar(SpreadFullPattern, "Require full pattern## Spread full pattern", false);
 
 			CVar(ForwardTrack, "Forward tracking", false);
 			CVarEnum(ForwardTrackMode, "Forward track mode", 0, NOSAVE | DEBUGVAR, nullptr,
@@ -507,7 +512,28 @@ NAMESPACE_BEGIN(Vars)
 			CVar(AutoBackstab, "Auto backstab", true);
 			CVar(IgnoreRazorback, "Ignore razorback", false);
 			CVar(SwingPrediction, "Swing prediction", true);
+			// The melee half of the buffered swing. The transport half is
+			// Fakelag -> Fake lag buffer: that toggle owns whether a packet window may
+			// hold commands at all, this one owns whether the melee consumer wants it.
+			// Both are required, so "buffer off" in one place really is off.
+			CVar(ReverseCausality, "Reverse causality swing", false);
 			CVar(WhipTeam, "Whip team", false);
+			CVar(AutoTrickstab, "Auto trickstab", false);
+			CVar(TrickstabAssist, "Trickstab assist", false);
+			CVarEnum(TrickstabSide, "Trickstab side", 0, NONE, nullptr,
+				VA_LIST("Automatic", "Manual"),
+				Automatic, Manual);
+			CVar(AutoWarp, "Auto warp", false);
+			CVarEnum(AutoWarpMode, "Warp mode", 0, NONE, nullptr,
+				VA_LIST("Normal", "Full"),
+				Normal, Full);
+			CVar(ChargeReach, "Charge reach", false);
+			CVarEnum(ChargeTiming, "Charge timing", 1, NONE, nullptr,
+				VA_LIST("Early", "Late"),
+				Early, Late);
+			CVar(ChargeBot, "Charge bot", false);
+			CVar(ChargeBotFOV, "Charge bot FOV", 30.f, SLIDER_CLAMP | SLIDER_PRECISION, 5.f, 90.f);
+			CVar(TrickstabDraw, "Trickstab draw", false, DEBUGVAR);
 
 			CVar(SwingTicks, "Swing ticks", 13, NOSAVE | DEBUGVAR | SLIDER_MIN, 0, 14);
 			CVar(SwingPredictLag, "Swing predict lag", true, NOSAVE | DEBUGVAR);
@@ -559,6 +585,7 @@ NAMESPACE_BEGIN(Vars)
 		CVar(PreferOnShot, "Prefer on shot", false);
 
 		CVar(Offset, "Offset", 0, NOSAVE | DEBUGVAR, -1, 1);
+		CVar(AllowFutureTicks, "Allow future ticks", false, NOSAVE | DEBUGVAR);
 	NAMESPACE_END(Backtrack)
 
 	NAMESPACE_BEGIN(Doubletap)
@@ -566,6 +593,12 @@ NAMESPACE_BEGIN(Vars)
 		CVar(Warp, "Warp", false);
 		CVar(RechargeTicks, "Recharge ticks", false);
 		CVar(AntiWarp, "Anti-warp", true);
+		// Fast decloak via warp: while a decloak is fading, spend banked ticks so the
+		// server simulates them back to back. The fade (tf_spy_invis_unstealth_time,
+		// 2.0s) and the no-attack lockout (tf_spy_cloak_no_attack_time, 2.0s) both
+		// count server time, so the warp ends them sooner in wall-clock. Anti-warp
+		// above decides whether the skip is walked back or left as a visible warp.
+		// (cloak warp retired: see git history for the fast cloak/decloak path)
 		CVar(TickLimit, "Tick limit", 22, SLIDER_CLAMP, 2, 22);
 		CVar(WarpRate, "Warp rate", 22, SLIDER_CLAMP, 2, 22);
 		CVar(RechargeLimit, "Recharge limit", 22, SLIDER_CLAMP, 1, 22);
@@ -583,6 +616,15 @@ NAMESPACE_BEGIN(Vars)
 		CVar(RandomTicks, "Random ticks", IntRange_t(14, 18), SLIDER_CLAMP, 1, 22, 1, "%i - %i");
 		CVar(UnchokeOnAttack, "Unchoke on attack", true);
 		CVar(RetainBlastJump, "Retain blastjump", false);
+		CVar(FakeDuck, "Fake duck", false);
+		// THE master switch for the packet buffer: may the rolling window hold
+		// commands at all. Every consumer (auto peek, the melee reverse-causality
+		// swing) needs this one plus its own toggle, so "buffer off" here means no
+		// window is ever begun, by anyone.
+		// Named after its owner: the FAKELAG buffer (client-side choke). It is NOT
+		// Backtrack's "Fake latency" slider, which only spoofs the incoming sequence
+		// presentation and never holds a command.
+		CVar(FakeLagBuffer, "Fake lag buffer", false);
 
 		CVar(RetainSoldierOnly, "Retain blastjump soldier only", true, NOSAVE | DEBUGVAR);
 	NAMESPACE_END(Fakelag)
@@ -590,6 +632,20 @@ NAMESPACE_BEGIN(Vars)
 	NAMESPACE_BEGIN(AutoPeek, Auto Peek)
 		CVar(Enabled, VA_LIST("Enabled", "Auto peek"), false);
 		CVar(Warp, VA_LIST("Warp", "Auto peek warp"), false);
+		CVar(FakePeek, "Fake peek", false);
+		CVar(FakePeekWindow, "Fake peek max window", 150, SLIDER_CLAMP, 50, 500);
+		// Peek preference: two different trades, not two speeds.
+		//   Prefer range  - the zoom press is placed as late as the rifle allows, so the
+		//                   window moves un-scoped for as long as possible and the peek
+		//                   reaches further. The shot is un-charged (0.3s of focus cannot
+		//                   fit in a 14-command window).
+		//   Prefer charge - the zoom press is placed on the oldest command, so the server
+		//                   is scoped from the start of the window and the focus accrues
+		//                   while you hold; you pay the scoped speed cap meanwhile.
+		CVarEnum(PeekPreference, "Peek preference", 0, NONE, nullptr,
+			VA_LIST("Prefer range", "Prefer charge"),
+			PreferRange, PreferCharge);
+		CVar(WarpBack, "Warp back on commit", false);
 	NAMESPACE_END(AutoPeek)
 
 	NAMESPACE_BEGIN(AntiAim, Antiaim)
@@ -684,7 +740,11 @@ NAMESPACE_BEGIN(Vars)
 			CVar(Lerp, VA_LIST("Lerp", "Remove lerp"), false);
 			CVar(Disguises, VA_LIST("Disguises", "Remove disguises"), false, VISUAL);
 			CVar(Taunts, VA_LIST("Taunts", "Remove taunts"), false, VISUAL);
-			CVar(Scope, VA_LIST("Scope", "Remove scope"), false, VISUAL);
+			CVar(Scope, VA_LIST("No scope overlay## Scope", "Remove the scope overlay; you still zoom normally"), false, VISUAL);
+			// The other half of scoping. Named to read as a pair with the above:
+			// this one removes the zoom itself (the camera FOV change) while keeping
+			// TF_COND_ZOOMED, so the rifle stays scoped and accurate.
+			CVar(NoZoom, VA_LIST("No zoom## NoZoom", "Stay scoped (accuracy kept) but the view does not zoom"), false, VISUAL);
 			CVar(PostProcessing, VA_LIST("Post processing", "Remove post processing"), false, VISUAL);
 			CVar(ScreenOverlays, VA_LIST("Screen overlays", "Remove screen overlays"), false, VISUAL);
 			CVar(ScreenEffects, VA_LIST("Screen effects", "Remove screen effects"), false, VISUAL);
@@ -914,6 +974,8 @@ NAMESPACE_BEGIN(Vars)
 			CVar(EdgeJump, "Edge jump", false);
 			CVar(BreakJump, "Break jump", false);
 			CVar(AutoJumpbug, "Auto jumpbug", false);
+			CVar(AutoJump, "Auto jump", false);
+			CVar(AirDuck, "Air duck", false);
 			CVarEnum(AutoEdgebug, "Auto edgebug", 0, NONE, nullptr,
 				VA_LIST("Off", "Legit", "Strafe", "Strafe silent"),
 				Off, Legit, Strafe, StrafeSilent);

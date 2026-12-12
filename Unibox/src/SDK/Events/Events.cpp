@@ -4,12 +4,15 @@
 #include "../../Utils/Log/Log.h"
 #include "../../Utils/Profiler/Profiler.h"
 #include "../../Features/Aimbot/AutoHeal/AutoHeal.h"
+#include "../../Features/Aimbot/AimbotMelee/CombatTelemetry.h"
 #include "../../Features/Backtrack/Backtrack.h"
 #include "../../Features/CritHack/CritHack.h"
 #include "../../Features/Misc/Misc.h"
 #include "../../Features/PacketManip/AntiAim/AntiAim.h"
+#include "../../Features/PacketManip/PacketBuffer/PacketBuffer.h"
 #include "../../Features/Output/Output.h"
 #include "../../Features/Resolver/Resolver.h"
+#include "../../Features/Ticks/Ticks.h"
 #ifdef _DEBUG
 #include "../../Features/Simulation/NeuralPrediction/NeuralPrediction.h"
 #endif
@@ -134,8 +137,21 @@ void CEventListener::FireGameEvent(IGameEvent* pEvent)
 	case FNV1A::Hash32Const("player_hurt"):
 	{
 		F::Resolver.PlayerHurt(pEvent);
+		F::Ticks.OnEnemyDamage(pEvent);
 #ifdef _DEBUG
 		const int iVictim = I::EngineClient->GetPlayerForUserID(pEvent->GetInt("userid"));
+		const int iAttacker = I::EngineClient->GetPlayerForUserID(pEvent->GetInt("attacker"));
+		if (pLocal && iAttacker == pLocal->entindex())
+		{
+			g_CombatTelemetry.LogEvent("PLAYER_HURT", std::format(
+				"{{\"victim\":{},\"dmg\":{},\"crit\":{},\"custom\":{},\"wid\":{},\"hp\":{}}}",
+				iVictim, pEvent->GetInt("damageamount"), pEvent->GetBool("crit") ? 1 : 0,
+				pEvent->GetInt("custom"), pEvent->GetInt("weaponid"), pEvent->GetInt("health")
+			));
+			// Buffered-swing proof: credit the damage to the retroactively placed
+			// attack if one is still inside its window.
+			F::PacketBuffer.OnMeleeDamage(pEvent->GetInt("damageamount"), iVictim);
+		}
 		if (iVictim > 0 && iVictim < CNeuralPrediction::kMaxPlayers)
 			F::NeuralPred.OnPlayerEvent(iVictim, false);
 #endif
@@ -143,8 +159,17 @@ void CEventListener::FireGameEvent(IGameEvent* pEvent)
 	}
 	case FNV1A::Hash32Const("player_death"):
 	{
+		F::Ticks.OnEnemyKill(pEvent);
 #ifdef _DEBUG
 		const int iVictim = I::EngineClient->GetPlayerForUserID(pEvent->GetInt("userid"));
+		const int iAttacker = I::EngineClient->GetPlayerForUserID(pEvent->GetInt("attacker"));
+		if (pLocal && iAttacker == pLocal->entindex())
+		{
+			g_CombatTelemetry.LogEvent("PLAYER_DEATH", std::format(
+				"{{\"victim\":{},\"customkill\":{},\"weapon\":\"{}\"}}",
+				iVictim, pEvent->GetInt("customkill"), pEvent->GetString("weapon")
+			));
+		}
 		if (iVictim > 0 && iVictim < CNeuralPrediction::kMaxPlayers)
 			F::NeuralPred.OnPlayerEvent(iVictim, true);
 #endif

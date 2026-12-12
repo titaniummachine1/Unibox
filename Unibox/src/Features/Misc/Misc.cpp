@@ -1,4 +1,9 @@
 #include "Misc.h"
+#include "SmartAvoid.h"
+#include "SmartJump/SmartJump.h"
+#include "../PacketManip/PacketBuffer/PacketBuffer.h"
+#include "../Aimbot/AimbotMelee/AutoTrickstab.h"
+#include "../Aimbot/AimbotMelee/CombatTelemetry.h"
 #include "../../Utils/Profiler/Profiler.h"
 #include "../Configs/Configs.h"
 #include "AutoItem/AutoItem.h"
@@ -10,6 +15,7 @@
 #include "../Players/PlayerUtils.h"
 #include "../Players/SteamProfileCache.h"
 #include "../Aimbot/AutoRocketJump/AutoRocketJump.h"
+#include "../Aimbot/AimbotMelee/AimbotMelee.h"
 #include "../AntiCheatCompatibility/AntiCheatCompatibility.h"
 #include "../EnginePrediction/EnginePrediction.h"
 #include "../NavBot/NavEngine.h"
@@ -45,21 +51,43 @@ void CMisc::RunPre(CTFPlayer* pLocal, CUserCmd* pCmd)
 		|| pLocal->IsTaunting() || pLocal->InCond(TF_COND_SHIELD_CHARGE))
 		return;
 
-	{ PERF_SCOPE("Misc.AutoJump"); AutoJump(pLocal, pCmd); }
-	{ PERF_SCOPE("Misc.EdgeJump"); EdgeJump(pLocal, pCmd); }
-	if (pLocal->InCond(TF_COND_HALLOWEEN_KART))
-		return;
+	// A committed trickstab owns stance, jump and movement: the plan was
+	// simulated against the stance latched at claim, so anything that flips
+	// duck or jump mid-commit changes speed (320 -> 107) and eye height
+	// (75 -> 46) and voids it. AutoStrafe stays - the plan already accounts
+	// for it.
+	if (!F::AutoTrickstab.IsCommitting())
+	{
+		{ PERF_SCOPE("Misc.AirDuck"); AirDuck(pLocal, pCmd); }
+		{ PERF_SCOPE("Misc.AutoJump"); AutoJump(pLocal, pCmd); }
+		{ PERF_SCOPE("Misc.EdgeJump"); EdgeJump(pLocal, pCmd); }
+		if (pLocal->InCond(TF_COND_HALLOWEEN_KART))
+			return;
 
-	{ PERF_SCOPE("Misc.AutoJumpbug"); AutoJumpbug(pLocal, pCmd); }
-	{ PERF_SCOPE("Misc.AutoRevJump"); AutoRevJump(pLocal, pCmd); }
+		{ PERF_SCOPE("Misc.AutoJumpbug"); AutoJumpbug(pLocal, pCmd); }
+		{ PERF_SCOPE("Misc.AutoRevJump"); AutoRevJump(pLocal, pCmd); }
+		{ PERF_SCOPE("Misc.AutoPeek"); AutoPeek(pLocal, pCmd); }
+		{ PERF_SCOPE("Misc.BreakJump"); BreakJump(pLocal, pCmd); }
+		// SmartJump: ctap tick two first (a decided launch is not re-probed),
+		// then the reactive wall probe. The ledge grab runs on every airborne
+		// tick: ascending past the recorded obstacle top with a confirmed
+		// surface below releases duck, standing you onto the ledge.
+		if (!F::SmartJump.RunSeq(pLocal, pCmd) && Vars::Misc::Movement::AutoJump.Value)
+			F::SmartJump.RunAuto(pLocal, pCmd);
+		F::SmartJump.RunAir(pLocal, pCmd);
+	}
 	{ PERF_SCOPE("Misc.AutoStrafe"); AutoStrafe(pLocal, pCmd); }
-	{ PERF_SCOPE("Misc.AutoPeek"); AutoPeek(pLocal, pCmd); }
-	{ PERF_SCOPE("Misc.BreakJump"); BreakJump(pLocal, pCmd); }
 }
 
 void CMisc::RunPost(CTFPlayer* pLocal, CUserCmd* pCmd)
 {
 	m_bDuckSpeedActive = false;
+	// A committed trickstab owns the command: every writer below mutates
+	// movement or stance that the plan already validated, and each one runs a
+	// full extra prediction pass. None of it may touch a live commit.
+	if (F::AutoTrickstab.IsCommitting())
+		return;
+
 	{ PERF_SCOPE("Misc.AutoCrouchNavbot"); AutoCrouchNavbot(pLocal, pCmd); }
 
 	if (!pLocal->IsAlive() || pLocal->IsAGhost() || pLocal->m_MoveType() != MOVETYPE_WALK || pLocal->IsSwimming()
@@ -144,6 +172,19 @@ void CMisc::AutoJump(CTFPlayer* pLocal, CUserCmd* pCmd)
 	}
 
 	F::AntiCheatCompatibility.BunnyHop(pCmd, bValid, bLastValid);
+}
+
+void CMisc::AirDuck(CTFPlayer* pLocal, CUserCmd* pCmd)
+{
+	if (!Vars::Misc::Movement::AirDuck.Value)
+		return;
+	// Single purpose: tuck while ascending. Runs first so every other duck
+	// owner (jumpbug release, RJ sequencer, ledge-grab unduck) gets final say.
+	// Falling is never touched.
+	if (pLocal->m_hGroundEntity() || F::AutoRocketJump.IsRunning())
+		return;
+	if (pLocal->m_vecVelocity().z > 0.f)
+		pCmd->buttons |= IN_DUCK;
 }
 
 struct FallPhysics_t
@@ -738,6 +779,337 @@ void CMisc::AutoStrafe(CTFPlayer* pLocal, CUserCmd* pCmd)
 	pCmd->sidemove = -450.f * sinf(flMove);
 }
 
+// Smart avoidance: predict whether the local player, continuing along its current
+// motion, will collide with the world or an ENEMY player within a short horizon.
+// Enemy AABBs are treated as colliders and posed at their extrapolated position
+// (origin + velocity * t) for the EXACT tick being simulated, so the prediction
+// matches where the target will actually be (keeps the trickstab circling honest).
+// Returns true + the blocking plane normal + time-to-hit on a wall / player hit.
+static bool SmartAvoidWillHit(CTFPlayer* pLocal, float flSimYaw, float flPredictTime, Vec3& vPlaneOut, float& flHitTimeOut, CBaseEntity*& pHitOut, CTFPlayer* pOnlyTarget = nullptr)
+{
+	pHitOut = nullptr;
+	struct FoeSave_t { CTFPlayer* pFoe; Vec3 vOrg, vAbs, vVel; };
+	std::vector<FoeSave_t> vFoes;
+	const Vec3 vMyPos = pLocal->m_vecOrigin();
+	constexpr float flGatherR = 560.f;
+	if (pOnlyTarget)
+	{
+		// Focus mode: only the assist/commit target, not every enemy (perf) and not
+		// the world. Lets walking assistance slide around just that player.
+		if (pOnlyTarget->IsAlive() && !pOnlyTarget->IsDormant())
+			vFoes.push_back({ pOnlyTarget, pOnlyTarget->m_vecOrigin(), pOnlyTarget->GetAbsOrigin(), pOnlyTarget->m_vecVelocity() });
+	}
+	else for (auto pEntity : H::Entities.GetGroup(EntityEnum::PlayerEnemy))
+	{
+		if (!pEntity || pEntity->IsDormant())
+			continue;
+		auto pFoe = pEntity->As<CTFPlayer>();
+		if (!pFoe || !pFoe->IsAlive())
+			continue;
+		if (pFoe->m_vecOrigin().DistToSqr(vMyPos) > flGatherR * flGatherR)
+			continue;
+		vFoes.push_back({ pFoe, pFoe->m_vecOrigin(), pFoe->GetAbsOrigin(), pFoe->m_vecVelocity() });
+	}
+
+	CTraceFilterCollideable filter(pLocal);
+	filter.m_iType = SKIP_CHECK; // world + enemy players, skips teammates / local
+
+	static auto sv_gravity = H::ConVars.FindVar("sv_gravity");
+	const float flGrav = sv_gravity->GetFloat();
+	const float flHalfGravTick = flGrav * 0.5f * TICK_INTERVAL;
+
+	const Vec3 vVel0 = pLocal->m_vecVelocity();
+	const float flSpeed = vVel0.Length2D();
+	bool bOnGround = pLocal->IsOnGround();
+	Vec3 vStart = pLocal->m_vecOrigin();
+	// Predict with a hull inflated by 4 units of horizontal clearance so we start
+	// evading early and keep a gap instead of grazing the wall/player at zero distance.
+	constexpr float flClearance = 4.f;
+	const Vec3 vMins = pLocal->m_vecMins() - Vec3(flClearance, flClearance, 0.f);
+	const Vec3 vMaxs = pLocal->m_vecMaxs() + Vec3(flClearance, flClearance, 0.f);
+	Vec3 vVel = vVel0;
+	const float flYawRad = Math::Deg2Rad(flSimYaw);
+	const float flCos = cosf(flYawRad), flSin = sinf(flYawRad);
+
+	const int iTicks = TIME_TO_TICKS(flPredictTime);
+	bool bHit = false;
+	for (int i = 0; i < iTicks; i++)
+	{
+		const float flT = (i + 1) * TICK_INTERVAL;
+		// Pose every nearby enemy at where it will be on this exact tick.
+		for (auto& f : vFoes)
+			f.pFoe->SetAbsOrigin(f.pFoe->m_vecOrigin() = f.vOrg + f.vVel * flT);
+
+		vVel.x = flCos * flSpeed;
+		vVel.y = flSin * flSpeed;
+		if (!bOnGround)
+			vVel.z -= flHalfGravTick;
+		else
+			vVel.z = 0.f;
+
+		CGameTrace tr = {};
+		Vec3 vEnd = vStart + vVel * TICK_INTERVAL;
+		SDK::TraceHull(vStart, vEnd, vMins, vMaxs, MASK_PLAYERSOLID, &filter, &tr);
+
+		// Walkable slope: clip velocity along the plane and retrace the remainder.
+		if (tr.fraction != 1.f && tr.plane.normal.z >= 0.7f)
+		{
+			const float flAdjust = vVel.Dot(tr.plane.normal);
+			if (flAdjust < 0.f)
+				vVel -= tr.plane.normal * flAdjust;
+			vStart = tr.endpos;
+			vEnd = vStart + vVel * (TICK_INTERVAL * (1.f - tr.fraction));
+			SDK::TraceHull(vStart, vEnd, vMins, vMaxs, MASK_PLAYERSOLID, &filter, &tr);
+		}
+
+		// Wall (non-walkable) or starting/fully solid -> a real blocker. In focus
+		// mode only the target player counts; world hits are stepped over.
+		const bool bBlocker = ((tr.fraction != 1.f && tr.plane.normal.z > -1.f && tr.plane.normal.z < 0.7f) || tr.startsolid || tr.allsolid)
+			&& (!pOnlyTarget || tr.m_pEnt == pOnlyTarget);
+		if (bBlocker)
+		{
+			vPlaneOut = tr.plane.normal;
+			flHitTimeOut = flT;
+			pHitOut = tr.m_pEnt;
+			bHit = true;
+			break;
+		}
+
+		vStart = tr.endpos;
+		if (!bOnGround)
+			vVel.z -= flHalfGravTick;
+
+		// Re-check ground a couple units below the new position.
+		CGameTrace gc = {};
+		SDK::TraceHull(tr.endpos, tr.endpos - Vec3(0.f, 0.f, 2.f), vMins, vMaxs, MASK_PLAYERSOLID, &filter, &gc);
+		bOnGround = (gc.fraction != 1.f || gc.startsolid || gc.allsolid) && gc.plane.normal.z >= 0.7f;
+	}
+
+	// Always restore the posed enemies before returning.
+	for (auto& f : vFoes)
+	{
+		f.pFoe->m_vecOrigin() = f.vOrg;
+		f.pFoe->SetAbsOrigin(f.vAbs);
+	}
+	return bHit;
+}
+
+// Just-in-time collision evasion. Runs AFTER the movement precedence chain, so it
+// treats whatever wrote the command (the user OR AutoTrickstab assist/replay) as the
+// input wish and only refines forwardmove/sidemove. It never touches view, jump or
+// duck, so it cooperates with the trickstab instead of fighting it: both circle the
+// target without colliding or slowing. Evasion steers along the tangent of the
+// blocking plane (around a player / along a wall), blended by urgency, preserving the
+// input magnitude so momentum is kept.
+void SmartAvoidRun(CTFPlayer* pLocal, CUserCmd* pCmd)
+{
+	if (!Vars::Misc::Movement::SmartAvoid.Value)
+		return;
+	if (!pLocal || !pLocal->IsAlive() || pLocal->IsSwimming() || pLocal->InCond(TF_COND_GRAPPLINGHOOK))
+		return;
+	if (pLocal->m_MoveType() != MOVETYPE_WALK)
+		return;
+	// A committed (frozen-time) trickstab or AutoWarp owns movement: its plan was
+	// simulated against exact inputs, so rewriting them here desyncs live motion
+	// from the sim and the hit misses. Leave the commit untouched - the warp goes
+	// straight at the target, no left/right evasion.
+	if (F::AutoTrickstab.IsCommitting() || F::AimbotMelee.IsWarpActive())
+		return;
+	// Focus on the assist's target player by default (not every enemy). On the
+	// ground we ONLY run for that target so walking assistance slides around it
+	// instead of rigidly kissing it; in the air we evade the target if present,
+	// otherwise fall back to all nearby enemies + walls.
+	CTFPlayer* pFocus = nullptr;
+	if (const int iAssist = F::AutoTrickstab.GetAssistTarget(); iAssist > 0)
+		if (auto pEnt = I::ClientEntityList->GetClientEntity(iAssist))
+			if (auto pFoe = pEnt->As<CTFPlayer>(); pFoe && pFoe->IsAlive())
+				pFocus = pFoe;
+	// Ground movement belongs to the player: this is a bhop assist, so the gate
+	// below stops it whenever we are on the ground. The ONLY ground exception is a
+	// real trickstab assist target (spy + knife, assist enabled), which is what
+	// pFocus is. It used to fall back to "nearest enemy within 220 hu" when no
+	// assist target existed, and that armed pFocus with an ordinary enemy, so this
+	// gate never fired while holding W next to someone and the assist steered the
+	// player straight at them. The fallback is gone; the gate itself is untouched.
+	if (pLocal->m_hGroundEntity() && !pFocus)
+		return;
+
+	const Vec3 vVel = pLocal->m_vecVelocity();
+	const float flSpeed = vVel.Length2D();
+	const float flFwdBefore = pCmd->forwardmove, flSideBefore = pCmd->sidemove;
+
+	// Current wish direction from the command (user or trickstab output).
+	const float flInputMag = sqrtf(pCmd->forwardmove * pCmd->forwardmove + pCmd->sidemove * pCmd->sidemove);
+	float flWishYaw = pCmd->viewangles.y;
+	if (flInputMag > 1.f)
+		flWishYaw += Math::Rad2Deg(atan2f(-pCmd->sidemove, pCmd->forwardmove));
+	else if (flSpeed > 1.f)
+		flWishYaw = Math::Rad2Deg(atan2f(vVel.y, vVel.x));
+	else
+		return; // stationary with no input: nothing to evade
+
+	if (flSpeed < 20.f && flInputMag < 1.f)
+		return;
+
+	// Predict along where we are STEERING (the wish), not raw velocity: while
+	// circling a target the velocity is tangent and a velocity-only ray never sees
+	// the enemy we are bending into. Fall back to velocity when there is no input.
+	const float flSimYaw = (flInputMag > 1.f) ? flWishYaw
+		: (flSpeed > 1.f) ? Math::Rad2Deg(atan2f(vVel.y, vVel.x)) : flWishYaw;
+	// Horizon = enough ticks to turn 90 degrees at the CONFIGURED AutoStrafe turn
+	// rate (gain->max-turn blend from the retrack setting), capped at 1s. This way
+	// the bounded turn always has time to bend velocity away before impact, instead
+	// of detecting the wall 1-4 ticks out and clipping it (telemetry: 285 speed lost).
+	float flHorizon = 0.4f;
+	if (!pLocal->m_hGroundEntity() && flSpeed > 1.f)
+	{
+		static auto sv_airaccelerate = H::ConVars.FindVar("sv_airaccelerate");
+		constexpr float flAirCap = 30.f;
+		const float flAccel = sv_airaccelerate->GetFloat() * std::min(450.f, pLocal->m_flMaxspeed()) * TICK_INTERVAL * pLocal->m_surfaceFriction();
+		if (flAccel > 0.f)
+		{
+			const float flGainAngle = Math::Rad2Deg(acosf(std::clamp(std::max(flAirCap - flAccel, 0.f) / flSpeed, 0.f, 1.f)));
+			const float flTurnAngle = Math::Rad2Deg(acosf(std::clamp(-flAccel / flSpeed, -1.f, 1.f)));
+			const float flStrafe = flGainAngle + (flTurnAngle - flGainAngle) * Vars::Misc::Movement::AutoStrafeRetrack.Value / 100.f;
+			const float flRad = Math::Deg2Rad(flStrafe);
+			const float flAdd = std::clamp(flAirCap - flSpeed * cosf(flRad), 0.f, flAccel);
+			const float flRate = Math::Rad2Deg(atan2f(flAdd * sinf(flRad), flSpeed + flAdd * cosf(flRad))); // deg per tick
+			if (flRate > 0.1f)
+				flHorizon = std::clamp(90.f / flRate * TICK_INTERVAL, 0.15f, 1.f);
+		}
+	}
+	Vec3 vPlane{};
+	float flHitT = flHorizon;
+	CBaseEntity* pHit = nullptr;
+	static int s_iEvadeSide = 0; // +1 = evadeA, -1 = evadeB; latched to stop oscillation
+	if (!SmartAvoidWillHit(pLocal, flSimYaw, flHorizon, vPlane, flHitT, pHit, pFocus))
+	{
+		s_iEvadeSide = 0; // clear of blockers: next encounter picks a fresh side
+		return;
+	}
+
+	// Tangent to the blocker. For a PLAYER the trace is often startsolid (hulls
+	// already overlap at stab range), so plane.normal is garbage and a plane-based
+	// tangent points the wrong way straight into them. Circle the player using the
+	// radial direction from its actual position instead. For a wall, slide along the
+	// plane tangent. Pick the side closest to the wish so we keep the intended route.
+	const bool bPlayer = pHit && pHit->IsPlayer();
+	float flEvadeYaw;
+	if (bPlayer)
+	{
+		// Corner-based side pick (matches the reference Auto_Trickstab picker):
+		// score the 4 AABB corners by abs(yaw(enemy->corner) - enemyViewYaw), group
+		// left/right by world Y, take the side with the smaller delta, then steer to
+		// the best corner on that side. Commits to a definite side instead of stalling
+		// dead-ahead. Manual A/D input overrides the side.
+		const float flFoeYaw = H::Entities.GetEyeAngles(pHit->entindex()).y;
+		const Vec3 vFoePos = pHit->m_vecOrigin();
+		const float flR = pLocal->m_vecMaxs().x + pHit->m_vecMaxs().x;
+		const Vec3 vCorners[4] = { {-flR, flR, 0.f}, {flR, flR, 0.f}, {-flR, -flR, 0.f}, {flR, -flR, 0.f} };
+		auto fCornerDiff = [&](const Vec3& c) { return fabsf(Math::NormalizeAngle(Math::Rad2Deg(atan2f(c.y, c.x)) - flFoeYaw)); };
+		float flLeft = 1e9f, flRight = 1e9f;
+		for (const auto& c : vCorners)
+		{
+			const float d = fCornerDiff(c);
+			if (c.y > 0.f) flRight = std::min(flRight, d); else flLeft = std::min(flLeft, d);
+		}
+		int iSide;
+		const float flSM = G::OriginalCmd.sidemove;
+		if (Vars::Aimbot::Melee::TrickstabSide.Value == Vars::Aimbot::Melee::TrickstabSideEnum::Manual && fabsf(flSM) > 100.f)
+			iSide = (flSM > 0.f) ? 1 : -1;
+		else
+			iSide = (flLeft < flRight) ? -1 : 1;
+		float flBest = 1e9f;
+		Vec3 vBestC = {};
+		for (const auto& c : vCorners)
+		{
+			if ((iSide > 0 && c.y > 0.f) || (iSide < 0 && c.y < 0.f))
+			{
+				const float d = fCornerDiff(c);
+				if (d < flBest) { flBest = d; vBestC = c; }
+			}
+		}
+		const Vec3 vSteer = (vFoePos + vBestC - pLocal->m_vecOrigin()).To2D();
+		flEvadeYaw = (vSteer.Length2D() >= 1.f) ? Math::Rad2Deg(atan2f(vSteer.y, vSteer.x)) : flWishYaw;
+		s_iEvadeSide = iSide;
+	}
+	else
+	{
+		// Wall: slide along the plane tangent, latched side closest to the wish.
+		const float flRefYaw = Math::Rad2Deg(atan2f(vPlane.y, vPlane.x));
+		const float flEvadeA = Math::NormalizeAngle(flRefYaw + 90.f);
+		const float flEvadeB = Math::NormalizeAngle(flRefYaw - 90.f);
+		const float flDA = fabsf(Math::NormalizeAngle(flEvadeA - flWishYaw));
+		const float flDB = fabsf(Math::NormalizeAngle(flEvadeB - flWishYaw));
+		const int iWant = (flDA <= flDB) ? 1 : -1;
+		if (s_iEvadeSide == 0)
+			s_iEvadeSide = iWant;
+		else
+		{
+			const float flCur = (s_iEvadeSide > 0) ? flDA : flDB;
+			const float flOth = (s_iEvadeSide > 0) ? flDB : flDA;
+			if (flOth + 25.f < flCur)
+				s_iEvadeSide = iWant;
+		}
+		flEvadeYaw = (s_iEvadeSide > 0) ? flEvadeA : flEvadeB;
+	}
+
+	// Hard redirect, no smoothing: a partial blend still walks into the blocker.
+	// Allow up to a full 180 degrees away from the move intent so we can turn fully
+	// away from a wall/player. The actual per-tick velocity turn is still bounded by
+	// the configured AutoStrafe turn rate below (we never exceed the user's setting).
+	const float flDev = std::clamp(Math::NormalizeAngle(flEvadeYaw - flWishYaw), -180.f, 180.f);
+	const float flNewYaw = flWishYaw + flDev;
+
+	if (g_CombatTelemetry.IsCapturing())
+		g_CombatTelemetry.LogEvent("SMARTAVOID", std::format(
+			"{{\"seq\":{},\"speed\":{:.1f},\"wish\":{:.1f},\"sim\":{:.1f},\"hitT\":{:.3f},\"player\":{},\"ref\":{:.1f},\"evade\":{:.1f},\"new\":{:.1f},\"fwd0\":{:.1f},\"side0\":{:.1f}}}",
+			I::ClientState ? I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1 : 0,
+			flSpeed, flWishYaw, flSimYaw, flHitT, bPlayer ? 1 : 0, flEvadeYaw, flEvadeYaw, flNewYaw, flFwdBefore, flSideBefore));
+
+	// In the air a raw tangent input barely accelerates (wish near-parallel to
+	// velocity => ~0 air accel), so the bhop flies straight into the blocker and
+	// stops. Instead drive the SAME speed-optimal air-strafe AutoStrafe uses, but
+	// aimed at the evade yaw: velocity bends ALONG the wall / around the player
+	// while keeping maximum bhop speed, instead of hitting it.
+	if (!pLocal->m_hGroundEntity() && flSpeed > 1.f)
+	{
+		static auto sv_airaccelerate = H::ConVars.FindVar("sv_airaccelerate");
+		constexpr float flAirCap = 30.f;
+		const float flAccel = sv_airaccelerate->GetFloat() * std::min(450.f, pLocal->m_flMaxspeed()) * TICK_INTERVAL * pLocal->m_surfaceFriction();
+		if (flAccel > 0.f)
+		{
+			auto fTurnRate = [&](float flAngle)
+			{
+				const float flRad = Math::Deg2Rad(flAngle);
+				const float flAdd = std::clamp(flAirCap - flSpeed * cosf(flRad), 0.f, flAccel);
+				return Math::Rad2Deg(atan2f(flAdd * sinf(flRad), flSpeed + flAdd * cosf(flRad)));
+			};
+			const float flGainAngle = Math::Rad2Deg(acosf(std::clamp(std::max(flAirCap - flAccel, 0.f) / flSpeed, 0.f, 1.f)));
+			const float flTurnAngle = Math::Rad2Deg(acosf(std::clamp(-flAccel / flSpeed, -1.f, 1.f)));
+			const float flVelYaw = Math::Rad2Deg(atan2f(vVel.y, vVel.x));
+			const float flDelta = Math::NormalizeAngle(flNewYaw - flVelYaw);
+			float flAngle = flGainAngle;
+			if (fabsf(flDelta) > fTurnRate(flGainAngle))
+			{
+				const float flRetrack = flGainAngle + (flTurnAngle - flGainAngle) * Vars::Misc::Movement::AutoStrafeRetrack.Value / 100.f;
+				if (fTurnRate(flRetrack) <= fabsf(flDelta))
+					flAngle = flRetrack;
+			}
+			const float flMove = Math::Deg2Rad(Math::NormalizeAngle(flVelYaw + (flDelta < 0.f ? -flAngle : flAngle) - pCmd->viewangles.y));
+			pCmd->forwardmove = 450.f * cosf(flMove);
+			pCmd->sidemove = -450.f * sinf(flMove);
+			return;
+		}
+	}
+
+	// On the ground (or no air accel): raw tangent input, ground accel bends it fast.
+	const float flMag = (flInputMag > 1.f) ? flInputMag : std::min(450.f, pLocal->m_flMaxspeed());
+	const float flRel = Math::Deg2Rad(Math::NormalizeAngle(flNewYaw - pCmd->viewangles.y));
+	pCmd->forwardmove = flMag * cosf(flRel);
+	pCmd->sidemove = -flMag * sinf(flRel);
+}
+
 void CMisc::AutoFaNJump(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 {
 	static bool bDidJump = false, bCanJump = false, bShouldRun = false;
@@ -1229,6 +1601,8 @@ void CMisc::TauntKartControl(CTFPlayer* pLocal, CUserCmd* pCmd)
 
 void CMisc::FastMovement(CTFPlayer* pLocal, CUserCmd* pCmd)
 {
+	if (F::AimbotMelee.IsWarpActive() || F::AutoTrickstab.IsCommitting())
+		return;
 	static float flChargeGuard = 0.f;
 	if (pLocal->m_bShieldEquipped() && pCmd->buttons & (IN_ATTACK2 | IN_ATTACK3) && pLocal->m_flChargeMeter() >= 100.f)
 		flChargeGuard = I::GlobalVars->realtime + F::Backtrack.GetReal() + 0.25f;
@@ -1260,9 +1634,19 @@ void CMisc::FastMovement(CTFPlayer* pLocal, CUserCmd* pCmd)
 	case 1:
 	{
 		const bool bDucking = pLocal->IsDucking() || (pCmd->buttons & IN_DUCK);
+		// This trick negates forwardmove and flips the command yaw by ~180 degrees, which
+		// is only correct while the command yaw is still the CAMERA yaw. If an aim (or a
+		// swing at resolve time) already owns the command angles, the flip lands on top of
+		// that angle and the negated move sends the player along the AIM direction - the
+		// "holding W walks me at the target with my view untouched" bug. Never fake angles
+		// somebody else owns.
+		auto pWepNow = H::Entities.GetWeapon();
 		if ((bDucking ? !Vars::Misc::Movement::DuckSpeed.Value : !Vars::Misc::Movement::FastAccelerate.Value)
 			|| F::AntiCheatCompatibility.Active()
-			|| G::Attacking == 1 || F::Ticks.m_bDoubletap || F::Ticks.m_bRecharge)
+			|| G::Attacking == 1 || F::Ticks.m_bDoubletap || F::Ticks.m_bRecharge
+			|| G::PSilentAngles || G::SilentAngles
+			|| (pWepNow && pWepNow->m_flSmackTime() > 0.f)
+			|| F::AimbotMelee.m_bFiringSolution)
 			return;
 
 		if (!(pCmd->buttons & (IN_FORWARD | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT))
@@ -1318,7 +1702,7 @@ void CMisc::AutoPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool bPost)
 		{
 			Vec3 vLocalPos = pLocal->m_vecOrigin();
 
-			if (m_bPeekReturning)
+			if (!Vars::AutoPeek::FakePeek.Value && m_bPeekReturning)
 			{
 				if (vLocalPos.DistTo2D(m_vPeekReturnPos) < 8.f)
 				{
@@ -1329,25 +1713,33 @@ void CMisc::AutoPeek(CTFPlayer* pLocal, CUserCmd* pCmd, bool bPost)
 				SDK::WalkTo(pCmd, pLocal, m_vPeekReturnPos);
 				pCmd->buttons &= ~IN_JUMP;
 			}
-			else if (!pLocal->m_hGroundEntity())
+			else if (!Vars::AutoPeek::FakePeek.Value && !pLocal->m_hGroundEntity())
 				m_bPeekPlaced = false;
 
 			if (!m_bPeekPlaced)
 			{
 				m_vPeekReturnPos = vLocalPos;
 				m_bPeekPlaced = true;
+				F::PacketBuffer.m_bPeekPlaced = true;
+				F::PacketBuffer.m_vPeekPivot = vLocalPos;
+				F::PacketBuffer.m_vPeekPivotAng = pCmd->viewangles;
 			}
 			else
 			{
+				F::PacketBuffer.m_bPeekPlaced = true;
+				F::PacketBuffer.m_vPeekPivot = m_vPeekReturnPos;
 				static Timer tTimer = {};
-				if (tTimer.Run(0.7f))
+				if (!Vars::AutoPeek::FakePeek.Value && tTimer.Run(0.7f))
 					H::Particles.DispatchParticleEffect("ping_circle", m_vPeekReturnPos, {});
 			}
 		}
 		else
+		{
 			m_bPeekPlaced = m_bPeekReturning = false;
+			F::PacketBuffer.m_bPeekPlaced = false;
+		}
 	}
-	else if (G::Attacking && m_bPeekPlaced && pLocal->m_vecOrigin().DistTo2D(m_vPeekReturnPos) >= 8.f)
+	else if (!Vars::AutoPeek::FakePeek.Value && G::Attacking && m_bPeekPlaced && pLocal->m_vecOrigin().DistTo2D(m_vPeekReturnPos) >= 8.f)
 		m_bPeekReturning = true;
 }
 

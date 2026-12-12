@@ -4,6 +4,7 @@
 #include "../Simulation/ProjectileSimulation/ProjectileSimulation.h"
 #include "../Aimbot/AimbotProjectile/AimbotProjectile.h"
 #include "../Aimbot/Aimbot.h"
+#include "../Aimbot/AimbotMelee/MeleePreview.h"
 #include "CameraWindow/CameraWindow.h"
 #include "Groups/Groups.h"
 #include "Materials/Materials.h"
@@ -888,6 +889,33 @@ void CVisuals::DrawEffects()
 
 		H::Draw.RenderLine(tLine.m_paOrigin.first, tLine.m_paOrigin.second, tLine.m_tColor, tLine.m_bZBuffer);
 	}
+	const auto fDrawMeleePreview = [&](const std::vector<DrawLine_t>& vLines)
+	{
+		for (const auto& tLine : vLines)
+		{
+			const auto& [vStart, vEnd] = tLine.m_paOrigin;
+			if (tLine.m_flTime >= I::GlobalVars->realtime && tLine.m_tColor.a
+				&& is_finite_vec3(vStart) && is_finite_vec3(vEnd))
+				H::Draw.RenderLine(vStart, vEnd, tLine.m_tColor, tLine.m_bZBuffer);
+		}
+	};
+	if (Vars::Aimbot::Melee::AutoTrickstab.Value && Vars::Aimbot::Melee::TrickstabDraw.Value)
+		fDrawMeleePreview(MeleePreview::Trickstab);
+	if (Vars::Aimbot::Melee::AutoWarp.Value && Vars::Aimbot::Melee::WarpDraw.Value)
+	{
+		fDrawMeleePreview(MeleePreview::Warp);
+		if (auto pLocal = H::Entities.GetLocal(); pLocal && pLocal->IsAlive()
+			&& (F::Ticks.m_bWarp || pLocal->InCond(TF_COND_SHIELD_CHARGE)
+				|| (!MeleePreview::Warp.empty() && MeleePreview::Warp.back().m_flTime >= I::GlobalVars->realtime)))
+		{
+			const Vec3 vPos = pLocal->GetAbsOrigin() + Vec3(0, 0, 4);
+			if (is_finite_vec3(vPos))
+			{
+				H::Draw.RenderLine(vPos - Vec3(9, 0, 0), vPos + Vec3(9, 0, 0), Color_t(255, 255, 255), true);
+				H::Draw.RenderLine(vPos - Vec3(0, 9, 0), vPos + Vec3(0, 9, 0), Color_t(255, 255, 255), true);
+			}
+		}
+	}
 	for (auto& tPath : G::PathStorage)
 	{
 		bool bTimed = tPath.m_flTime < 0.f;
@@ -1221,6 +1249,14 @@ void CVisuals::FOV(CTFPlayer* pLocal, CViewSetup* pView)
 	if (SDK::CleanScreenshot())
 		flRegularOverride = flZoomOverride = flViewmodelOverride = 0.f;
 
+	// No zoom effect: you are still scoped as far as the game is concerned
+	// (TF_COND_ZOOMED, so the rifle keeps its accuracy and the crosshair is
+	// yours), but the camera is pinned to the un-scoped FOV, so the view does not
+	// change at all. Reuses the existing override path, which means the FOV-rate
+	// smoothing also has nothing to animate between.
+	if (Vars::Visuals::Removals::NoZoom.Value && bZoomed)
+		flZoomOverride = flRegularOverride ? flRegularOverride : flRegularFOV;
+
 	if (flRegularOverride || flZoomOverride)
 	{
 		pView->fov = !bZoomed ? (flRegularOverride ? flRegularOverride : flRegularFOV) : (flZoomOverride ? flZoomOverride : flZoomFOV);
@@ -1251,7 +1287,7 @@ void CVisuals::FOV(CTFPlayer* pLocal, CViewSetup* pView)
 	}
 }
 
-void CVisuals::ThirdPerson(CTFPlayer* pLocal, CViewSetup* pView)
+void CVisuals::ThirdPerson(CTFPlayer* pLocal, CViewSetup* pView, const Vec3& vEyeOrigin)
 {
 	if (!pLocal->IsAlive() || F::Spectate.HasTarget())
 	{
@@ -1282,9 +1318,8 @@ void CVisuals::ThirdPerson(CTFPlayer* pLocal, CViewSetup* pView)
 		vOffset += vUp * Vars::Visuals::Thirdperson::Up.Value * flScale;
 		vOffset -= vForward * Vars::Visuals::Thirdperson::Distance.Value * flScale;
 
-		Vec3 vOrigin = pLocal->GetEyePosition(); //pView->origin
-		Vec3 vStart = vOrigin;
-		Vec3 vEnd = vOrigin + vOffset;
+		const Vec3 vStart = bForce ? pLocal->GetEyePosition() : vEyeOrigin;
+		Vec3 vEnd = vStart + vOffset;
 
 		if (Vars::Visuals::Thirdperson::Collision.Value)
 		{
@@ -1749,8 +1784,14 @@ void CVisuals::CreateMove(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* p
 	bool bEffects = F::CritHack.ShouldForceEffects(pLocal);
 	if (!bEffects && !pLocal->IsCritBoosted() && pLocal->m_pCritBoostSoundLoop())
 		S::CTFPlayerShared_UpdateCritBoostEffect.Call<void>(pLocal->m_Shared(), kCritBoost_Ignore);
-	else if (bEffects && !pLocal->m_pCritBoostSoundLoop())
+	else if (bEffects)
 	{
+		// Refresh EVERY frame, not only when the sound loop is missing: the
+		// cond is transient (restored below), and any engine UpdateCritBoostEffect
+		// call in between (condition hooks, weapon switches) destroys the
+		// particle effect again - with a create-once gate the result was a
+		// perpetual sound loop with no visible glow. Re-adding + updating per
+		// frame re-emits/recreates whichever part was torn down.
 		int iOriginalCond = pLocal->m_nPlayerCondEx();
 		pLocal->AddCond(TF_COND_CRITBOOSTED_USER_BUFF);
 		S::CTFPlayerShared_UpdateCritBoostEffect.Call<void>(pLocal->m_Shared(), kCritBoost_Ignore);

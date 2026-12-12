@@ -356,6 +356,13 @@ void SDK::FixMovement(CUserCmd* pCmd, const Vec3& vCurAngle, const Vec3& vTarget
 	bool bCurOOB = fabsf(Math::NormalizeAngle(vCurAngle.x)) > 90.f;
 	bool bTargetOOB = fabsf(Math::NormalizeAngle(vTargetAngle.x)) > 90.f;
 
+	// Nothing rotated → nothing to compensate. Rebuilding forwardmove/sidemove from
+	// cos/sin here is a pure float round trip, and it rewrites the player's own input
+	// every tick the aimbot "aims" at an angle it is already on.
+	if (bCurOOB == bTargetOOB
+		&& std::fabs(Math::NormalizeAngle(vTargetAngle.y - vCurAngle.y)) < 0.001f)
+		return;
+
 	Vec3 vMove = { pCmd->forwardmove, pCmd->sidemove * (bCurOOB ? -1 : 1), pCmd->upmove };
 	float flSpeed = vMove.Length2D();
 	Vec3 vMoveAng = Math::VectorAngles(vMove);

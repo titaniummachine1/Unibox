@@ -68,7 +68,7 @@ public:
 	void DrawBestAimPos(ImDrawList* pDrawList);
 
 	void FOV(CTFPlayer* pLocal, CViewSetup* pView);
-	void ThirdPerson(CTFPlayer* pLocal, CViewSetup* pView);
+	void ThirdPerson(CTFPlayer* pLocal, CViewSetup* pView, const Vec3& vEyeOrigin);
 
 	void OverrideWorldTextures();
 	void Modulate();

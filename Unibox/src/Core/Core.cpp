@@ -121,6 +121,27 @@ static bool ModulesLoaded(const char*& sPending)
 		return false;
 	}
 
+	// Gate on ClientMode + UniformRandomStream sigs resolving (carried from
+	// the melee migration: CritHack seed generation dereferences both).
+	{
+		static uintptr_t uClientMode = 0;
+		static uintptr_t uRandomStream = 0;
+		if (!uClientMode)
+			uClientMode = U::Memory.FindSignature("client.dll", "48 8B 0D ? ? ? ? 48 8B 10 48 8B 19 48 8B C8 FF 92");
+		if (!uClientMode || !*reinterpret_cast<void**>(U::Memory.RelToAbs(uClientMode)))
+		{
+			sPending = "clientmode signature";
+			return false;
+		}
+		if (!uRandomStream)
+			uRandomStream = U::Memory.FindSignature("client.dll", "48 8B 0D ? ? ? ? 33 D2 F3 44 0F 59 C6");
+		if (!uRandomStream || !*reinterpret_cast<void**>(U::Memory.RelToAbs(uRandomStream)))
+		{
+			sPending = "random stream signature";
+			return false;
+		}
+	}
+
 	static constexpr const char* s_aRequiredModules[] = {
 		"engine.dll", "server.dll", "tier0.dll", "vstdlib.dll", "vgui2.dll",
 		"vguimatsurface.dll", "materialsystem.dll", "inputsystem.dll", "vphysics.dll", "steamclient64.dll"
