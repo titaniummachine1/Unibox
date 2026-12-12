@@ -3159,7 +3159,37 @@ namespace
 		if (pLocal->IsAlive() && pLocal->m_iClass() == iWantClass)
 		{
 			if (bMeleeOk)
+			{
+				// One-time setup audit per phase (user): record the melee actually
+				// equipped + shield state so a result line is reproducible on any
+				// machine. Canonical test weapon is the stock Bottle (itemdef 1/191):
+				// no move-speed modifier, stock 0.8s swing - closing speed and smack
+				// timing identical for everyone. A Frying Pan (310) swings faster
+				// (0.4s; smack tick unchanged, cooldown differs); Skullcutter (172)
+				// slows the holder, Eyelander (132) speeds them - both skew engagement
+				// closing speeds. We NEVER force-equip via itemtest: it reloads item
+				// schemas and wrecks spawn setup. Charge phases (warp/charge/angle)
+				// additionally require a shield; without one ChargeReach can never
+				// arm, so warn loudly instead of letting the phase whiff mysteriously.
+				static int s_iAuditedPhase = -1;
+				if (g_iTestPhase != 0 && s_iAuditedPhase != g_iTestPhase)
+				{
+					s_iAuditedPhase = g_iTestPhase;
+					const int iDef = pWep ? pWep->m_iItemDefinitionIndex() : -1;
+					const bool bBottle = (iDef == Demoman_t_Bottle || iDef == Demoman_t_BottleR);
+					const bool bShield = pLocal->m_bShieldEquipped();
+					const bool bChargePhase = (g_iTestPhase == 1 || g_iTestPhase == 8 || g_iTestPhase == 9 || g_iTestPhase == 10);
+					if (g_CombatTelemetry.IsCapturing())
+						g_CombatTelemetry.LogEvent("SETUP_AUDIT", std::format(
+							"{{\"phase\":{},\"meleeDef\":{},\"bottle\":{},\"shield\":{},\"chargePhase\":{}}}",
+							g_iTestPhase, iDef, bBottle ? 1 : 0, bShield ? 1 : 0, bChargePhase ? 1 : 0));
+					if (!bBottle)
+						SDK::Output("trickstab_test", std::format("Setup audit: melee itemdef {} active (stock Bottle {} preferred: no speed modifier, stock swing). Results may not reproduce across loadouts.", iDef, Demoman_t_Bottle).c_str(), SUCCESS_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST | OUTPUT_MENU | OUTPUT_DEBUG, ICON_MD_INFO);
+					if (bChargePhase && !bShield)
+						SDK::Output("trickstab_test", "Setup audit: NO charge shield equipped - ChargeReach tier can never arm this phase. Equip a shield in the loadout (itemtest is NOT used: it breaks spawns).", SUCCESS_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST | OUTPUT_MENU | OUTPUT_DEBUG, ICON_MD_INFO);
+				}
 				return true;
+			}
 			TrickstabTestCommand("slot3", pLocal);
 			return false;
 		}
