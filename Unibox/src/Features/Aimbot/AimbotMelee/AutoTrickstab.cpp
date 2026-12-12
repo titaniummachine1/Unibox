@@ -3198,7 +3198,11 @@ namespace
 							// Deadline passed without a Bottle: try again, then give up.
 							s_iForceState = 0;
 						}
-						if (++s_iForceTries <= 3)
+						// One attempt only. The spawn loadout is Steam-backend driven
+						// (CTFPlayer::UpdateInventory -> SteamRequestInventory; GetLoadoutItem
+						// reads the server-side per-player inventory), so killing/respawning
+						// cannot change it and repeated kills only disrupt the ladder.
+						if (++s_iForceTries <= 1)
 						{
 							int iUUIDs = -1;
 							bool bEquipped = false;
@@ -3238,8 +3242,10 @@ namespace
 							TrickstabTestCommand("kill", pLocal);
 							return false;
 						}
+						// Expected on an account with no Bottle item: the client inventory has
+						// no stock melee to equip and the backend loadout still says otherwise.
 						s_iForceState = 2;
-						SDK::Output("trickstab_test", std::format("Bottle force failed after 3 tries (melee itemdef {} still active) - running the phase with the equipped melee.", iDefNow).c_str(), SUCCESS_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST | OUTPUT_MENU | OUTPUT_DEBUG, ICON_MD_INFO);
+						SDK::Output("trickstab_test", std::format("Stock Bottle not forceable from code (melee itemdef {} active): spawn loadout is Steam-backend driven. Select the stock Bottle once in the Demoman melee slot - the audit then reads meleeDef=1 speed=280 on every run.", iDefNow).c_str(), SUCCESS_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST | OUTPUT_MENU | OUTPUT_DEBUG, ICON_MD_INFO);
 					}
 				}
 				static int s_iAuditedPhase = -1;
