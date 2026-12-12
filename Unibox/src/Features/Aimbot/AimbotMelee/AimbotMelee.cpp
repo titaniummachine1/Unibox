@@ -1404,14 +1404,14 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 						if (!pBest || std::abs(pR->m_nTick - iWantTick) < std::abs(pBest->m_nTick - iWantTick))
 							pBest = pR;
 					}
-					if (pBest && std::abs(pBest->m_nTick - iWantTick) <= 6)
+					if (pBest && (std::abs(pBest->m_nTick - iWantTick) <= 12 || m_iTruthAge >= 60)) // fallback: emit with nearest record + recDiff instead of dying silent at unload
 					{
 						const Vec3 vEyeT = pLocal->GetShootPos();
 						const Vec3 vClosestT = vEyeT.Clamp(pE->m_vecOrigin() + pE->m_vecMins(), pE->m_vecOrigin() + pE->m_vecMaxs());
 						const float flGapNow = vEyeT.DistTo(vClosestT);
 						const float flEyeErr = m_vTruthForecastEye.DistTo(m_vTruthSmackEye);
 						g_CombatTelemetry.LogEvent("MELEE_TRUTH", std::format(
-							"{{\"ent\":{},\"pred\":{},\"pressTick\":{},\"recTick\":{},\"posed\":[{:.2f},{:.2f},{:.2f}],\"actual\":[{:.2f},{:.2f},{:.2f}],\"err\":{:.2f},\"gapNow\":{:.1f},\"cond\":{},\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}],\"nowEye\":[{:.1f},{:.1f},{:.1f}],\"smackEye\":[{:.1f},{:.1f},{:.1f}],\"eyeErr\":{:.1f}}}",
+							"{{\"ent\":{},\"pred\":{},\"pressTick\":{},\"recTick\":{},\"posed\":[{:.2f},{:.2f},{:.2f}],\"actual\":[{:.2f},{:.2f},{:.2f}],\"err\":{:.2f},\"gapNow\":{:.1f},\"cond\":{},\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}],\"nowEye\":[{:.1f},{:.1f},{:.1f}],\"smackEye\":[{:.1f},{:.1f},{:.1f}],\"eyeErr\":{:.1f},\"recDiff\":{}}}",
 							m_iTruthEnt, m_iTruthPred, m_iTruthTick, pBest->m_nTick,
 							m_vTruthPosed.x, m_vTruthPosed.y, m_vTruthPosed.z,
 							pBest->m_vOrigin.x, pBest->m_vOrigin.y, pBest->m_vOrigin.z,
@@ -1420,7 +1420,7 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 							m_vTruthForecastEye.x, m_vTruthForecastEye.y, m_vTruthForecastEye.z,
 							m_vTruthPressEye.x, m_vTruthPressEye.y, m_vTruthPressEye.z,
 							pLocal->GetShootPos().x, pLocal->GetShootPos().y, pLocal->GetShootPos().z,
-							m_vTruthSmackEye.x, m_vTruthSmackEye.y, m_vTruthSmackEye.z, flEyeErr));
+							m_vTruthSmackEye.x, m_vTruthSmackEye.y, m_vTruthSmackEye.z, flEyeErr, pBest->m_nTick - iWantTick));
 						m_iTruthTick = -1;
 					}
 				}
