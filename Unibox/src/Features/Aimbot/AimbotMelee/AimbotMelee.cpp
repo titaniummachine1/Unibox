@@ -1369,6 +1369,7 @@ struct MeleeWarpParams_t
     bool bEarly = false;       // Early (max reach) vs Late charge timing
     bool bChargeFirst = false; // charge-preferred planning mode
     bool bPlainPass = true;    // allow the plain pass this tick
+    int iCooldownTicks = 0;    // remaining swing cooldown: plan head steps simulate the wait
 };
 
 struct MeleeWarpPlan_t
@@ -1400,6 +1401,7 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
 {
     MeleeWarpPlan_t tPlan;
     const int iMaxPacket = tP.iMaxPacket;
+    const int iCooldownTicks = tP.iCooldownTicks;
     const int iSmackTicks = tP.iSmackTicks;
     const float flRange = tP.flRange;
     const float flHull = tP.flHull;
@@ -1756,9 +1758,18 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
         auto vPrePath = vWalkPath;
         auto vPreMoves = vWalkMoves;
         auto vPreYaws = vWalkYaws;
-        for (int P = 0; P <= iMaxPre; ++P)
+        // Cooldown head: approach steps simulated during the remaining swing
+        // cooldown (shifted ticks consume it too), so the press lands the tick
+        // the weapon re-arms when it falls inside the plan.
+        const int iPre0 = std::min(iCooldownTicks, iMaxPre);
+        for (int k = 0; k < iPre0; ++k)
         {
-            if (P > 0 && !fStepToward(tPre, pTarget, false, vPrePath, vPreMoves, vPreYaws))
+            if (!fStepToward(tPre, pTarget, false, vPrePath, vPreMoves, vPreYaws))
+                break;
+        }
+        for (int P = iPre0; P <= iMaxPre; ++P)
+        {
+            if (P > iPre0 && !fStepToward(tPre, pTarget, false, vPrePath, vPreMoves, vPreYaws))
                 break;
             const bool bHit = (bPlanCharge && bEarlyCharge)
                 ? fTryEarlyFrom(tPre, P, vPrePath, vPreMoves, vPreYaws)
@@ -2207,16 +2218,13 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	if (F::Ticks.m_bWarp || F::Ticks.m_bDoubletap || IsChargeBusy()
 		|| pLocal->InCond(TF_COND_SHIELD_CHARGE) || pLocal->InCond(TF_COND_HALLOWEEN_KART) || F::AutoRocketJump.IsRunning())
 		return false;
-	// No planning while physically unable to attack: the whole candidate sim is
-	// wasted during smack windup / cooldown. When we become able to attack again,
-	// the plain pass re-arms so we can preserve the shield if the foe closed the
-	// gap during the cooldown.
+	// Cooldown-aware planning: during smack windup / cooldown the plan head
+	// simulates the remaining wait as approach steps (shifted warp ticks
+	// consume cooldown too), so a warp can start BEFORE the swing can legally
+	// initiate and press the tick it re-arms. If wait + smack does not fit the
+	// tick budget, refuse cleanly (zero spent). The plain pass re-arms during
+	// cooldown so a foe that closed the gap is still covered.
 	static bool s_bSkipPlain = false;
-	if (pWeapon->m_flSmackTime() >= 0.f || !G::CanPrimaryAttack)
-	{
-		s_bSkipPlain = false;
-		return false;
-	}
 
 	const int iMaxPacket = std::max(std::min({
 		F::Ticks.m_iShiftedTicks,
@@ -2225,6 +2233,19 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	const int iSmackTicks = MeleeTiming::SmackResolveCommands(pWeapon);
 	if (iMaxPacket < iSmackTicks + 1)
 		return false;
+
+	int iCooldownTicks = 0;
+	if (pWeapon->m_flSmackTime() >= 0.f || !G::CanPrimaryAttack)
+	{
+		const float flReadyAt = std::max(pWeapon->m_flNextPrimaryAttack(), pWeapon->m_flSmackTime());
+		iCooldownTicks = std::max(int(ceilf((flReadyAt - I::GlobalVars->curtime) / TICK_INTERVAL)), 0);
+		if (iCooldownTicks + iSmackTicks + 1 > iMaxPacket)
+		{
+			s_bSkipPlain = false;
+			return false;
+		}
+		s_bSkipPlain = false;
+	}
 
 	float flRange = SDK::AttribHookValue(pWeapon->GetSwingRange(), "melee_range_multiplier", pWeapon);
 	float flHull = SDK::AttribHookValue(18, "melee_bounds_multiplier", pWeapon);
@@ -2264,6 +2285,7 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 	tParams.bEarly = bEarlyCharge;
 	tParams.bChargeFirst = bChargeFirst;
 	tParams.bPlainPass = bPlainPass;
+	tParams.iCooldownTicks = iCooldownTicks;
 	MeleeWarpPlan_t tPlan = PlanMeleeWarp(pLocal, pWeapon, vTargets, tParams);
 
 	// Verbatim execution packets from the verified plan. StepCmd parity: the foe
