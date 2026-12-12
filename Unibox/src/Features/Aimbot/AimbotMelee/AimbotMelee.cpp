@@ -1591,6 +1591,26 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
             // connect from the same arrival eye too. Refusing HERE is a clean
             // abort: zero warp ticks spent, no cooldown started (an abort after
             // execution spent the warp already and is not clean by definition).
+            // Velocity stability first: if the foe's live velocity already
+            // disagrees with the record's (turning/stopping/surging), both
+            // extrapolations are fiction — refuse before tracing.
+            if (pHitRec)
+            {
+                const Vec3& vVr = pHitRec->m_vVelocity;
+                const Vec3 vVl = pTarget->m_vecVelocity();
+                const float flSpR = vVr.Length2D();
+                const float flSpL = vVl.Length2D();
+                if (flSpR > 1.f && flSpL > 1.f)
+                {
+                    const float flDotV = (vVr.x * vVl.x + vVr.y * vVl.y) / (flSpR * flSpL);
+                    const float flRatioV = flSpL / flSpR;
+                    if (flDotV < 0.85f || flRatioV < 0.55f || flRatioV > 1.6f)
+                    {
+                        iHitFail++;
+                        return false;
+                    }
+                }
+            }
             {
                 const float flLeadLive = TICKS_TO_TIME(iCandidateLen) + flPingSec;
                 const Vec3 vFeetLive = pTarget->m_vecOrigin() + pTarget->m_vecVelocity() * flLeadLive;
