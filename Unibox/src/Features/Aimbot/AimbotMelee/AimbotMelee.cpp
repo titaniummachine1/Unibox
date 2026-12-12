@@ -2376,6 +2376,95 @@ static int MeleeEarliestContact(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBase
 	return iEarliest;
 }
 
+// Engine-step contact forecast for the RC primer: the player's approach is
+// simulated with the game's own movement (ProcessMovement via MeleeEngineStep)
+// from the captured planning state, and the target keeps its FULL current
+// velocity vector (lateral motion included). The 1-D forecast it replaces
+// assumed optimal acceleration toward the target and closing-only target
+// motion, which armed windows the real approach could never stamp
+// (ladd-rc FAIL 2026-12-12: prime at contact 18, depth release, fallback
+// whiff). Falls back to the 1-D forecast when engine sim is unavailable.
+static bool MeleeContactInEngine(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBaseEntity* pTarget, int iTicks, int* pContact = nullptr)
+{
+	if (pContact)
+		*pContact = -1;
+	if (!pLocal || !pWeapon || !pTarget || iTicks < 1 || !pTarget->IsPlayer())
+		return false;
+	auto pPlayer = pTarget->As<CTFPlayer>();
+	if (!pPlayer || !pPlayer->IsAlive() || pPlayer->IsInvulnerable())
+		return false;
+
+	const Vec3 vOrigin = pPlayer->m_vecOrigin();
+	const Vec3 vMins = pPlayer->m_vecMins();
+	const Vec3 vMaxs = pPlayer->m_vecMaxs();
+	const Vec3 vVel = pPlayer->m_vecVelocity();
+	const Vec3 vEye0 = pLocal->GetShootPos();
+	const Vec3 vClosest0 = vEye0.Clamp(vOrigin + vMins, vOrigin + vMaxs);
+	const float flGap0 = vEye0.DistTo(vClosest0);
+	if (flGap0 < 1.f)
+		return false;
+	const float flRange = SDK::AttribHookValue(pWeapon->GetSwingRange(), "melee_range_multiplier", pWeapon);
+	const float flDT = TICK_INTERVAL;
+	{
+		const Vec3 vDir0 = (vClosest0 - vEye0) / flGap0;
+		const float flClosing = std::max(pLocal->m_vecVelocity().Dot(vDir0), 0.f)
+			+ std::max(-vVel.Dot(vDir0), 0.f);
+		if (flGap0 > flRange + 24.f + flClosing * iTicks * flDT)
+			return false;
+	}
+
+	const int iSequence = I::ClientState ? I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1 : 0;
+	MoveStorage tS = {};
+	if (!iSequence || (!GetMeleePlanningState(pLocal, iSequence, tS)
+		&& !F::MoveSim.Initialize(pLocal, tS, false, false, false)) || tS.m_bFailed)
+		return MeleeContactIn(pLocal, pWeapon, pTarget, iTicks, pContact);
+
+	struct EngineGuard_t
+	{
+		CTFPlayer* p;
+		bool bOn;
+		~EngineGuard_t() { if (bOn) MeleeEngineEnd(p); }
+	};
+	EngineGuard_t tGuard{ pLocal, MeleeEngineBegin(pLocal, iSequence) };
+	if (!tGuard.bOn)
+		return MeleeContactIn(pLocal, pWeapon, pTarget, iTicks, pContact);
+
+	const Vec3 vEyeOff = pLocal->m_vecViewOffset();
+	int iContact = -1;
+	for (int k = 0; k <= iTicks; ++k)
+	{
+		const Vec3 vEyeK = tS.m_MoveData.m_vecAbsOrigin + vEyeOff;
+		const Vec3 vOriginK = vOrigin + vVel * (k * flDT);
+		const Vec3 vClosestK = vEyeK.Clamp(vOriginK + vMins, vOriginK + vMaxs);
+		pPlayer->m_vecOrigin() = vOriginK;
+		pPlayer->SetAbsOrigin(vOriginK);
+		if (MeleeGameSwingTrace(pWeapon, pLocal, pPlayer, vEyeK,
+			Math::CalcAngle(vEyeK, vClosestK), flRange, false))
+		{
+			iContact = k;
+			break;
+		}
+		if (k == iTicks)
+			break;
+		Vec3 vTo = vClosestK - vEyeK;
+		vTo.z = 0.f;
+		const bool bMove = vTo.Length2D() >= 1.f;
+		const float flYaw = bMove ? Math::Rad2Deg(atan2f(vTo.y, vTo.x)) : tS.m_flViewYaw;
+		tS.m_flViewYaw = flYaw;
+		tS.m_MoveData.m_vecViewAngles = { 0.f, flYaw, 0.f };
+		tS.m_MoveData.m_flForwardMove = bMove ? 450.f : 0.f;
+		tS.m_MoveData.m_flSideMove = 0.f;
+		tS.m_MoveData.m_flUpMove = 0.f;
+		if (!MeleeEngineStep(pLocal, tS, iSequence, k, false))
+			break;
+	}
+	pPlayer->m_vecOrigin() = vOrigin;
+	pPlayer->SetAbsOrigin(vOrigin);
+	if (pContact)
+		*pContact = iContact;
+	return iContact >= 0;
+}
+
 // Distance from the shooter's eye to the CLOSEST POINT of the target's AABB - the same
 // clamp CanHit and the aim use. This is the distance that matters for "was the swing in
 // reach at the damage tick"; eye-to-origin (the DECIDE `dist`) is a different number.
@@ -2836,7 +2925,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				if (tTarget.m_iTargetType != TargetEnum::Player)
 					continue;
 				int iContact = -1;
-				if (!MeleeContactIn(pLocal, pWeapon, tTarget.m_pEntity, iDepth, &iContact))
+				if (!MeleeContactInEngine(pLocal, pWeapon, tTarget.m_pEntity, iDepth, &iContact))
 					continue;
 				// Optimistic bound: even flat-out from this instant, the earliest
 				// possible contact must still leave a full windup of fill ahead
