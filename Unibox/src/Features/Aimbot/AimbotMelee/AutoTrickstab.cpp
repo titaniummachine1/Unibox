@@ -2700,7 +2700,10 @@ namespace
 			// dead and make the killing swing unresolvable (false miss).
 			tSwing.vSnap = vPrevSnap.empty() ? vCur : vPrevSnap;
 			tSwing.sSrc = (bSmack && !g_bLadderPrevSmack) ? "smack" : ((bDT && !g_bLadderPrevDT) ? "dt" : "warp");
-			if (auto pNear = LadderNearestEnemy(pLocal, 768.f))
+			// Target-only credit: warp windows use the planner's ent.
+			tSwing.iEnt = (tSwing.sSrc == "warp") ? F::AimbotMelee.GetWarpEnt() : -1;
+			if (tSwing.iEnt <= 0)
+				if (auto pNear = LadderNearestEnemy(pLocal, 768.f))
 				tSwing.iEnt = pNear->entindex();
 			g_vLadderSwings.push_back(std::move(tSwing));
 		}
@@ -2717,6 +2720,10 @@ namespace
 			for (const auto& tSnap : tSwing.vSnap)
 			{
 				if (!tSnap.bAlive)
+					continue;
+				// Target-only credit: background damage/deaths never resolve
+				// this window; only the targeted enemy's HP drop counts.
+				if (tSwing.iEnt > 0 && tSnap.iEnt != tSwing.iEnt)
 					continue;
 				for (const auto& tCur : vCur)
 				{
