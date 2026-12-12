@@ -1372,13 +1372,16 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 					}
 					if (pBest && std::abs(pBest->m_nTick - iWantTick) <= 6)
 					{
+						const Vec3 vEyeT = pLocal->GetShootPos();
+						const Vec3 vClosestT = vEyeT.Clamp(pE->m_vecOrigin() + pE->m_vecMins(), pE->m_vecOrigin() + pE->m_vecMaxs());
+						const float flGapNow = vEyeT.DistTo(vClosestT);
 						g_CombatTelemetry.LogEvent("MELEE_TRUTH", std::format(
 							"{{\"ent\":{},\"pred\":{},\"pressTick\":{},\"recTick\":{},\"posed\":[{:.2f},{:.2f},{:.2f}],\"actual\":[{:.2f},{:.2f},{:.2f}],\"err\":{:.2f},\"gapNow\":{:.1f}}}",
 							m_iTruthEnt, m_iTruthPred, m_iTruthTick, pBest->m_nTick,
 							m_vTruthPosed.x, m_vTruthPosed.y, m_vTruthPosed.z,
 							pBest->m_vOrigin.x, pBest->m_vOrigin.y, pBest->m_vOrigin.z,
 							(pBest->m_vOrigin - m_vTruthPosed).Length(),
-							MeleeClosestGap(pLocal, pE)));
+							flGapNow));
 						m_iTruthTick = -1;
 					}
 				}
