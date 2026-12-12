@@ -112,6 +112,7 @@ public:
 	Vec3 m_vTruthAim = {}; // solved aim captured at press (owns smack cmd)
 	Vec3 m_vTruthVel = {}; // foe velocity at capture (for +/-1 tick truth brackets)
 	Vec3 m_vForecastOriginPrev = {}, m_vForecastOriginNext = {}; // resolve-1 / resolve+1 forecast origins
+	Vec3 m_vForecastStartOrigin = {}, m_vForecastStartVel = {}; // storage state at forecast start (eye divergence audit)
 	// Exact-rewind melee (Rijin): the smack command writes
 	// tick_count = recordTick + TIME_TO_TICKS(G::Lerp), so the server's
 	// StartLagCompensation targettick == recordTick and it poses the foe

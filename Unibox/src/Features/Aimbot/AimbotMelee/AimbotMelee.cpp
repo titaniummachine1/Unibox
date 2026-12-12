@@ -581,6 +581,8 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	const int iSwingPredSeq = I::ClientState ? I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1 : 0;
 	SwingPredEngineGuard_t tSwingPredGuard{ pLocal, iSwingPredSeq > 0 && MeleeEngineBegin(pLocal, iSwingPredSeq) };
 
+	m_vForecastStartOrigin = mMoveStorage[pLocal->entindex()].m_MoveData.m_vecAbsOrigin;
+	m_vForecastStartVel = mMoveStorage[pLocal->entindex()].m_MoveData.m_vecVelocity;
 	m_vForecastPackets.clear();
 	int iMax = std::max({ m_iSimulatedTicks, m_iDoubletapTicks, MeleeTiming::ResolveCommands(pWeapon) + 1 }), iTicks = iMax; bool bSwung = false;
 	Vec3 vLocalOrigin = mMoveStorage[pLocal->entindex()].m_MoveData.m_vecAbsOrigin;
@@ -3983,14 +3985,17 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_vTruthPressEye = pLocal->GetShootPos();
 			m_iTruthCond = pLocal->InCond(TF_COND_SHIELD_CHARGE) ? 1 : 0;
 			g_CombatTelemetry.LogEvent("MELEE_TRUTH_CAPTURE", std::format(
-				"{{\"ent\":{},\"tick\":{},\"pred\":{},\"cond\":{},\"bank\":{},\"willArm\":{},\"guard\":{},\"recTick\":{},\"posed\":[{:.1f},{:.1f},{:.1f}],\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}],\"gLerp\":{},\"sLerp\":{},\"vFrac\":{:.3f},\"vDist\":{:.1f}}}",
+				"{{\"ent\":{},\"tick\":{},\"pred\":{},\"cond\":{},\"bank\":{},\"willArm\":{},\"guard\":{},\"recTick\":{},\"posed\":[{:.1f},{:.1f},{:.1f}],\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}],\"gLerp\":{},\"sLerp\":{},\"vFrac\":{:.3f},\"vDist\":{:.1f},\"pVel\":[{:.1f},{:.1f},{:.1f}],\"sOrg\":[{:.1f},{:.1f},{:.1f}],\"sVel\":[{:.1f},{:.1f},{:.1f}]}}",
 				m_iTruthEnt, m_iTruthTick, m_iTruthPred, m_iTruthCond,
 				F::Ticks.m_iShiftedTicks, m_bWillArmDT ? 1 : 0, m_iDTGuardFoeOff,
 				(tTarget.m_pRecord ? tTarget.m_pRecord->m_nTick : -1),
 				m_vTruthPosed.x, m_vTruthPosed.y, m_vTruthPosed.z,
 				m_vTruthForecastEye.x, m_vTruthForecastEye.y, m_vTruthForecastEye.z,
 				m_vTruthPressEye.x, m_vTruthPressEye.y, m_vTruthPressEye.z,
-				TIME_TO_TICKS(G::Lerp), TIME_TO_TICKS(std::max(F::Backtrack.GetWishLerp(), TICK_INTERVAL)), m_flLastValidFrac, m_flLastValidDist));
+				TIME_TO_TICKS(G::Lerp), TIME_TO_TICKS(std::max(F::Backtrack.GetWishLerp(), TICK_INTERVAL)), m_flLastValidFrac, m_flLastValidDist,
+				pLocal->m_vecVelocity().x, pLocal->m_vecVelocity().y, pLocal->m_vecVelocity().z,
+				m_vForecastStartOrigin.x, m_vForecastStartOrigin.y, m_vForecastStartOrigin.z,
+				m_vForecastStartVel.x, m_vForecastStartVel.y, m_vForecastStartVel.z));
 			m_bTruthEyeCaptured = 0;
 		}
 			F::AutoTrickstab.NotePressed();
