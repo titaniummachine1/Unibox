@@ -3274,29 +3274,16 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		// Only the knife commit's own hold window may suppress, and only for
 		// the knife - a pan/other melee must never be blocked by it.
 		const bool bKnifeHold = pWeapon->GetWeaponID() == TF_WEAPON_KNIFE && F::AutoTrickstab.ShouldSuppressPress();
-		// Dual-pose press verification (ordinary swing path): CanHit's forecast
-		// can connect against a pose the server never poses (target turns/stops
-		// during the smack window — the dominant whiff class in ladder runs).
-		// Trace from the predicted resolve eye with the press aim against BOTH
-		// the record pose CanHit used and the live velocity-extrapolated pose
-		// at resolve time; press only if both connect. Retry next tick otherwise.
-		// BISECT 2026-12-12: gate disabled to isolate warp-phase whiff regression
-		// (passes predated it). Re-enable once the responsible sub-check is found.
-		if (false && pWeapon->GetWeaponID() != TF_WEAPON_KNIFE && tTarget.m_pEntity->IsPlayer())
+		// Press stability holds (ordinary swing path): if the foe is already
+		// turning/stopping/surging (record vs live velocity/facing diverge),
+		// every extrapolation behind CanHit is fiction — hold the press this
+		// tick (clean: nothing spent) and retry next tick. NOTE: a dual-pose
+		// TRACE requirement here regressed warp passes (bisect 2026-12-12:
+		// 0/4 with traces, pass without) — delayed presses landed in worse
+		// geometry than the presses they replaced. Stability holds only.
+		if (pWeapon->GetWeaponID() != TF_WEAPON_KNIFE && tTarget.m_pEntity->IsPlayer())
 		{
 			auto pEntV = tTarget.m_pEntity->As<CTFPlayer>();
-			float flPingV = 0.f;
-			if (auto pNC = I::EngineClient->GetNetChannelInfo())
-				flPingV = std::max(pNC->GetLatency(FLOW_OUTGOING), 0.f);
-			const float flLeadV = pWeapon->GetSmackDelay() + flPingV;
-			float flHullV = SDK::AttribHookValue(18, "melee_bounds_multiplier", pWeapon);
-			if (pLocal->m_flModelScale() > 1.f)
-				flHullV *= pLocal->m_flModelScale();
-			const float flRangeV = (Vars::Aimbot::Melee::ChargeReach.Value && pLocal->m_iClass() == TF_CLASS_DEMOMAN
-				&& pLocal->m_flChargeMeter() >= 100.f)
-				? std::max(m_flRange, kChargeReachDistance) : m_flRange;
-			const Vec3 vSwingMinV = { -flHullV, -flHullV, -flHullV };
-			const Vec3 vSwingMaxV = { flHullV, flHullV, flHullV };
 			// Velocity stability: record-era velocity vs live velocity. A foe
 			// already turning/stopping/surging makes every extrapolation in
 			// this gate fiction — hold the press (clean: nothing spent).
@@ -3330,24 +3317,6 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 						continue;
 					}
 				}
-			}
-			const Vec3 vFeetA = tTarget.m_pRecord ? tTarget.m_pRecord->m_vOrigin : pEntV->m_vecOrigin();
-			const Vec3 vMinA = tTarget.m_pRecord ? tTarget.m_pRecord->m_vMins : pEntV->m_vecMins();
-			const Vec3 vMaxA = tTarget.m_pRecord ? tTarget.m_pRecord->m_vMaxs : pEntV->m_vecMaxs();
-			const bool bOkA = WarpHitAt(m_vEyePos, pEntV, vFeetA, vMinA, vMaxA, flRangeV,
-				vSwingMinV, vSwingMaxV, pLocal, &tTarget.m_vAngleTo);
-			const Vec3 vFeetB = pEntV->m_vecOrigin() + pEntV->m_vecVelocity() * flLeadV;
-			// Extrapolated pose is the least reliable of the two: demand a
-			// margin (8% range shrink) so turn jitter inside the window still hits.
-			const bool bOkB = WarpHitAt(m_vEyePos, pEntV, vFeetB, pEntV->m_vecMins(), pEntV->m_vecMaxs(), flRangeV * 0.92f,
-				vSwingMinV, vSwingMaxV, pLocal, &tTarget.m_vAngleTo);
-			if (!bOkA || !bOkB)
-			{
-				g_CombatTelemetry.LogEvent("SWINGPRED_VERIFY_ABORT", std::format(
-					"ent:{} eye:[{:.1f},{:.1f},{:.1f}] okA:{} okB:{} lead:{:.3f}",
-					tTarget.m_pEntity->entindex(), m_vEyePos.x, m_vEyePos.y, m_vEyePos.z,
-					bOkA ? 1 : 0, bOkB ? 1 : 0, flLeadV));
-				continue;
 			}
 		}
 
