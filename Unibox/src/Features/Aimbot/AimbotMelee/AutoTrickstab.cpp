@@ -2843,7 +2843,9 @@ namespace
 		// from it at a random angle, then seek normally. 10 s from arrival
 		// to open a swing window or the attempt fails. Bot faster than
 		// 250 hu/s cannot be chased meaningfully -> standard spot fallback.
-		if (!bSettling && !g_bLadderEngageFallback)
+		// RC phases (6/7) keep the standard fixed spot: deterministic approach
+		// geometry guarantees primer prep time; random teleports break it randomly.
+		if (!bSettling && !g_bLadderEngageFallback && g_iTestPhase != 6 && g_iTestPhase != 7)
 		{
 			if (!g_bLadderEngageInit && TrickstabTestCommand("tf_maxspeed 230", pLocal))
 				g_bLadderEngageInit = true;

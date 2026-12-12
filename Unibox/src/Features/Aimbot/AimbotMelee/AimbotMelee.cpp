@@ -734,12 +734,10 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		flRange = 70;
 		flHull = 18;
 	}
-	// First-try margin: traces must connect at 85% of nominal range so
-	// sim/lagcomp error at the smack tick cannot turn a verified press
-	// into a whiff (user telemetry: long-gap presses on full-range sim
-	// traces whiffed first-try). Applies to warp solve and ordinary
-	// presses alike; a held press spends no cooldown (clean).
-	flRange *= 0.85f;
+	// First-try margin is applied PER RECORD below (forecast records
+	// only): real backtrack records are server-exact poses and need the
+	// full range (RC stamp eligibility); future sim records carry
+	// extrapolation error and must connect at 85%.
 	Vec3 vSwingMins = { -flHull, -flHull, -flHull };
 	Vec3 vSwingMaxs = { flHull, flHull, flHull };
 	auto& vSimRecords = m_mRecordMap[tTarget.m_pEntity->entindex()];
@@ -914,7 +912,8 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			// player: 100% fidelity melee hit check, shared by the general melee
 			// aimbot, AutoWarp (SolveWarpAim) and charge reach. Target is already
 			// posed to the record above; the helper poses/restores the local player.
-			bReturn = MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flRange, false);
+			const float flTraceRange = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f ? flRange * 0.85f : flRange;
+			bReturn = MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange, false);
 
 			if (bReturn && bBackstab)
 				bReturn = CanBackstab(tTarget.m_pEntity, pLocal, pWeapon, tTarget.m_vAngleTo, pRecord);
@@ -954,7 +953,8 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			auto vAngle = Math::CalcAngle(m_vEyePos, tTarget.m_vPos);
 			Aim(G::CurrentUserCmd->viewangles, vAngle, tTarget.m_vAngleTo);
 
-			if (MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flRange, false))
+			const float flTraceRange2 = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f ? flRange * 0.85f : flRange;
+			if (MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange2, false))
 				return 2;
 		}
 		}
