@@ -975,7 +975,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		// record we trace - no forecast, no fractional margin. Keep the
 		// newest real record (index 0) for ordinary presses; drop the rest
 		// so validation can never fall back to a predicted pose.
-		if (!bTickPlanted && !bLiveCommit && pWeapon->GetWeaponID() != TF_WEAPON_KNIFE
+		if ((!bTickPlanted || bDTTransport) && !bDTGuard && !bLiveCommit && pWeapon->GetWeaponID() != TF_WEAPON_KNIFE
 			&& !vRecords.empty())
 		{
 			if (vRecords.size() > 1)
@@ -988,7 +988,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		// server poses the foe at (pressTick - lerpTicks) - select THAT record
 		// by tick, never closest-by-distance (target equals what you lag
 		// comp to): a closest old record traces a pose the burst never uses.
-		if (bDTTransport && !bDTGuard && !vRecords.empty())
+		if (bDTTransport && !bDTGuard && !m_bExactRewind && !vRecords.empty())
 		{
 			const int iTargetTick = (G::CurrentUserCmd ? G::CurrentUserCmd->tick_count : TIME_TO_TICKS(tTarget.m_pEntity->m_flSimulationTime()))
 				- TIME_TO_TICKS(F::Backtrack.GetFakeInterp()) + iDTFoeLag;
@@ -1108,7 +1108,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	// ~13 ticks vs ~16 unoffset, which the guard discards: ent12 exact
 	// press, guard fired, foe posed ~14 ticks late, whiff).
 	// Validation extrapolates the foe to recTick+3 to match.
-	const bool bPlantExact = m_bExactRewind && !bDTTransport;
+	const bool bPlantExact = m_bExactRewind;
 	for (auto pRecord : vRecords)
 	{
 		const Vec3 vRecOrigin = bPlantExact
@@ -1541,6 +1541,21 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 		// Packet-verbatim execution (user): send the exact cmd fields the
 		// plan simulation stepped - no reconstruction. IN_ATTACK stays
 		// owned by press logic; plan attack2/jump pass through.
+		// Exact-rewind plant (Rijin), written HERE: Finalize is the last
+		// writer (after the DT shifter), and this packet IS the smack cmd
+		// (idx == ResolveCommands). tick_count = recTick + serverLerp + 3
+		// makes server targettick == recTick+3 == validated foe pose.
+		if (m_iMeleePlantRecordTick > 0)
+		{
+			if (auto pWpn0 = H::Entities.GetWeapon())
+			{
+				if (m_iPressReplayIdx == MeleeTiming::ResolveCommands(pWpn0))
+				{
+					pCmd->tick_count = m_iMeleePlantRecordTick + TIME_TO_TICKS(std::max(F::Backtrack.GetWishLerp(), TICK_INTERVAL)) + 3;
+					m_iMeleePlantRecordTick = -1;
+				}
+			}
+		}
 		const auto& tPk = m_vPressPlanPackets[size_t(m_iPressReplayIdx++)];
 		pCmd->forwardmove = tPk.m_flFwd;
 		pCmd->sidemove = tPk.m_flSide;
@@ -3946,7 +3961,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_vTruthPosed = tTarget.m_pRecord ? tTarget.m_pRecord->m_vOrigin : tTarget.m_pEntity->m_vecOrigin();
 			m_vTruthAim = tTarget.m_vAngleTo;
 			m_vTruthVel = tTarget.m_pRecord ? tTarget.m_pRecord->m_vVelocity : Vec3{};
-			m_iMeleePlantRecordTick = (m_bExactRewind && !m_bWillArmDT && tTarget.m_bBacktrack && tTarget.m_pRecord) ? tTarget.m_pRecord->m_nTick : -1;
+			m_iMeleePlantRecordTick = (m_bExactRewind && tTarget.m_bBacktrack && tTarget.m_pRecord) ? tTarget.m_pRecord->m_nTick : -1;
 			if (m_iMeleePlantRecordTick > 0 && tTarget.m_pRecord)
 				m_vTruthPosed += tTarget.m_pRecord->m_vVelocity * (3.f * TICK_INTERVAL); // truth pose == planted pose
 			m_vTruthForecastEye = m_vEyePos;
@@ -4058,15 +4073,6 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			pCmd->viewangles = vSwingAim;
 			SDK::FixMovement(pCmd, vCmdAngles, pCmd->viewangles);
 			G::PSilentAngles = true;
-			// Exact rewind (Rijin): lag comp reads tick_count ON the smack
-			// command and computes targettick = tick_count - lerpTicks. Plant
-			// the validated record's tick + lerp so the server poses the foe
-			// exactly at the pose the swing trace verified. DT bursts already
-			// freeze tick_count - never overwrite those.
-			if (m_iMeleePlantRecordTick > 0 && !F::Ticks.m_bDoubletap)
-				pCmd->tick_count = m_iMeleePlantRecordTick + TIME_TO_TICKS(std::max(F::Backtrack.GetWishLerp(), TICK_INTERVAL)) + 3; // server lerp (MAX(sent,1/rate)) + guard offset
-			else if (m_iMeleePlantRecordTick > 0 && F::Ticks.m_bDoubletap)
-				m_iMeleePlantRecordTick = -1;
 		}
 		// Swing truth for dt/pan melee, AFTER the solved aim is applied (logging at
 		// the press site traced the pre-aim rig facing - fake frac-1.0 whiffs).
