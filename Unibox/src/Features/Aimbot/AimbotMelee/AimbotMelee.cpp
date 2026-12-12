@@ -1849,6 +1849,8 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			PlantWarpMoveTo(pLocal, pCmd, m_vWarpDest);
 
 		const bool bShouldPress = m_iWarpStep >= m_iWarpPressAt && G::CanPrimaryAttack && pWeapon->m_flSmackTime() < 0.f && !m_bWarpSwung;
+		bool bReAimed = false;
+		Vec3 vReAim = m_vWarpAim;
 		const bool bInSwing = pWeapon->m_flSmackTime() > 0.f || bSmackTickGrace;
 		if (bShouldPress || bInSwing)
 		{
@@ -1873,12 +1875,62 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 
 			if (bShouldPress)
 			{
-				pCmd->buttons |= IN_ATTACK;
-				m_bAimbotSwing = true;
-				m_flPressRange = flLiveRange >= 0.f ? flLiveRange : m_flRange;
-				G::AimTarget = { m_iWarpEnt, I::GlobalVars->tickcount, 0 };
-				G::AimPoint = { m_vWarpDest + pLocal->m_vecViewOffset(), I::GlobalVars->tickcount };
-				TryArmChargeReach(pLocal, pWeapon, pCmd, m_iWarpEnt);
+				// Execution-time re-verify: the plan verified against a FORECAST pose
+				// (record origin + velocity * lead). If the foe changed velocity
+				// since (bot reaches path end and stops/turns), that pose never
+				// existed and the replayed aim whiffs even though the plan was
+				// honest (ladd-charge FAIL: forecast 102 hu past the stopped bot).
+				// Re-trace from the REAL eye against the record that actually
+				// covers the planted tick; re-aim if it connects, else hold the
+				// press (retry next tick, or let the warp end without swinging).
+				bool bPressVerified = true;
+				{
+					const TickRecord* pRec = nullptr;
+					if (bBacktrack)
+					{
+						static thread_local std::vector<TickRecord*> vReRecs;
+						vReRecs.clear();
+						if (F::Backtrack.GetRecords(pTarget, vReRecs))
+							for (auto pR : vReRecs)
+								if (pR && !pR->m_bInvalid && (!pRec || std::abs(pR->m_flSimTime - flSimTime) < std::abs(pRec->m_flSimTime - flSimTime)))
+									pRec = pR;
+					}
+					const Vec3 vFeetR = pRec ? pRec->m_vOrigin : pTarget->m_vecOrigin();
+					const Vec3 vMinR = pRec ? pRec->m_vMins : pTarget->m_vecMins();
+					const Vec3 vMaxR = pRec ? pRec->m_vMaxs : pTarget->m_vecMaxs();
+					float flHullR = SDK::AttribHookValue(18, "melee_bounds_multiplier", pWeapon);
+					if (pLocal->m_flModelScale() > 1.f)
+						flHullR *= pLocal->m_flModelScale();
+					const float flBaseR = SDK::AttribHookValue(pWeapon->GetSwingRange(), "melee_range_multiplier", pWeapon);
+					const float flWantedR = m_bWarpUsesCharge ? std::max(flBaseR, kChargeReachDistance) : flBaseR;
+					Vec3 vAimOut;
+					const bool bHitNow = WarpHitAt(vEyeNow, pTarget, vFeetR, vMinR, vMaxR, flWantedR,
+						{ -flHullR, -flHullR, -flHullR }, { flHullR, flHullR, flHullR }, pLocal, nullptr, &vAimOut);
+					if (bHitNow)
+					{
+						if (std::abs(Math::DeltaAngle(vAimOut.y, vAim.y)) > 0.5f || std::abs(Math::DeltaAngle(vAimOut.x, vAim.x)) > 0.5f)
+						{
+							vReAim = vAimOut;
+							vAim = vAimOut;
+							bReAimed = true;
+						}
+					}
+					else
+						bPressVerified = false;
+					g_CombatTelemetry.LogEvent("AUTOWARP_REVERIFY", std::format(
+						"ent:{} step:{} hit:{} reaim:{} bt:{} rec:{} feet:[{:.1f},{:.1f},{:.1f}]",
+						m_iWarpEnt, m_iWarpStep, bHitNow ? 1 : 0, bReAimed ? 1 : 0, bBacktrack ? 1 : 0,
+						pRec ? TIME_TO_TICKS(pRec->m_flSimTime) : 0, vFeetR.x, vFeetR.y, vFeetR.z));
+				}
+				if (bPressVerified)
+				{
+					pCmd->buttons |= IN_ATTACK;
+					m_bAimbotSwing = true;
+					m_flPressRange = flLiveRange >= 0.f ? flLiveRange : m_flRange;
+					G::AimTarget = { m_iWarpEnt, I::GlobalVars->tickcount, 0 };
+					G::AimPoint = { m_vWarpDest + pLocal->m_vecViewOffset(), I::GlobalVars->tickcount };
+					TryArmChargeReach(pLocal, pWeapon, pCmd, m_iWarpEnt);
+				}
 			}
 
 			if (G::Attacking = SDK::IsAttacking(pLocal, pWeapon, pCmd, true))
@@ -2010,6 +2062,11 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			pCmd->forwardmove = pc.flFwd;
 			pCmd->sidemove = pc.flSide;
 			G::PSilentAngles = true;
+			if (bReAimed)
+			{
+				SDK::FixMovement(pCmd, pCmd->viewangles, vReAim);
+				pCmd->viewangles = vReAim;
+			}
 		}
 		if (g_CombatTelemetry.IsCapturing())
 		{
