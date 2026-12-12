@@ -2636,7 +2636,10 @@ namespace
 		const bool bSmack = pWep && pWep->m_flSmackTime() >= 0.f;
 		const bool bDT = F::Ticks.m_bDoubletap;
 		const bool bWarp = F::AimbotMelee.IsWarpActive();
-		if ((bSmack && !g_bLadderPrevSmack) || (bDT && !g_bLadderPrevDT) || (bWarp && !g_bLadderPrevWarp))
+		// Window on ACTUAL presses only (smack edge / DT latch): a warp commit
+		// whose press was aborted by execution-time re-verify never swung, and
+		// no-swing is not a miss. Warp-active alone must not open a window.
+		if ((bSmack && !g_bLadderPrevSmack) || (bDT && !g_bLadderPrevDT))
 		{
 			LadderSwing_t tSwing;
 			tSwing.flDeadline = flNow + 1.5f;

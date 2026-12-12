@@ -1940,7 +1940,7 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 					}
 					else
 						bPressVerified = false;
-					g_CombatTelemetry.LogEvent("AUTOWARP_REVERIFY", std::format(
+					g_CombatTelemetry.LogEventNow("AUTOWARP_REVERIFY", std::format(
 						"ent:{} step:{} hit:{} reaim:{} bt:{} rec:{} feet:[{:.1f},{:.1f},{:.1f}]",
 						m_iWarpEnt, m_iWarpStep, bHitNow ? 1 : 0, bReAimed ? 1 : 0, bBacktrack ? 1 : 0,
 						pRec ? TIME_TO_TICKS(pRec->m_flSimTime) : 0, vFeetR.x, vFeetR.y, vFeetR.z));

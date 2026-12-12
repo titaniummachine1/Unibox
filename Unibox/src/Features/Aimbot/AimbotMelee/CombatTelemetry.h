@@ -203,6 +203,15 @@ public:
 		m_iPostRemain = kPostTicks;
 	}
 
+	// Immediate disk append even while capturing (session buffer flushes can be
+	// lost on unload; abort-path diagnostics must survive).
+	void LogEventNow(const char* szTag, const std::string& sDetail)
+	{
+		const std::string sLine = std::format("{{\"sid\":0,\"kind\":\"event\",\"tag\":\"{}\",\"tc\":{},\"detail\":{}}}",
+			szTag ? szTag : "event", I::GlobalVars ? I::GlobalVars->tickcount : 0, sDetail.empty() ? "{}" : sDetail);
+		AppendLineToDisk(sLine.c_str());
+	}
+
 	void LogEvent(const char* szTag, const std::string& sDetail)
 	{
 		const std::string sLine = std::format("{{\"sid\":{},\"kind\":\"event\",\"tag\":\"{}\",\"tc\":{},\"detail\":{}}}",
