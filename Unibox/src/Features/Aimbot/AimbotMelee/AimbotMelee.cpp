@@ -3278,13 +3278,38 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				? std::max(m_flRange, kChargeReachDistance) : m_flRange;
 			const Vec3 vSwingMinV = { -flHullV, -flHullV, -flHullV };
 			const Vec3 vSwingMaxV = { flHullV, flHullV, flHullV };
+			// Velocity stability: record-era velocity vs live velocity. A foe
+			// already turning/stopping/surging makes every extrapolation in
+			// this gate fiction — hold the press (clean: nothing spent).
+			if (tTarget.m_pRecord)
+			{
+				const Vec3& vVr = tTarget.m_pRecord->m_vVelocity;
+				const Vec3 vVl = pEntV->m_vecVelocity();
+				const float flSpR = vVr.Length2D();
+				const float flSpL = vVl.Length2D();
+				if (flSpR > 1.f && flSpL > 1.f)
+				{
+					const float flDotV = (vVr.x * vVl.x + vVr.y * vVl.y) / (flSpR * flSpL);
+					const float flRatioV = flSpL / flSpR;
+					if (flDotV < 0.85f || flRatioV < 0.55f || flRatioV > 1.6f)
+					{
+						g_CombatTelemetry.LogEvent("SWINGPRED_VERIFY_ABORT", std::format(
+							"ent:{} eye:[{:.1f},{:.1f},{:.1f}] unstable dot:{:.2f} ratio:{:.2f}",
+							tTarget.m_pEntity->entindex(), m_vEyePos.x, m_vEyePos.y, m_vEyePos.z,
+							flDotV, flRatioV));
+						continue;
+					}
+				}
+			}
 			const Vec3 vFeetA = tTarget.m_pRecord ? tTarget.m_pRecord->m_vOrigin : pEntV->m_vecOrigin();
 			const Vec3 vMinA = tTarget.m_pRecord ? tTarget.m_pRecord->m_vMins : pEntV->m_vecMins();
 			const Vec3 vMaxA = tTarget.m_pRecord ? tTarget.m_pRecord->m_vMaxs : pEntV->m_vecMaxs();
 			const bool bOkA = WarpHitAt(m_vEyePos, pEntV, vFeetA, vMinA, vMaxA, flRangeV,
 				vSwingMinV, vSwingMaxV, pLocal, &tTarget.m_vAngleTo);
 			const Vec3 vFeetB = pEntV->m_vecOrigin() + pEntV->m_vecVelocity() * flLeadV;
-			const bool bOkB = WarpHitAt(m_vEyePos, pEntV, vFeetB, pEntV->m_vecMins(), pEntV->m_vecMaxs(), flRangeV,
+			// Extrapolated pose is the least reliable of the two: demand a
+			// margin (8% range shrink) so turn jitter inside the window still hits.
+			const bool bOkB = WarpHitAt(m_vEyePos, pEntV, vFeetB, pEntV->m_vecMins(), pEntV->m_vecMaxs(), flRangeV * 0.92f,
 				vSwingMinV, vSwingMaxV, pLocal, &tTarget.m_vAngleTo);
 			if (!bOkA || !bOkB)
 			{

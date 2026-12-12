@@ -2538,6 +2538,8 @@ namespace
 	{
 		float flDeadline = 0.f;
 		std::vector<LadderEnemy_t> vSnap;
+		const char* sSrc = "?";
+		int iEnt = -1;
 	};
 	std::vector<LadderEnemy_t> g_vLadderPrev;
 	std::vector<LadderSwing_t> g_vLadderSwings;
@@ -2677,6 +2679,9 @@ namespace
 			LadderSwing_t tSwing;
 			tSwing.flDeadline = flNow + 1.5f;
 			tSwing.vSnap = vCur;
+			tSwing.sSrc = (bSmack && !g_bLadderPrevSmack) ? "smack" : ((bDT && !g_bLadderPrevDT) ? "dt" : "warp");
+			if (auto pNear = LadderNearestEnemy(pLocal, 256.f))
+				tSwing.iEnt = pNear->entindex();
 			g_vLadderSwings.push_back(std::move(tSwing));
 		}
 		g_bLadderPrevSmack = bSmack;
@@ -2711,7 +2716,8 @@ namespace
 			}
 			if (flNow > tSwing.flDeadline)
 			{
-				TrickstabTestLadderFinish(pLocal, false, "swing miss (no damage within 1.5s)");
+				const std::string sWhy = std::format("swing miss via {} ent:{} (no damage within 1.5s)", tSwing.sSrc, tSwing.iEnt);
+				TrickstabTestLadderFinish(pLocal, false, sWhy.c_str());
 				return;
 			}
 			++i;
