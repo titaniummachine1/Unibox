@@ -857,8 +857,20 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	// smack resolves on the first NATURAL cmd after the burst at the resolve-
 	// time pose - telemetry: burst ctc frozen 12 cmds (ent8), resolving cmd
 	// natural -> every pred0 DT press whiffed, every pred1 press hit.
-	const bool bDTFullSpend = m_bWillArmDT && F::Ticks.m_iShiftedTicks >= MeleeTiming::ResolveCommands(pWeapon) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp()) + 1;
-	const bool bTickPlanted = bStampContext || F::Ticks.m_bDoubletap || bDTFullSpend; // full-spend burst: resolving cmd frozen at press tick
+	// DT transport foe tick (user: target = what lag comp rewinds to):
+	// burst cmds freeze tick_count at the press tick; natural cmds after
+	// the burst resume +1 each. Resolving cmd tick = press - lerp +
+	// max(0, resolve - spend + 1). Full spend (bank > resolve): frozen,
+	// foe at press-lerp record. Partial (bank <= resolve): foe at a
+	// near-present record - validating it against the +14 sim pose was
+	// off by (bank+lerp) ticks of foe travel (ent13 whiff, bank 10).
+	// Press site always drains the bank, so spend == bank here.
+	const int iDTBank = F::Ticks.m_iShiftedTicks;
+	const bool bDTTransport = m_bWillArmDT && iDTBank > 0;
+	const int iDTFoeLag = bDTTransport
+		? std::max(0, MeleeTiming::ResolveCommands(pWeapon) - iDTBank + 1) : 0;
+	const bool bDTFullSpend = bDTTransport && iDTFoeLag == 0;
+	const bool bTickPlanted = bStampContext || F::Ticks.m_bDoubletap || bDTTransport; // DT burst: tick_count frozen for spend cmds, so the resolving cmd rewinds near the press tick
 	Vec3 vSwingMins = { -flHull, -flHull, -flHull };
 	Vec3 vSwingMaxs = { flHull, flHull, flHull };
 	auto& vSimRecords = m_mRecordMap[tTarget.m_pEntity->entindex()];
@@ -916,9 +928,10 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		// server poses the foe at (pressTick - lerpTicks) - select THAT record
 		// by tick, never closest-by-distance (target equals what you lag
 		// comp to): a closest old record traces a pose the burst never uses.
-		if (bDTFullSpend && !vRecords.empty())
+		if (bDTTransport && !vRecords.empty())
 		{
-			const int iTargetTick = (G::CurrentUserCmd ? G::CurrentUserCmd->tick_count : TIME_TO_TICKS(tTarget.m_pEntity->m_flSimulationTime())) - TIME_TO_TICKS(F::Backtrack.GetFakeInterp());
+			const int iTargetTick = (G::CurrentUserCmd ? G::CurrentUserCmd->tick_count : TIME_TO_TICKS(tTarget.m_pEntity->m_flSimulationTime()))
+				- TIME_TO_TICKS(F::Backtrack.GetFakeInterp()) + iDTFoeLag;
 			TickRecord* pBestT = nullptr;
 			for (auto pR : vRecords)
 			{
@@ -942,7 +955,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		// simulated at that same step (m_vEyePos = vResolveOrigin). Appending every
 		// step paired 13 different future positions with one eye, i.e. mixed times,
 		// which is why the predicted hit never validated. One tick, both actors.
-		else if (!bDTFullSpend && !vSimRecords.empty())
+		else if (!bDTTransport && !vSimRecords.empty())
 		{
 			auto& tResolveRecord = vSimRecords.front(); // emplace_front: newest = last step
 			if (!tResolveRecord.m_bInvalid)
@@ -3862,8 +3875,12 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				// bank covers resolve+lerp+1, spend it ALL: burst cmds freeze
 				// tick_count at the press tick, resolving cmd inside the burst,
 				// server poses the foe exactly at the traced record.
-				const int iResolveFull = MeleeTiming::ResolveCommands(pWeapon) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp()) + 1;
-				F::Ticks.m_iShiftedGoal = std::min(F::Ticks.m_iShiftedGoal, iBank >= iResolveFull ? 0 : std::max(iBank - std::max(m_iSwingTicks, 1), 0));
+				// Always drain: spend == bank, so CanHit's foe-tick mirror
+				// (press - lerp + max(0, resolve - bank + 1)) is exact for
+				// full and partial bursts alike. A reserve made the resolving
+				// cmd tick - and thus the server's foe pose - differ from
+				// every validation model.
+				F::Ticks.m_iShiftedGoal = 0;
 			}
 		}
 
