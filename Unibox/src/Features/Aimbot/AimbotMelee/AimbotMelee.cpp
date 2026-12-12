@@ -419,6 +419,16 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	const bool bCharging = pLocal->m_iClass() == TF_CLASS_DEMOMAN
 		&& (pLocal->InCond(TF_COND_SHIELD_CHARGE)
 		|| (pWeapon->m_flSmackTime() >= 0.f && m_bChargeFired && pLocal->m_flChargeMeter() > 0.f));
+	// Will DT actually arm on a press this tick? Mirror of the press-site
+	// arm gate (bank potential + vars + not charge-busy + charge cannot
+	// legally initiate + no warp/rocketjump). Forecasts key off the ACTUAL
+	// execution path, never potential: unshifted presses cancel charge at
+	// tick 0 and take margins; only armable presses forecast the burst.
+	m_bWillArmDT = m_iDoubletapTicks > 0 && Vars::Doubletap::Doubletap.Value
+		&& !IsChargeBusy() && !F::Ticks.m_bDoubletap && !F::Ticks.m_bWarp && !F::AutoRocketJump.IsRunning()
+		&& !(Vars::Aimbot::Melee::ChargeReach.Value && pLocal->m_iClass() == TF_CLASS_DEMOMAN
+			&& pLocal->m_flChargeMeter() >= 100.f && pLocal->m_bShieldEquipped()
+			&& !pLocal->InCond(TF_COND_SHIELD_CHARGE));
 	F::MoveSim.Initialize(pLocal, mMoveStorage[pLocal->entindex()], false, !m_iDoubletapTicks && !bCharging, false);
 	// Jump this tick must be visible to the sim: engine steps below read
 	// m_bBunnyHop for their jump drive, and MoveSim's ground-accel forecast
@@ -495,6 +505,19 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	{
 		{
 			auto& tMoveStorage = mMoveStorage[pLocal->entindex()];
+			if (i == 0 && pWeapon->m_flSmackTime() < 0.f && !m_bWillArmDT && tMoveStorage.m_bCharging && SwingCancelsShieldCharge(pLocal))
+			{
+				// Unshifted press executes THIS tick: server stops charge at the
+				// press (user rule) - cancel at forecast tick 0, not at the DT
+				// horizon swing tick the burst would have used.
+				tMoveStorage.m_bCharging = false;
+				tMoveStorage.m_tGround = tMoveStorage.m_tAir = { MoveModelEnum::Input };
+				tMoveStorage.m_MoveData.m_flForwardMove = pCmd->forwardmove;
+				tMoveStorage.m_MoveData.m_flSideMove = pCmd->sidemove;
+				tMoveStorage.m_MoveData.m_flMaxSpeed = tMoveStorage.m_MoveData.m_flClientMaxSpeed = pLocal->CalculateMaxSpeed(true);
+				if (tMoveStorage.m_flChargeExitSpeed > 0.f)
+					tMoveStorage.m_tPhysics.m_flAirCap = tMoveStorage.m_flChargeExitCap;
+			}
 			if (!bSwung && (!m_iDoubletapTicks || Vars::Doubletap::AntiWarp.Value && pLocal->m_hGroundEntity() || iMax - i <= m_iSwingTicks))
 			{
 				iTicks = std::min(i + m_iSwingTicks, iMax), bSwung = true;
@@ -763,11 +786,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	// vars AND not charge-busy AND charge cannot legally initiate) resolve
 	// against the record pose server-side: full range is server-exact. All
 	// other presses resolve vs the resolve-time pose: margins apply.
-	const bool bTickPlanted = bStampContext || F::Ticks.m_bDoubletap
-		|| (m_iDoubletapTicks > 0 && Vars::Doubletap::Doubletap.Value && !IsChargeBusy() && !F::Ticks.m_bWarp
-			&& !(Vars::Aimbot::Melee::ChargeReach.Value && pLocal->m_iClass() == TF_CLASS_DEMOMAN
-				&& pLocal->m_flChargeMeter() >= 100.f && pLocal->m_bShieldEquipped()
-				&& !pLocal->InCond(TF_COND_SHIELD_CHARGE)));
+	const bool bTickPlanted = bStampContext || F::Ticks.m_bDoubletap || m_bWillArmDT;
 	Vec3 vSwingMins = { -flHull, -flHull, -flHull };
 	Vec3 vSwingMaxs = { flHull, flHull, flHull };
 	auto& vSimRecords = m_mRecordMap[tTarget.m_pEntity->entindex()];
@@ -3333,6 +3352,11 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			// buffered swing turns into a whiff. No real record, no hold.
 			if (!tTarget.m_bBacktrack || !tTarget.m_pRecord)
 				continue;
+			// Server lagcomp window (~200ms): a record older than the window
+			// gets clamped server-side to a different pose than the traced
+			// one - the stamp would whiff on a pose never verified.
+			if (TIME_TO_TICKS(I::GlobalVars->curtime - tTarget.m_pRecord->m_flSimTime) - TIME_TO_TICKS(F::Backtrack.GetFakeInterp()) > 12)
+				continue;
 
 			if (Vars::Aimbot::General::AimType.Value == Vars::Aimbot::General::AimTypeEnum::LegitForBots
 				&& !F::BotUtils.IsLegitAimReady(tTarget.m_pEntity->entindex()))
@@ -3559,7 +3583,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		// press whiffed exactly this way). Shifted presses exempt: the
 		// server poses the foe at the record by construction.
 		bool bClosureHold = false;
-		if (!iHitPredicted && !F::Ticks.m_bDoubletap && !m_iDoubletapTicks && tTarget.m_pEntity->IsPlayer())
+		if (!iHitPredicted && !F::Ticks.m_bDoubletap && !m_bWillArmDT && tTarget.m_pEntity->IsPlayer())
 		{
 			const Vec3 vEyeL = pLocal->GetShootPos();
 			const Vec3 vOrgL = tTarget.m_pEntity->m_vecOrigin();
@@ -3615,11 +3639,6 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_vPressReplayMove = { pCmd->forwardmove * flCR + pCmd->sidemove * flSR,
 				pCmd->forwardmove * flSR - pCmd->sidemove * flCR, 0.f };
 			m_iPressReplayTicks = MeleeTiming::ResolveCommands(pWeapon);
-			m_iTruthEnt = tTarget.m_pEntity->entindex();
-			m_iTruthTick = I::GlobalVars->tickcount;
-			m_iTruthAge = 0;
-			m_iTruthPred = iHitPredicted;
-			m_vTruthPosed = tTarget.m_pRecord ? tTarget.m_pRecord->m_vOrigin : tTarget.m_pEntity->m_vecOrigin();
 		}
 			F::AutoTrickstab.NotePressed();
 			m_flPressRange = m_flRange;
@@ -3658,6 +3677,17 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		{
 			if (tTarget.m_bBacktrack)
 				PlantAttackTick(pCmd, tTarget.m_pRecord->m_flSimTime);
+			if (bPressedSwing)
+			{
+				// Truth on the PLANTED tick: the smack resolves planted+14
+				// server-side, so the actual record to compare is that tick
+				// (pre-plant global tick never matched a record - 0 rows).
+				m_iTruthEnt = tTarget.m_pEntity->entindex();
+				m_iTruthTick = pCmd->tick_count;
+				m_iTruthAge = 0;
+				m_iTruthPred = iHitPredicted;
+				m_vTruthPosed = tTarget.m_pRecord ? tTarget.m_pRecord->m_vOrigin : tTarget.m_pEntity->m_vecOrigin();
+			}
 			if (pWeapon->GetWeaponID() == TF_WEAPON_KNIFE && (F::AutoTrickstab.IsCommitting() || Vars::Aimbot::Melee::AutoBackstab.Value || bPressedSwing))
 			{
 				const Vec3 vPEye = tTarget.m_pEntity->IsPlayer() ? H::Entities.GetEyeAngles(tTarget.m_pEntity->entindex()) : Vec3{};
