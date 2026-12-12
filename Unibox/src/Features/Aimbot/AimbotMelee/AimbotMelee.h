@@ -97,6 +97,7 @@ public:
 	// through FinalizePlannedMovement for the whole swing window.
 	int m_iPressReplayTicks = 0;
 	Vec3 m_vPressReplayMove = {};
+	Vec3 m_vForecastWishWorld = {}; // exact continuation wishdir the forecast stepped
 	float m_flPressReplayYaw = 0.f; // charge direction IS the yaw input: replay it too
 	// MELEE_TRUTH: posed foe at ordinary press vs actual record at smack tick.
 	int m_iTruthEnt = 0, m_iTruthTick = -1, m_iTruthAge = 0, m_iTruthPred = 0;

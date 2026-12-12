@@ -486,6 +486,18 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			tLocalStorage.m_MoveData.m_vecViewAngles = { 0.f, tLocalStorage.m_flViewYaw, 0.f };
 		}
 	}
+	// Continuation wishdir the forecast will step (world space): replay
+	// captures THIS at press, so execution continues on the exact inputs
+	// the press was proven on - press-tick cmd move can be 0 (player
+	// stopped) while the forecast charges/decays at 450 (ent12: forecast
+	// travel 99.5hu vs actual 7.6hu with cmd-move replay).
+	{
+		const auto& tLS0 = mMoveStorage[pLocal->entindex()];
+		const float flYawW = Math::Deg2Rad(tLS0.m_flViewYaw);
+		const float flCW = cosf(flYawW), flSW = sinf(flYawW);
+		m_vForecastWishWorld = { tLS0.m_MoveData.m_flForwardMove * flCW + tLS0.m_MoveData.m_flSideMove * flSW,
+			tLS0.m_MoveData.m_flForwardMove * flSW - tLS0.m_MoveData.m_flSideMove * flCW, 0.f };
+	}
 	for (auto& tTarget : vTargets)
 	{
 		const bool bNetworked = bAccountPing && tTarget.m_pEntity->IsPlayer();
@@ -3788,8 +3800,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		{
 			const float flYawR = Math::Deg2Rad(pCmd->viewangles.y);
 			const float flCR = cosf(flYawR), flSR = sinf(flYawR);
-			m_vPressReplayMove = { pCmd->forwardmove * flCR + pCmd->sidemove * flSR,
-				pCmd->forwardmove * flSR - pCmd->sidemove * flCR, 0.f };
+			m_vPressReplayMove = m_vForecastWishWorld; // exact continuation inputs (see UpdateInfo)
 			m_iPressReplayTicks = MeleeTiming::ResolveCommands(pWeapon);
 			m_flPressReplayYaw = tTarget.m_vAngleTo.y;
 			// Truth capture HERE: the G::Attacking==1 block below never runs on
