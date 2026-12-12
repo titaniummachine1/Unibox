@@ -2480,9 +2480,339 @@ namespace
 		SetCommandMovementOnly(pCmd, { vMove[0], vMove[1] });
 	}
 
+
+	// ---------------------------------------------------------------------------
+	// Ladder phases 3..9 (mode file ladd-*): escalating melee configurations,
+	// each validated by 12 kills. A swing that deals no damage is a miss and
+	// fails the run immediately. Phases: 3 plain aimbot, 4 +DT, 5 swing pred,
+	// 6 +RC, 7 +RC/DT fallback, 8 +AutoWarp (charge forced off), 9 +ChargeReach
+	// (Early/Late alternated per kill). The player rotates onto the closest
+	// enemy and walks/hugs to it; random jumps (1-5 s) exercise airborne
+	// handling in every phase.
+	// ---------------------------------------------------------------------------
+	constexpr int LADDER_KILLS = 12;
+	constexpr float LADDER_TIMEOUT = 300.f;
+	int g_iLadderKills = 0;
+	bool g_bLadderSeeded = false;
+	bool g_bLadderPrevSmack = false;
+	bool g_bLadderPrevDT = false;
+	bool g_bLadderPrevWarp = false;
+	float g_flLadderNextJump = 0.f;
+	unsigned int g_uLadderRng = 0x9E3779B9u;
+
+	struct LadderEnemy_t
+	{
+		int iEnt = 0;
+		bool bAlive = false;
+		int iHP = 0;
+	};
+	struct LadderSwing_t
+	{
+		float flDeadline = 0.f;
+		std::vector<LadderEnemy_t> vSnap;
+	};
+	std::vector<LadderEnemy_t> g_vLadderPrev;
+	std::vector<LadderSwing_t> g_vLadderSwings;
+
+	float LadderRand01()
+	{
+		g_uLadderRng = g_uLadderRng * 1664525u + 1013904223u;
+		return float((g_uLadderRng >> 8) & 0xFFFFFFu) / 16777216.f;
+	}
+
+	const char* LadderPhaseName()
+	{
+		switch (g_iTestPhase)
+		{
+		case 3: return "plain";
+		case 4: return "dt";
+		case 5: return "swing";
+		case 6: return "rc";
+		case 7: return "rcdt";
+		case 8: return "warp";
+		case 9: return "charge";
+		default: return "ladder";
+		}
+	}
+
+	CTFPlayer* LadderNearestEnemy(CTFPlayer* pLocal, float flMaxDist)
+	{
+		CTFPlayer* pBest = nullptr;
+		float flBestD2 = flMaxDist * flMaxDist;
+		for (int i = 1; i <= I::EngineClient->GetMaxClients(); i++)
+		{
+			auto pE = I::ClientEntityList->GetClientEntity(i);
+			if (!pE || pE->IsDormant())
+				continue;
+			auto pFoe = pE->As<CTFPlayer>();
+			if (!pFoe || pFoe == pLocal || pFoe->m_iTeamNum() == pLocal->m_iTeamNum())
+				continue;
+			if (!pFoe->IsAlive())
+				continue;
+			const float flD2 = pLocal->m_vecOrigin().DistToSqr(pFoe->m_vecOrigin());
+			if (flD2 < flBestD2) { flBestD2 = flD2; pBest = pFoe; }
+		}
+		return pBest;
+	}
+
+	std::vector<LadderEnemy_t> LadderSnapshotEnemies(CTFPlayer* pLocal)
+	{
+		std::vector<LadderEnemy_t> vOut;
+		for (int i = 1; i <= I::EngineClient->GetMaxClients(); i++)
+		{
+			auto pE = I::ClientEntityList->GetClientEntity(i);
+			if (!pE || pE->IsDormant())
+				continue;
+			auto pFoe = pE->As<CTFPlayer>();
+			if (!pFoe || pFoe == pLocal || pFoe->m_iTeamNum() == pLocal->m_iTeamNum() || pFoe->m_iTeamNum() < 2)
+				continue;
+			vOut.push_back({ pFoe->entindex(), pFoe->IsAlive(), pFoe->m_iHealth() });
+		}
+		return vOut;
+	}
+
+	void TrickstabTestLadderFinish(CTFPlayer* pLocal, bool bPass, const char* sReason)
+	{
+		g_iTestStage = 3;
+		const float flElapsed = g_flTestStart > 0.f ? I::GlobalVars->curtime - g_flTestStart : 0.f;
+		std::ofstream file;
+		file.open("C:/gitProjects/amalgam-unibox/output/trickstab_unit_test.txt", std::ios_base::app);
+		file << std::format("LADDER {} {} kills={}/{} reason={} time={:.0f}s built " __DATE__ " " __TIME__ "\n",
+			LadderPhaseName(), bPass ? "PASS" : "FAIL", g_iLadderKills, LADDER_KILLS, sReason, flElapsed);
+		file.close();
+		SDK::Output("trickstab_test", std::format("Ladder {} {}: {}/{} kills ({})\n", LadderPhaseName(), bPass ? "PASS" : "FAIL", g_iLadderKills, LADDER_KILLS, sReason).c_str(),
+			bPass ? SUCCESS_COLOR : FAILURE_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST | OUTPUT_MENU | OUTPUT_DEBUG, ICON_MD_INFO);
+		I::EngineClient->ClientCmd_Unrestricted("kill");
+		U::Core.m_bUnload = true;
+	}
+
+	void TrickstabTestLadderTick(CTFPlayer* pLocal, CUserCmd* pCmd)
+	{
+		const float flNow = I::GlobalVars->curtime;
+		if (!g_bLadderSeeded)
+		{
+			g_bLadderSeeded = true;
+			g_uLadderRng ^= unsigned(I::GlobalVars->tickcount) * 2654435761u;
+			g_flLadderNextJump = flNow + 1.f + LadderRand01() * 4.f;
+		}
+
+		// Enemy tracking: alive -> dead transitions are the kills.
+		const auto vCur = LadderSnapshotEnemies(pLocal);
+		if (g_bLadderSeeded && !g_vLadderPrev.empty())
+		{
+			for (const auto& tPrev : g_vLadderPrev)
+			{
+				if (!tPrev.bAlive)
+					continue;
+				bool bFound = false;
+				for (const auto& tCur : vCur)
+				{
+					if (tCur.iEnt == tPrev.iEnt)
+					{
+						bFound = true;
+						if (!tCur.bAlive)
+						{
+							++g_iLadderKills;
+							SDK::Output("trickstab_test", std::format("Ladder {}: kill {}/{}", LadderPhaseName(), g_iLadderKills, LADDER_KILLS).c_str(),
+								INFO_COLOR, OUTPUT_CONSOLE | OUTPUT_MENU | OUTPUT_DEBUG);
+						}
+						break;
+					}
+				}
+				if (!bFound)
+					++g_iLadderKills; // ent vanished from the snapshot while alive: died
+			}
+		}
+		g_vLadderPrev = vCur;
+		if (g_iLadderKills >= LADDER_KILLS)
+		{
+			TrickstabTestLadderFinish(pLocal, true, "12 kills");
+			return;
+		}
+
+		// Swing edges: smack pending, DT latch, warp activation. Any of them
+		// starts a damage window on a snapshot of every enemy's HP.
+		auto pWep = H::Entities.GetWeapon();
+		const bool bSmack = pWep && pWep->m_flSmackTime() >= 0.f;
+		const bool bDT = F::Ticks.m_bDoubletap;
+		const bool bWarp = F::AimbotMelee.IsWarpActive();
+		if ((bSmack && !g_bLadderPrevSmack) || (bDT && !g_bLadderPrevDT) || (bWarp && !g_bLadderPrevWarp))
+		{
+			LadderSwing_t tSwing;
+			tSwing.flDeadline = flNow + 1.5f;
+			tSwing.vSnap = vCur;
+			g_vLadderSwings.push_back(std::move(tSwing));
+		}
+		g_bLadderPrevSmack = bSmack;
+		g_bLadderPrevDT = bDT;
+		g_bLadderPrevWarp = bWarp;
+
+		// Resolve swing windows: any enemy HP drop or death = the swing
+		// landed; the deadline passing with neither = a miss = failure.
+		for (size_t i = 0; i < g_vLadderSwings.size();)
+		{
+			const auto& tSwing = g_vLadderSwings[i];
+			bool bHit = false;
+			for (const auto& tSnap : tSwing.vSnap)
+			{
+				if (!tSnap.bAlive)
+					continue;
+				for (const auto& tCur : vCur)
+				{
+					if (tCur.iEnt == tSnap.iEnt && (!tCur.bAlive || tCur.iHP < tSnap.iHP))
+					{
+						bHit = true;
+						break;
+					}
+				}
+				if (bHit)
+					break;
+			}
+			if (bHit)
+			{
+				g_vLadderSwings.erase(g_vLadderSwings.begin() + i);
+				continue;
+			}
+			if (flNow > tSwing.flDeadline)
+			{
+				TrickstabTestLadderFinish(pLocal, false, "swing miss (no damage within 1.5s)");
+				return;
+			}
+			++i;
+		}
+
+		if (flNow - g_flTestPhaseStart > LADDER_TIMEOUT)
+		{
+			TrickstabTestLadderFinish(pLocal, false, "timeout");
+			return;
+		}
+
+		// A warp owns the sequence: never touch movement.
+		if (bWarp)
+			return;
+
+		// Opening teleport to the walkway middle so bots are live (same spot
+		// the dt phase uses, once, with bounded retries).
+		if (g_flTestReturnAt > 0.f && flNow >= g_flTestReturnAt)
+		{
+			if (TrickstabTestAtSpot(pLocal) || g_iTestReturnTries >= 3)
+				g_flTestReturnAt = 0.f;
+			else if (TrickstabTestTeleport(pLocal))
+				++g_iTestReturnTries;
+			return;
+		}
+
+		// Drive: rotate onto the closest enemy and walk (warp phases) or
+		// hug at 40 hu (all other phases). Movement only, on the current
+		// view; the view yaw rotates to the target as requested.
+		auto pBest = LadderNearestEnemy(pLocal, 4096.f);
+		if (!pBest)
+		{
+			SetCommandMovementOnly(pCmd, { 0.f, 0.f });
+			return;
+		}
+		pCmd->viewangles.y = Math::CalcAngle(pLocal->m_vecOrigin(), pBest->m_vecOrigin()).y;
+		const bool bWalk = g_iTestPhase >= 8;
+		const float flDist2D = (pLocal->m_vecOrigin() - pBest->m_vecOrigin()).Length2D();
+		if (bDT || (!bWalk && flDist2D <= 40.f))
+		{
+			SetCommandMovementOnly(pCmd, { 0.f, 0.f });
+		}
+		else
+		{
+			Vec3 vTo = (pBest->m_vecOrigin() - pLocal->m_vecOrigin()).To2D();
+			const float flL = vTo.Length2D();
+			if (flL >= 1.f)
+			{
+				vTo = vTo * (1.f / flL);
+				const auto vMove = MeleeWorldToCommand(pCmd->viewangles.y, vTo.x * 450.f, vTo.y * 450.f);
+				SetCommandMovementOnly(pCmd, { vMove[0], vMove[1] });
+			}
+			else
+				SetCommandMovementOnly(pCmd, { 0.f, 0.f });
+		}
+
+		// Random jump every 1-5 s for airborne variety (never mid-warp/DT).
+		if (!bDT && flNow >= g_flLadderNextJump)
+		{
+			pCmd->buttons |= IN_JUMP;
+			g_flLadderNextJump = flNow + 1.f + LadderRand01() * 4.f;
+		}
+	}
+
 	// Force the config the phase needs, regardless of the loaded config.
 	void TrickstabTestApplyVars()
 	{
+		if (g_iTestPhase >= 3)
+		{
+			// Ladder common: demoman melee, insta-kill crits so every landed
+			// crit is a kill and bots respawn; silent autoshoot aimbot.
+			Vars::Aimbot::Melee::AutoTrickstab.Value = false;
+			Vars::Aimbot::Melee::TrickstabAssist.Value = false;
+			Vars::Aimbot::Melee::ChargeBot.Value = false;
+			Vars::CritHack::ForceCrits.Value = true;
+			Vars::CritHack::AlwaysMeleeCrit.Value = true;
+			Vars::CritHack::MeleeRefillEnabled.Value = true;
+			Vars::CritHack::MeleeRefillTarget.Value = 4;
+			Vars::Doubletap::PassiveRecharge.Value = 67;
+			Vars::Doubletap::RechargeLimit.Value = 22;
+			Vars::Aimbot::General::AutoShoot.Value = true;
+			Vars::Aimbot::General::AimType.Value = Vars::Aimbot::General::AimTypeEnum::Silent;
+			Vars::Aimbot::Melee::SwingPrediction.Value = false;
+			Vars::Aimbot::Melee::ReverseCausality.Value = false;
+			Vars::Fakelag::FakeLagBuffer.Value = false;
+			Vars::Aimbot::Melee::AutoWarp.Value = false;
+			Vars::Aimbot::Melee::ChargeReach.Value = false;
+			Vars::Doubletap::Doubletap.Value = false;
+			Vars::Doubletap::Warp.Value = false;
+			Vars::Doubletap::AntiWarp.Value = false;
+			switch (g_iTestPhase)
+			{
+			case 4: // DT: doubletap + antiwarp instant hit, swing pred covers the deficit
+				Vars::Aimbot::Melee::SwingPrediction.Value = true;
+				Vars::Doubletap::Doubletap.Value = true;
+				Vars::Doubletap::AntiWarp.Value = true;
+				break;
+			case 5: // swing prediction only
+				Vars::Aimbot::Melee::SwingPrediction.Value = true;
+				break;
+			case 6: // swing prediction + RC, no DT
+				Vars::Aimbot::Melee::SwingPrediction.Value = true;
+				Vars::Aimbot::Melee::ReverseCausality.Value = true;
+				Vars::Fakelag::FakeLagBuffer.Value = true;
+				break;
+			case 7: // RC + DT fallback when a stamp cannot rewind legally
+				Vars::Aimbot::Melee::SwingPrediction.Value = true;
+				Vars::Aimbot::Melee::ReverseCausality.Value = true;
+				Vars::Fakelag::FakeLagBuffer.Value = true;
+				Vars::Doubletap::Doubletap.Value = true;
+				Vars::Doubletap::AntiWarp.Value = true;
+				break;
+			case 8: // + AutoWarp (ChargeReach forced off by default)
+				Vars::Aimbot::Melee::SwingPrediction.Value = true;
+				Vars::Aimbot::Melee::ReverseCausality.Value = true;
+				Vars::Fakelag::FakeLagBuffer.Value = true;
+				Vars::Doubletap::Doubletap.Value = true;
+				Vars::Doubletap::Warp.Value = true;
+				Vars::Aimbot::Melee::AutoWarp.Value = true;
+				break;
+			case 9: // + ChargeReach, Early/Late alternated per kill
+				Vars::Aimbot::Melee::SwingPrediction.Value = true;
+				Vars::Aimbot::Melee::ReverseCausality.Value = true;
+				Vars::Fakelag::FakeLagBuffer.Value = true;
+				Vars::Doubletap::Doubletap.Value = true;
+				Vars::Doubletap::Warp.Value = true;
+				Vars::Aimbot::Melee::AutoWarp.Value = true;
+				Vars::Aimbot::Melee::ChargeReach.Value = true;
+				Vars::Aimbot::Melee::ChargeTiming.Value = (g_iLadderKills % 2 == 0)
+					? Vars::Aimbot::Melee::ChargeTimingEnum::Early
+					: Vars::Aimbot::Melee::ChargeTimingEnum::Late;
+				break;
+			default: // 3 plain: nothing enabled but the aimbot itself
+				break;
+			}
+			return;
+		}
 		if (g_iTestPhase == 0)
 		{
 			Vars::Aimbot::Melee::AutoTrickstab.Value = true;
@@ -2682,6 +3012,20 @@ void CAutoTrickstab::RunUnitTest(CTFPlayer* pLocal, CUserCmd* pCmd)
 				g_iTestPhase = 1;
 			else if (sMode == "dt")
 				g_iTestPhase = 2;
+			else if (sMode == "ladd-plain")
+				g_iTestPhase = 3;
+			else if (sMode == "ladd-dt")
+				g_iTestPhase = 4;
+			else if (sMode == "ladd-swing")
+				g_iTestPhase = 5;
+			else if (sMode == "ladd-rc")
+				g_iTestPhase = 6;
+			else if (sMode == "ladd-rcdt")
+				g_iTestPhase = 7;
+			else if (sMode == "ladd-warp")
+				g_iTestPhase = 8;
+			else if (sMode == "ladd-charge")
+				g_iTestPhase = 9;
 		}
 	}
 
@@ -2718,6 +3062,12 @@ void CAutoTrickstab::RunUnitTest(CTFPlayer* pLocal, CUserCmd* pCmd)
 		g_flTestReturnAt = I::GlobalVars->curtime + 0.5f; // one teleport when the phase starts
 		g_iTestReturnTries = 0;
 		g_flTestIdleSince = I::GlobalVars->curtime;
+	}
+
+	if (g_iTestPhase >= 3)
+	{
+		TrickstabTestLadderTick(pLocal, pCmd);
+		return;
 	}
 
 	const float flNow = I::GlobalVars->curtime;

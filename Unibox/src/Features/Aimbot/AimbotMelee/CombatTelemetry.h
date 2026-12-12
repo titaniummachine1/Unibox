@@ -6,6 +6,7 @@
 #include <format>
 #include <string>
 #include <vector>
+#include <filesystem>
 
 class CCombatTelemetry
 {
@@ -56,17 +57,86 @@ private:
 	int m_iSessionId = 0;
 	char m_szSessionTag[64] = {};
 
+	static constexpr const char* kDiskPath = "C:\\gitProjects\\amalgam-unibox\\output\\combat_telemetry.jsonl";
+	static constexpr const char* kDiskTmpPath = "C:\\gitProjects\\amalgam-unibox\\output\\combat_telemetry.jsonl.tmp";
+	static constexpr size_t kDiskTrimAt = 1u << 20;
+	static constexpr size_t kDiskKeep = 512u << 10;
+
+	static size_t& DiskBytes()
+	{
+		static size_t s_uBytes = 0;
+		static bool s_bInit = false;
+		if (!s_bInit)
+		{
+			s_bInit = true;
+			std::error_code ec;
+			const auto sz = std::filesystem::file_size(kDiskPath, ec);
+			s_uBytes = ec ? 0 : static_cast<size_t>(sz);
+		}
+		return s_uBytes;
+	}
+
+	// Cap the telemetry file at ~1 MB: once past the cap, drop the oldest
+	// lines and keep only the newest ~512 KB (rewritten via a temp file).
+	// Without this the RC hold's per-tick sessions grew the file unbounded
+	// and every post-mortem grep got slower.
+	static void TrimDiskIfNeeded()
+	{
+		if (DiskBytes() <= kDiskTrimAt)
+			return;
+		FILE* pIn = nullptr;
+		if (fopen_s(&pIn, kDiskPath, "rb") != 0 || !pIn)
+		{
+			DiskBytes() = 0;
+			return;
+		}
+		bool bTrimmed = false;
+		if (DiskBytes() > kDiskKeep && fseek(pIn, static_cast<long>(DiskBytes() - kDiskKeep), SEEK_SET) == 0)
+		{
+			int c = fgetc(pIn);
+			while (c != EOF && c != '\n')
+				c = fgetc(pIn);
+			std::string sTail;
+			char buf[8192];
+			size_t n = 0;
+			while ((n = fread(buf, 1, sizeof(buf), pIn)) > 0)
+				sTail.append(buf, n);
+			fclose(pIn);
+			FILE* pOut = nullptr;
+			if (fopen_s(&pOut, kDiskTmpPath, "wb") == 0 && pOut)
+			{
+				fwrite(sTail.data(), 1, sTail.size(), pOut);
+				fclose(pOut);
+				std::error_code ec;
+				std::filesystem::remove(kDiskPath, ec);
+				std::filesystem::rename(kDiskTmpPath, kDiskPath, ec);
+				if (!ec)
+				{
+					DiskBytes() = sTail.size();
+					bTrimmed = true;
+				}
+			}
+		}
+		else
+			fclose(pIn);
+		if (!bTrimmed)
+			DiskBytes() = kDiskKeep;
+	}
+
 	static void AppendLineToDisk(const char* szLine)
 	{
 		FILE* pFile = nullptr;
-		if (fopen_s(&pFile, "C:\\gitProjects\\amalgam-unibox\\output\\combat_telemetry.jsonl", "ab") != 0 || !pFile)
+		if (fopen_s(&pFile, kDiskPath, "ab") != 0 || !pFile)
 		{
 			if (fopen_s(&pFile, "combat_telemetry.jsonl", "ab") != 0 || !pFile)
 				return;
 		}
-		fwrite(szLine, 1, strlen(szLine), pFile);
+		const size_t uLen = strlen(szLine);
+		fwrite(szLine, 1, uLen, pFile);
 		fputc('\n', pFile);
 		fclose(pFile);
+		DiskBytes() += uLen + 1;
+		TrimDiskIfNeeded();
 	}
 
 	static std::string FormatSnap(int iSession, const TickSnap_t& t)
@@ -102,8 +172,10 @@ private:
 		{
 			fwrite(s.data(), 1, s.size(), pFile);
 			fputc('\n', pFile);
+			DiskBytes() += s.size() + 1;
 		}
 		fclose(pFile);
+		TrimDiskIfNeeded();
 		m_vSessionLines.clear();
 	}
 

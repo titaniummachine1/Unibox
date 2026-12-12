@@ -1241,8 +1241,8 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 // function of (target, turn cap, state) - no class state, no globals.
 // RCS pass one resolves a neutral tick without collision, aims at the closest
 // AABB point; pass two runs the real tick with the recorded world direction.
-static bool MeleeStepToward(CTFPlayer* pTarget, float flSimTurnCap, MoveStorage& tS, bool bCharge,
-	std::vector<Vec3>& vPath, std::vector<Vec3>& vMoves, std::vector<float>& vYaws)
+static bool MeleeStepToward(CTFPlayer* pLocal, CTFPlayer* pTarget, float flSimTurnCap, MoveStorage& tS, bool bCharge,
+	std::vector<Vec3>& vPath, std::vector<Vec3>& vMoves, std::vector<float>& vYaws, int iSequence, bool bEngine)
 {
 	const Vec3 vCoast = MeleeRcsCoastNoCollision(tS);
 	const Vec3 vFeet = pTarget->m_vecOrigin();
@@ -1259,12 +1259,21 @@ static bool MeleeStepToward(CTFPlayer* pTarget, float flSimTurnCap, MoveStorage&
 	tS.m_MoveData.m_flSideMove = 0.f;
 	tS.m_MoveData.m_flUpMove = 0.f;
 	const float flRadians = Math::Deg2Rad(flYaw);
+	const int iStep = int(vMoves.size());
 	vMoves.push_back({ cosf(flRadians) * tS.m_MoveData.m_flForwardMove,
 		sinf(flRadians) * tS.m_MoveData.m_flForwardMove, 0.f });
 	vYaws.push_back(flYaw);
-	F::MoveSim.RunTick(tS);
+	// Walk ticks run the game's own movement (SetupMove -> ProcessMovement ->
+	// FinishMove) so airborne/accel/friction match the server exactly; charge
+	// ticks keep the custom charge model until an engine charge press is
+	// verified against the server's charge movement.
+	bool bOk = true;
+	if (bEngine && !bCharge)
+		bOk = MeleeEngineStep(pLocal, tS, iSequence, iStep, false);
+	else
+		F::MoveSim.RunTick(tS);
 	vPath.push_back(tS.m_MoveData.m_vecAbsOrigin);
-	return !tS.m_bFailed;
+	return bOk && !tS.m_bFailed;
 }
 
 // Start the shield-charge movement model on a sim state (Demo only).
@@ -1386,10 +1395,12 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
     std::vector<Vec3> vPreviewPath;
 
     float flSimTurnCap = 360.f;
+    int iPlanSequence = 0;
+    bool bPlanEngine = false;
     auto fStepToward = [&](MoveStorage& tS, CTFPlayer* pTarget, bool bCharge,
         std::vector<Vec3>& vPath, std::vector<Vec3>& vMoves, std::vector<float>& vYaws) -> bool
     {
-        return MeleeStepToward(pTarget, flSimTurnCap, tS, bCharge, vPath, vMoves, vYaws);
+        return MeleeStepToward(pLocal, pTarget, flSimTurnCap, tS, bCharge, vPath, vMoves, vYaws, iPlanSequence, bPlanEngine);
     };
 
     auto fStartChargeSim = [&](MoveStorage& tCharge)
@@ -1578,6 +1589,17 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
         if (!bPreCapture
             && !F::MoveSim.Initialize(pLocal, tLS, false, false, false))
             continue;
+        // Engine-move session for this target's candidate search (saved player
+        // state restored at iteration end, exactly like the trickstab planner).
+        struct EngineGuard_t
+        {
+            CTFPlayer* p;
+            bool bOn;
+            ~EngineGuard_t() { if (bOn) MeleeEngineEnd(p); }
+        };
+        EngineGuard_t tEngineGuard{ pLocal, MeleeEngineBegin(pLocal, iSequence) };
+        iPlanSequence = iSequence;
+        bPlanEngine = tEngineGuard.bOn;
         Vec3 vSim = tLS.m_MoveData.m_vecAbsOrigin;
         std::vector<Vec3> vWalkPath = { vSim };
         std::vector<Vec3> vWalkMoves;
@@ -2310,6 +2332,50 @@ static bool MeleeContactIn(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBaseEntit
 	return iContact >= 0;
 }
 
+// Optimistic contact bound for the RC primer: the player runs flat-out from
+// this instant (instant max speed, no accel ramp) and the target closes at
+// its own max speed. Returns the earliest tick a swing trace can connect.
+static int MeleeEarliestContact(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBaseEntity* pTarget, int iTicks)
+{
+	if (!pLocal || !pWeapon || !pTarget || iTicks < 1 || !pTarget->IsPlayer())
+		return -1;
+	auto pPlayer = pTarget->As<CTFPlayer>();
+	if (!pPlayer || !pPlayer->IsAlive() || pPlayer->IsInvulnerable())
+		return -1;
+	const Vec3 vEye = pLocal->GetShootPos();
+	const Vec3 vOrigin = pPlayer->m_vecOrigin();
+	const Vec3 vMins = pPlayer->m_vecMins();
+	const Vec3 vMaxs = pPlayer->m_vecMaxs();
+	const Vec3 vClosest = vEye.Clamp(vOrigin + vMins, vOrigin + vMaxs);
+	const Vec3 vDelta = vClosest - vEye;
+	const float flGap = vDelta.Length();
+	if (flGap < 1.f)
+		return 0;
+	const Vec3 vDir = vDelta / flGap;
+	const float flRange = SDK::AttribHookValue(pWeapon->GetSwingRange(), "melee_range_multiplier", pWeapon);
+	const float flDT = TICK_INTERVAL;
+	const float flMaxSpeed = SDK::MaxSpeed(pLocal);
+	const float flSpeed = !pLocal->m_hGroundEntity() ? std::min(MeleeReach::kAirCap, flMaxSpeed) : flMaxSpeed;
+	const float flTheir = SDK::MaxSpeed(pPlayer);
+	int iEarliest = -1;
+	for (int k = 0; k <= iTicks; ++k)
+	{
+		const Vec3 vEyeK = vEye + vDir * (flSpeed * k * flDT);
+		const Vec3 vOriginK = vOrigin - vDir * (flTheir * k * flDT);
+		const Vec3 vClosestK = vEyeK.Clamp(vOriginK + vMins, vOriginK + vMaxs);
+		pPlayer->m_vecOrigin() = vOriginK;
+		pPlayer->SetAbsOrigin(vOriginK);
+		if (MeleeGameSwingTrace(pWeapon, pLocal, pPlayer, vEyeK, Math::CalcAngle(vEyeK, vClosestK), flRange, false))
+		{
+			iEarliest = k;
+			break;
+		}
+	}
+	pPlayer->m_vecOrigin() = vOrigin;
+	pPlayer->SetAbsOrigin(vOrigin);
+	return iEarliest;
+}
+
 // Distance from the shooter's eye to the CLOSEST POINT of the target's AABB - the same
 // clamp CanHit and the aim use. This is the distance that matters for "was the swing in
 // reach at the damage tick"; eye-to-origin (the DECIDE `dist`) is a different number.
@@ -2771,6 +2837,12 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 					continue;
 				int iContact = -1;
 				if (!MeleeContactIn(pLocal, pWeapon, tTarget.m_pEntity, iDepth, &iContact))
+					continue;
+				// Optimistic bound: even flat-out from this instant, the earliest
+				// possible contact must still leave a full windup of fill ahead
+				// of it - otherwise the backdated press can never be written a
+				// windup before the swing connects and the window only churns.
+				if (const int iEarliest = MeleeEarliestContact(pLocal, pWeapon, tTarget.m_pEntity, iDepth); iEarliest < iLead)
 					continue;
 				// Contact forecast inside the horizon: tell Ticks to stop
 				// recharge-choking so the stream is clean for PrimeMeleeHold

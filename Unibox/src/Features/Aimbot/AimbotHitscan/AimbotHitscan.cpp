@@ -37,11 +37,9 @@ namespace
 	};
 }
 
-static inline std::vector<Target_t> GetTargets(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
+static inline std::vector<Target_t> GetTargetsFrom(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, const Vec3& vLocalPos)
 {
 	std::vector<Target_t> vTargets;
-
-	Vec3 vLocalPos = pLocal->GetShootPos();
 	Vec3 vLocalAngles = I::EngineClient->GetViewAngles();
 
 	{
@@ -174,6 +172,11 @@ static inline std::vector<Target_t> GetTargets(CTFPlayer* pLocal, CTFWeaponBase*
 	}
 
 	return vTargets;
+}
+
+static inline std::vector<Target_t> GetTargets(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
+{
+	return GetTargetsFrom(pLocal, pWeapon, pLocal->GetShootPos());
 }
 
 std::vector<HitscanHitbox_t> CAimbotHitscan::GetHitboxes(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBaseEntity* pTarget)
@@ -438,13 +441,13 @@ TickRecord* CAimbotHitscan::BuildForwardRecord(CTFPlayer* pTarget, const TickRec
 	return &tRecord;
 }
 
-int CAimbotHitscan::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pWeapon, const CUserCmd* pCmd)
+int CAimbotHitscan::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pWeapon, const CUserCmd* pCmd, const Vec3* pEyePos)
 {
 	PERF_SCOPE("Hitscan.CanHit");
 	if (Vars::Aimbot::General::Ignore.Value & Vars::Aimbot::General::IgnoreEnum::Unsimulated && H::Entities.GetChoke(tTarget.m_pEntity->entindex()) > Vars::Aimbot::General::TickTolerance.Value)
 		return false;
 
-	m_vEyePos = pLocal->GetShootPos();
+	m_vEyePos = pEyePos ? *pEyePos : pLocal->GetShootPos();
 
 	float flMaxRangeSqr = powf(pWeapon->GetRange(), 2.f);
 	bool bPlayer = tTarget.m_pEntity->IsPlayer();
@@ -759,6 +762,31 @@ int CAimbotHitscan::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* 
 		}
 	}
 	return iReturn;
+}
+
+
+bool CAimbotHitscan::FindTargetFrom(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, const CUserCmd* pCmd,
+	const Vec3& vEyePos, Target_t& tTarget)
+{
+	if (!pLocal || !pWeapon || !pCmd || !G::CurrentUserCmd)
+		return false;
+
+	// This is a geometry query (PacketBuffer fake-peek planning), not a
+	// weapon-readiness or server-hit guarantee. Callers must consume
+	// record-dependent fields before the next query.
+	const Vec3 vOldEyePos = m_vEyePos;
+	auto vTargets = F::AimbotGlobal.ManageTargets(GetTargetsFrom(pLocal, pWeapon, vEyePos),
+		pWeapon, Vars::Aimbot::General::TargetSelectionHitscan.Value);
+	for (auto& tCandidate : vTargets)
+	{
+		if (CanHit(tCandidate, pLocal, pWeapon, pCmd, &vEyePos) != 1)
+			continue;
+		tTarget = tCandidate;
+		m_vEyePos = vOldEyePos;
+		return true;
+	}
+	m_vEyePos = vOldEyePos;
+	return false;
 }
 
 bool CAimbotHitscan::ShouldFire(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd, const Target_t& tTarget)
