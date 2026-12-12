@@ -1447,6 +1447,7 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
     bool bFound = false;
     bool bDeepFound = false;
     float flBestMargin = 1e9f;
+    int iFirstHitP = -1;
     MoveStorage tBestInit = {};
     int iBestSeq = 0, iBestPre = 0;
     bool bHasBestInit = false;
@@ -1655,7 +1656,7 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
             // trace edge (frac ~0.86 of range) and whiffed on any target
             // deviation, wasting the bank's remaining ticks. Keep the
             // deepest verified arrival (eye closest to the forecast
-            // centre); accept immediately only when deep (<=55% of range),
+            // centre); accept immediately only when deep (<=80% of range),
             // otherwise keep scanning and take the best at scan end.
             const float flMargin = vEye.DistTo(vFeetH + (vMinH + vMaxH) * 0.5f);
             if (flMargin >= flBestMargin)
@@ -1678,7 +1679,7 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
             vBestPlanYaws = vYaws;
             iBestPre = iCandidateLen - iSmackTicks - 1;
             bHasBestInit = true;
-            return flMargin <= flUseRange * 0.55f;
+            return flMargin <= flUseRange * 0.80f;
         };
 
         MoveStorage tLS = {};
@@ -1805,6 +1806,13 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
                 bDeepFound = true;
                 break;
             }
+            // Cap the margin-improvement scan: extra ticks lengthen the
+            // forecast lead, and past ~6 ticks the extrapolation error
+            // against stopping/turning foes eats the margin gained.
+            if (bFound && iFirstHitP < 0)
+                iFirstHitP = P;
+            if (iFirstHitP >= 0 && P >= iFirstHitP + 6)
+                break;
         }
         if (bDeepFound)
             break;
