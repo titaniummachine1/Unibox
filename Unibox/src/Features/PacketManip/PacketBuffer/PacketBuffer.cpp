@@ -1669,21 +1669,14 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 		return;
 	}
 
-	// Fallback only: if a shift can already land the smack, the ring must not add latency
-	// on top of an instant hit. "A shift exists" is NOT the same as "a shift can land the
-	// smack": m_iShiftedTicks is banked whenever doubletap tracks it, and a bank that no
-	// enabled feature can spend refused the ring forever. AutoTrickstab only spends it in
-	// a knife commit, so it can never be the reason to skip buffering a fireaxe swing.
+	// RC economy (user): reverse causality costs ZERO bank ticks - it runs at
+	// any bank, including zero, because the stamp spends only the held window.
+	// A sufficient bank must therefore never refuse the primer (the old
+	// "shift can smack, skip buffering" gate inverted the economy: warp spent
+	// ~13 bank ticks on hits the free stamp could have made). When the stamp
+	// cannot fire, warp/DT behavior is unchanged - the hold yields its packet
+	// budget to the warp gate (warp-bank cancel) and to any executing burst.
 	const int iSmackTicks = MeleeTiming::SmackResolveCommands(pWeapon);
-	const bool bShiftCanSmack = Vars::Doubletap::Doubletap.Value
-		|| Vars::Aimbot::Melee::AutoWarp.Value
-		|| (Vars::Aimbot::Melee::AutoTrickstab.Value && pWeapon->GetWeaponID() == TF_WEAPON_KNIFE
-			&& F::AutoTrickstab.IsCommitting());
-	if (bShiftCanSmack && F::Ticks.m_iShiftedTicks >= iSmackTicks && F::Ticks.m_iShiftedTicks > 0)
-	{
-		fWhy("shift");
-		return;
-	}
 
 	auto pNetChan = I::ClientState ? I::ClientState->m_NetChannel : nullptr;
 	const int iLimit = std::min(F::Ticks.m_iMaxUsrCmdProcessTicks, MAX_NEW_COMMANDS);
