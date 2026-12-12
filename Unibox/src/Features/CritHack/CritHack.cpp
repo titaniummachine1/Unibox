@@ -742,10 +742,29 @@ int CCritHack::GetCritRequest(CUserCmd* pCmd, CTFPlayer* pLocal, CTFWeaponBase* 
 	return bForce ? CritRequestEnum::Crit : bSkip || bDesync ? CritRequestEnum::Skip : CritRequestEnum::Any;
 }
 
+// Monotonic renumber window state (cpp-local: avoids CritHack.h blast
+// radius). After a forward renumber to a crit command number, following
+// cmds keep the offset so the server's command_number dedup does not
+// drop them (dropped windup cmds starve server eye travel - ent10/ent14
+// measured whiffs).
+static int s_iCmdShiftOffset = 0;
+static int s_iCmdShiftPressSeq = 0;
+static int s_iCmdShiftUntilSeq = 0;
+
 void CCritHack::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 {
 	if (!pWeapon || !pLocal->IsAlive() || pLocal->IsAGhost())
 		return;
+
+	// Shift-window application (before every early return below, incl.
+	// the !bAttacking one - windup cmds carry no attack):
+	if (s_iCmdShiftOffset > 0)
+	{
+		if (pCmd->command_number > s_iCmdShiftUntilSeq)
+			s_iCmdShiftOffset = 0;
+		else if (pCmd->command_number > s_iCmdShiftPressSeq)
+			pCmd->command_number += s_iCmdShiftOffset;
+	}
 
 	UpdateInfo(pLocal, pWeapon);
 	const bool bCritBoosted = pLocal->IsCritBoosted();
@@ -815,8 +834,11 @@ void CCritHack::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 			const int iNonCrit = GetCritCommand(pWeapon, pCmd->command_number, false);
 			if (iNonCrit)
 			{
+				const int iOrigNum = pCmd->command_number;
 				pCmd->buttons |= IN_ATTACK;
 				pCmd->command_number = iNonCrit;
+				if (iNonCrit > iOrigNum)
+					s_iCmdShiftOffset = iNonCrit - iOrigNum, s_iCmdShiftPressSeq = iOrigNum, s_iCmdShiftUntilSeq = iOrigNum + 16;
 				pCmd->random_seed = MD5_PseudoRandom(iNonCrit) & std::numeric_limits<int>::max();
 				flLastRefillTime = flRealTime;
 				flNextRefillTime = flRealTime + std::max(pWeapon->GetFireRate(), pWeapon->GetSmackDelay()) + TICK_INTERVAL;
@@ -870,8 +892,11 @@ void CCritHack::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 	{
 		if (int iCommand = GetCritCommand(pWeapon, pCmd->command_number, iRequest == CritRequestEnum::Crit))
 		{
+			const int iOrigNum = pCmd->command_number;
 			pCmd->command_number = iCommand;
 			pCmd->random_seed = MD5_PseudoRandom(iCommand) & std::numeric_limits<int>::max();
+			if (iCommand > iOrigNum)
+				s_iCmdShiftOffset = iCommand - iOrigNum, s_iCmdShiftPressSeq = iOrigNum, s_iCmdShiftUntilSeq = iOrigNum + 16;
 		}
 	}
 	else if (Vars::Misc::Game::AntiCheatCritHack.Value)

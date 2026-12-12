@@ -549,7 +549,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	SwingPredEngineGuard_t tSwingPredGuard{ pLocal, iSwingPredSeq > 0 && MeleeEngineBegin(pLocal, iSwingPredSeq) };
 
 	m_vForecastPackets.clear();
-	int iMax = std::max(m_iSimulatedTicks, m_iDoubletapTicks), iTicks = iMax; bool bSwung = false;
+	int iMax = std::max({ m_iSimulatedTicks, m_iDoubletapTicks, MeleeTiming::ResolveCommands(pWeapon) + 1 }), iTicks = iMax; bool bSwung = false;
 	Vec3 vLocalOrigin = mMoveStorage[pLocal->entindex()].m_MoveData.m_vecAbsOrigin;
 	const int iResolveAt = std::clamp(iSmackLeft, 0, iMax);
 	Vec3 vResolveOrigin = vLocalOrigin;
@@ -572,7 +572,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			}
 			if (!bSwung && (!m_iDoubletapTicks || Vars::Doubletap::AntiWarp.Value && pLocal->m_hGroundEntity() || iMax - i <= m_iSwingTicks))
 			{
-				iTicks = std::min(i + m_iSwingTicks, iMax), bSwung = true;
+				iTicks = std::min(std::max(i + m_iSwingTicks, MeleeTiming::ResolveCommands(pWeapon) + 1), iMax), bSwung = true;
 				if (!m_iSwingTicks)
 					break;
 
@@ -3827,6 +3827,16 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				m_vPressPlanPackets[size_t(m_iForecastResolveIdx)].m_flYaw = tTarget.m_vAngleTo.y;
 				m_vPressPlanPackets[size_t(m_iForecastResolveIdx)].m_flPitch = tTarget.m_vAngleTo.x;
 			}
+			// Server smack cmd = press + ResolveCommands (14), one past the
+			// forecast resolve tick (13): patch that packet too, or the
+			// resolving cmd traces with forecast storage yaw (live facing
+			// on non-charging presses) instead of the solved aim.
+			const int iSmackPk = MeleeTiming::ResolveCommands(pWeapon);
+			if (size_t(iSmackPk) < m_vPressPlanPackets.size())
+			{
+				m_vPressPlanPackets[size_t(iSmackPk)].m_flYaw = tTarget.m_vAngleTo.y;
+				m_vPressPlanPackets[size_t(iSmackPk)].m_flPitch = tTarget.m_vAngleTo.x;
+			}
 			// Truth capture HERE: the G::Attacking==1 block below never runs on
 			// demo press ticks (IsAttacking for melee = smack-tick equality).
 			m_iTruthEnt = tTarget.m_pEntity->entindex();
@@ -3939,37 +3949,6 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			pCmd->viewangles = tTarget.m_vAngleTo;
 			SDK::FixMovement(pCmd, vCmdAngles, pCmd->viewangles);
 			G::PSilentAngles = true;
-		}
-		// Smack-tick dual trace (user): at the resolving command, run the
-		// game's swing trace from the LIVE eye and from the FORECAST eye,
-		// both against the foe pose the server rewinds to (record for planted
-		// presses, resolve-time forecast pose otherwise). live-miss/forecast-
-		// hit = execution divergence; both-miss = validation was wrong.
-		// LogEventNow: rig unload on miss-deadline must not cut the row.
-		if (m_iTruthTick >= 0 && m_iTruthEnt > 0 && pWeapon->m_flSmackTime() > 0.f
-			&& MeleeTiming::RemainingTicks(pWeapon) == 0)
-		{
-			if (auto pT = reinterpret_cast<CBaseEntity*>(I::ClientEntityList->GetClientEntity(m_iTruthEnt)))
-			{
-				Vec3 vROrg = pT->m_vecOrigin(), vRAbs = pT->GetAbsOrigin();
-				Vec3 vRMin = pT->m_vecMins(), vRMax = pT->m_vecMaxs();
-				pT->m_vecOrigin() = m_vTruthPosed;
-				pT->SetAbsOrigin(m_vTruthPosed);
-				const bool bClr = pLocal->InCond(TF_COND_SHIELD_CHARGE) && SwingCancelsShieldCharge(pLocal);
-				CGameTrace trL{}, trF{};
-				MeleeGameSwingTraceRaw(pWeapon, pLocal, pLocal->GetShootPos(), pCmd->viewangles, trL, bClr);
-				MeleeGameSwingTraceRaw(pWeapon, pLocal, m_vTruthForecastEye, pCmd->viewangles, trF, bClr);
-				g_CombatTelemetry.LogEventNow("MELEE_SMACK_TRUTH", std::format(
-					"{{\"ent\":{},\"pred\":{},\"cond\":{},\"liveHit\":{},\"liveFrac\":{:.3f},\"liveDist\":{:.1f},\"fcHit\":{},\"fcFrac\":{:.3f},\"fcDist\":{:.1f},\"eyeErr\":{:.1f},\"idx\":{},\"pk\":{}}}",
-					m_iTruthEnt, m_iTruthPred, m_iTruthCond,
-					trL.m_pEnt == pT ? 1 : 0, trL.fraction, trL.startpos.DistTo(trL.endpos),
-					trF.m_pEnt == pT ? 1 : 0, trF.fraction, trF.startpos.DistTo(trF.endpos),
-					m_vTruthForecastEye.DistTo(pLocal->GetShootPos()), m_iPressReplayIdx, int(m_vPressPlanPackets.size())));
-				pT->m_vecOrigin() = vROrg;
-				pT->SetAbsOrigin(vRAbs);
-				pT->m_vecMins() = vRMin;
-				pT->m_vecMaxs() = vRMax;
-			}
 		}
 		// Swing truth for dt/pan melee, AFTER the solved aim is applied (logging at
 		// the press site traced the pre-aim rig facing - fake frac-1.0 whiffs).
@@ -4100,6 +4079,36 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		}
 	}
 
+	// Smack-tick dual trace (user): at the resolving command, run the game's
+	// swing trace from the LIVE eye and from the FORECAST eye, both against
+	// the foe pose the server rewinds to. Run-level, NOT per-target: the
+	// per-target loop is gated on CanHit, which is false during windup, so
+	// the old in-loop copy never fired. LogEventNow survives rig unload.
+	if (m_iTruthTick >= 0 && m_iTruthEnt > 0 && pWeapon && pWeapon->m_flSmackTime() > 0.f
+		&& MeleeTiming::RemainingTicks(pWeapon) == 0)
+	{
+		if (auto pT = reinterpret_cast<CBaseEntity*>(I::ClientEntityList->GetClientEntity(m_iTruthEnt)))
+		{
+			Vec3 vROrg = pT->m_vecOrigin(), vRAbs = pT->GetAbsOrigin();
+			Vec3 vRMin = pT->m_vecMins(), vRMax = pT->m_vecMaxs();
+			pT->m_vecOrigin() = m_vTruthPosed;
+			pT->SetAbsOrigin(m_vTruthPosed);
+			const bool bClr = pLocal->InCond(TF_COND_SHIELD_CHARGE) && SwingCancelsShieldCharge(pLocal);
+			CGameTrace trL{}, trF{};
+			MeleeGameSwingTraceRaw(pWeapon, pLocal, pLocal->GetShootPos(), pCmd->viewangles, trL, bClr);
+			MeleeGameSwingTraceRaw(pWeapon, pLocal, m_vTruthForecastEye, pCmd->viewangles, trF, bClr);
+			g_CombatTelemetry.LogEventNow("MELEE_SMACK_TRUTH", std::format(
+				"{{\"ent\":{},\"pred\":{},\"cond\":{},\"liveHit\":{},\"liveFrac\":{:.3f},\"liveDist\":{:.1f},\"fcHit\":{},\"fcFrac\":{:.3f},\"fcDist\":{:.1f},\"eyeErr\":{:.1f},\"idx\":{},\"pk\":{}}}",
+				m_iTruthEnt, m_iTruthPred, m_iTruthCond,
+				trL.m_pEnt == pT ? 1 : 0, trL.fraction, trL.startpos.DistTo(trL.endpos),
+				trF.m_pEnt == pT ? 1 : 0, trF.fraction, trF.startpos.DistTo(trF.endpos),
+				m_vTruthForecastEye.DistTo(pLocal->GetShootPos()), m_iPressReplayIdx, int(m_vPressPlanPackets.size())));
+			pT->m_vecOrigin() = vROrg;
+			pT->SetAbsOrigin(vRAbs);
+			pT->m_vecMins() = vRMin;
+			pT->m_vecMaxs() = vRMax;
+		}
+	}
 	// MELEE_TRUTH (synchronous, Run-side after DECIDE): at the smack tick log
 	// posed foe + forecast eye vs actuals. Run continues past UpdateInfo's
 	// windup early-return, so this fires every windup tick (Finalize's
