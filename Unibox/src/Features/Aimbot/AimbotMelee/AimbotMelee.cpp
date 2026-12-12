@@ -611,8 +611,14 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	// off next tick), which movement-only steps cannot run themselves.
 	if (tSwingPredGuard.bOn)
 	{
+		// Freshness by ack identity, not tickcount sync: the snapshot state
+		// at the last acked command is frame-independent, so it is valid
+		// exactly when its ack seq still equals the client's last ack
+		// (ent13 warp: tick-equality rejected a same-frame snapshot -
+		// tickcount at capture vs Createmove differ by a frame in choke).
 		const auto& tSnap = MeleeGetServerSnapshot();
-		if (tSnap.m_bValid && tSnap.m_iTick == I::GlobalVars->tickcount && iSwingPredSeq > 0 && tSnap.m_iAckSeq < iSwingPredSeq
+		const int iLastAck = I::ClientState ? I::ClientState->last_command_ack : -1;
+		if (tSnap.m_bValid && iLastAck >= 0 && tSnap.m_iAckSeq == iLastAck && iSwingPredSeq > 0 && tSnap.m_iAckSeq < iSwingPredSeq
 			&& tSnap.m_iAckSeq > iSwingPredSeq - MULTIPLAYER_BACKUP + 2
 			&& MeleeRestoreServerSnapshot(pLocal))
 		{
@@ -664,6 +670,17 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			tMv.m_flSideMove = flSaveSide;
 			tMv.m_vecViewAngles = vSaveAngles;
 			tMv.m_nButtons = iSaveButtons;
+		}
+		else
+		{
+			static int s_iSnapSkipTick = -1;
+			if (I::GlobalVars->tickcount != s_iSnapSkipTick)
+			{
+				s_iSnapSkipTick = I::GlobalVars->tickcount;
+				g_CombatTelemetry.LogEventNow("SNAPSHOT_SKIP", std::format(
+					"{{\"ack\":{},\"lastAck\":{},\"seq\":{},\"valid\":{},\"tick\":{},\"snapTick\":{}}}",
+					tSnap.m_iAckSeq, iLastAck, iSwingPredSeq, tSnap.m_bValid ? 1 : 0, I::GlobalVars->tickcount, tSnap.m_iTick));
+			}
 		}
 	}
 
