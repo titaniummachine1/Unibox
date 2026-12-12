@@ -1623,6 +1623,16 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
                 }
             }
             tCand.m_vAngleTo = vVerifyAim;
+            if (std::abs(vVerifyAim.x) < 0.01f && std::abs(vVerifyAim.y) < 0.01f)
+            {
+                // Zero solved aim on a verified hit: east-trace commit (ladd-warp
+                // FAIL via warp ent:16, solvedAim [0,-0]). Log the exact inputs.
+                g_CombatTelemetry.LogEventNow("AUTOWARP_ZEROAIM", std::format(
+                    "ent:{} eye:[{:.1f},{:.1f},{:.1f}] feetH:[{:.1f},{:.1f},{:.1f}] minH:[{:.1f},{:.1f},{:.1f}] maxH:[{:.1f},{:.1f},{:.1f}] simPos:[{:.1f},{:.1f},{:.1f}] len:{} bt:{}",
+                    pTarget->entindex(), vEye.x, vEye.y, vEye.z, vFeetH.x, vFeetH.y, vFeetH.z,
+                    vMinH.x, vMinH.y, vMinH.z, vMaxH.x, vMaxH.y, vMaxH.z,
+                    vSimPos.x, vSimPos.y, vSimPos.z, iCandidateLen, tCand.m_bBacktrack ? 1 : 0));
+            }
 
             bFound = true;
             bBestCharge = bPlanCharge;
