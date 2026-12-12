@@ -849,7 +849,17 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			vRawRecords.swap(vRecords);
 		}
 		vRecords.swap(vRawRecords);
-		if (vRecords.empty())
+		// Lagcomp alignment (user): target equals what you lag comp TO. The
+		// server rewinds the foe to resolvingCmd.tick_count - lerpTicks
+		// (player_lagcompensation.cpp:385, 200ms clamp fallback). Only
+		// tick-planted presses (stamp/warp/DT burst) resolve against a
+		// backtrack record; an unshifted press resolves 14 ticks later
+		// against the resolve-time pose - the forecast record. Real-record
+		// traces for unshifted presses verified poses the server never
+		// uses (ent6 err 43.25hu = bot travel record->resolve, whiff).
+		if (!bTickPlanted && !bLiveCommit && pWeapon->GetWeaponID() != TF_WEAPON_KNIFE)
+			vRecords.clear();
+		if (vRecords.empty() && vSimRecords.empty())
 			return false;
 		if (bBackstab && F::AutoTrickstab.IsCommitting() && !F::AutoTrickstab.IsOldCommit() && vRecords.size() > 1)
 			vRecords.resize(1);
@@ -1367,8 +1377,12 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 	if (m_iTruthTick >= 0 && pLocal && pWeapon)
 	{
 		if (++m_iTruthAge > 250)
-			m_iTruthTick = -1;
-		else if (I::GlobalVars->tickcount >= m_iTruthTick + MeleeTiming::ResolveCommands(pWeapon) + 6) // ungated like DECIDE; +6 lets the smack-tick record arrive over the network
+			{
+				g_CombatTelemetry.LogEvent("MELEE_TRUTH_TIMEOUT", std::format(
+					"{{\"ent\":{},\"tick\":{},\"captured\":{}}}", m_iTruthEnt, m_iTruthTick, m_bTruthEyeCaptured));
+				m_iTruthTick = -1;
+			}
+		else if (I::GlobalVars->tickcount >= m_iTruthTick + MeleeTiming::ResolveCommands(pWeapon) + 2) // ungated like DECIDE; +6 lets the smack-tick record arrive over the network
 		{
 			if (!m_bTruthEyeCaptured)
 			{
@@ -3770,6 +3784,8 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_vTruthForecastEye = m_vEyePos;
 			m_vTruthPressEye = pLocal->GetShootPos();
 			m_iTruthCond = pLocal->InCond(TF_COND_SHIELD_CHARGE) ? 1 : 0;
+			g_CombatTelemetry.LogEvent("MELEE_TRUTH_CAPTURE", std::format(
+				"{{\"ent\":{},\"tick\":{},\"pred\":{},\"cond\":{}}}", m_iTruthEnt, m_iTruthTick, m_iTruthPred, m_iTruthCond));
 			m_bTruthEyeCaptured = 0;
 		}
 			F::AutoTrickstab.NotePressed();
@@ -3807,8 +3823,8 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		TryArmChargeReach(pLocal, pWeapon, pCmd, tTarget.m_pEntity->entindex());
 		if (G::Attacking == 1 || (pWeapon->GetWeaponID() != TF_WEAPON_KNIFE && IsMeleeAttacking(pLocal, pWeapon, pCmd)))
 		{
-			if (tTarget.m_bBacktrack)
-				PlantAttackTick(pCmd, tTarget.m_pRecord->m_flSimTime);
+			if (tTarget.m_bBacktrack && pWeapon->GetWeaponID() == TF_WEAPON_KNIFE)
+				PlantAttackTick(pCmd, tTarget.m_pRecord->m_flSimTime); // knife only: non-knife ordinary presses resolve vs forecast pose (see L1)
 			if (pWeapon->GetWeaponID() == TF_WEAPON_KNIFE && (F::AutoTrickstab.IsCommitting() || Vars::Aimbot::Melee::AutoBackstab.Value || bPressedSwing))
 			{
 				const Vec3 vPEye = tTarget.m_pEntity->IsPlayer() ? H::Entities.GetEyeAngles(tTarget.m_pEntity->entindex()) : Vec3{};
