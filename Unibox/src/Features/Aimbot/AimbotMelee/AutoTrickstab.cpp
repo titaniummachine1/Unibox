@@ -2657,6 +2657,7 @@ namespace
 					++g_iLadderKills; // ent vanished from the snapshot while alive: died
 			}
 		}
+		const auto vPrevSnap = g_vLadderPrev;
 		g_vLadderPrev = vCur;
 		if (g_iLadderKills >= LADDER_KILLS)
 		{
@@ -2682,7 +2683,11 @@ namespace
 		{
 			LadderSwing_t tSwing;
 			tSwing.flDeadline = flNow + 1.5f;
-			tSwing.vSnap = vCur;
+			// Baseline is the PREVIOUS tick snapshot: edge detection lags the
+			// press by a tick, and a DT-instant kill is already applied by
+			// capture time — snapshotting current state would show the target
+			// dead and make the killing swing unresolvable (false miss).
+			tSwing.vSnap = vPrevSnap.empty() ? vCur : vPrevSnap;
 			tSwing.sSrc = (bSmack && !g_bLadderPrevSmack) ? "smack" : ((bDT && !g_bLadderPrevDT) ? "dt" : "warp");
 			if (auto pNear = LadderNearestEnemy(pLocal, 768.f))
 				tSwing.iEnt = pNear->entindex();
