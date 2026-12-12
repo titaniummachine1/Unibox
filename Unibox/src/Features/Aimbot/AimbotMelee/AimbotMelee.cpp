@@ -876,6 +876,14 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	// takes the newest one (resize below), ghosts keep their historical walk.
 	const bool bLiveCommit = F::AutoTrickstab.IsCommitting() && !F::AutoTrickstab.IsOldCommit()
 		&& tTarget.m_pEntity && tTarget.m_pEntity->entindex() == F::AutoTrickstab.GetCommitTarget();
+	// Resolution-cond validation (user): an ordinary press initiating the
+	// swing while charging cancels the charge server-side at initiation, so
+	// the smack resolves at BASE range - validate with the game's swing
+	// trace under that post-cancel cond state. Warp solving excluded: its
+	// plans re-initiate charge after the press (cond alive at smack by
+	// construction). Knife commits have no charge to cancel.
+	const bool bResolveCancelsCharge = !m_bWarpSolving && !bLiveCommit
+		&& pLocal->InCond(TF_COND_SHIELD_CHARGE) && SwingCancelsShieldCharge(pLocal);
 	if (F::Backtrack.GetRecords(tTarget.m_pEntity, vRawRecords))
 	{
 		const auto vTimeMods = GetTimeMods();
@@ -1064,7 +1072,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			// posed to the record above; the helper poses/restores the local player.
 			const bool bPredRec = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f;
 			const float flTraceRange = bPredRec ? flRange * 0.50f : (bTickPlanted ? flRange * 0.90f : flRange * 0.70f);
-			bReturn = MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange, false);
+			bReturn = MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange, false, bResolveCancelsCharge);
 
 			if (bReturn && bBackstab)
 				bReturn = CanBackstab(tTarget.m_pEntity, pLocal, pWeapon, tTarget.m_vAngleTo, pRecord);
@@ -1106,7 +1114,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 
 			const bool bPredRec2 = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f;
 				const float flTraceRange2 = bPredRec2 ? flRange * 0.50f : (bTickPlanted ? flRange * 0.90f : flRange * 0.70f);
-			if (MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange2, false))
+			if (MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange2, false, bResolveCancelsCharge))
 				return 2;
 		}
 		}
@@ -3932,7 +3940,8 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				pT->m_vecMaxs() = tTarget.m_pRecord->m_vMaxs - PLAYER_ORIGIN_COMPRESSION;
 			}
 			CGameTrace tr{};
-			MeleeGameSwingTraceRaw(pWeapon, pLocal, pLocal->GetShootPos(), pCmd->viewangles, tr);
+			MeleeGameSwingTraceRaw(pWeapon, pLocal, pLocal->GetShootPos(), pCmd->viewangles, tr,
+				(pLocal->InCond(TF_COND_SHIELD_CHARGE) && SwingCancelsShieldCharge(pLocal)));
 			const int iHitEnt = tr.m_pEnt ? tr.m_pEnt->entindex() : -1;
 			const Vec3 vRec = (tTarget.m_bBacktrack && tTarget.m_pRecord) ? tTarget.m_pRecord->m_vOrigin : vROrg;
 			const Vec3 vEyeT = pLocal->GetShootPos();
