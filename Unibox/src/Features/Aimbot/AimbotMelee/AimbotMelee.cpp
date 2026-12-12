@@ -326,7 +326,6 @@ void CAimbotMelee::PlantAttackTick(CUserCmd* pCmd, float flSimTime)
 {
 	const int iTick = TIME_TO_TICKS(flSimTime) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp());
 	pCmd->tick_count = iTick;
-	m_iAttackTickPush = iTick;
 }
 
 // Potential doubletap shift for swing prediction: the bank that COULD be spent
@@ -1611,7 +1610,15 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 	const int iSequence = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
 	const bool bWarpOwned = m_iWarpPlanSequence && iSequence == m_iWarpPlanSequence;
 	if (bWarpOwned)
+	{
 		PlantWarpRecorded(pCmd, m_vWarpCurrentMove);
+		// Warp tick plant PHYSICALLY here (precedence = last tick_count writer):
+		// same value the execution-time PlantAttackTick sites registered for
+		// the deleted push latch. Written from smack-now on, exactly the cmds
+		// the server resolves lagcomp on.
+		if (m_bWarpBacktrack && m_bWarpSmacked)
+			pCmd->tick_count = TIME_TO_TICKS(m_flWarpSimTime) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp());
+	}
 	else if (m_iPressReplayIdx < int(m_vPressPlanPackets.size()))
 	{
 		// Packet-verbatim execution (user): send the exact cmd fields the
@@ -2500,8 +2507,6 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 				const Vec3 vAng = { bSmackNow ? vAim.x : 0.f, flYaw, 0.f };
 				m_flChargeLockYaw = flYaw;
 				m_bChargeLockActive = true;
-				if (bSmackNow && bBacktrack)
-					PlantAttackTick(pCmd, flSimTime);
 				SDK::FixMovement(pCmd, vAng);
 				pCmd->viewangles = vAng;
 				G::PSilentAngles = true;
@@ -2510,8 +2515,6 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			{
 				// Plain warp (no charge): Rijin server-side silent aim - apply the verified commit aim
 				// silently, no permanent lock / visible angle snaps; the hit resolves on the exact tick.
-				if ((bShouldPress || G::Attacking == 1 || bSmackNow) && bBacktrack)
-					PlantAttackTick(pCmd, flSimTime);
 				SDK::FixMovement(pCmd, vAim);
 				pCmd->viewangles = vAim;
 				G::PSilentAngles = true;
@@ -2912,8 +2915,6 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		if (G::Attacking = SDK::IsAttacking(pLocal, pWeapon, pCmd, true))
 			F::Aimbot.m_eRanType = EWeaponType::MELEE;
 	}
-	if (m_bWarpBacktrack)
-		PlantAttackTick(pCmd, m_flWarpSimTime);
 
 	SDK::FixMovement(pCmd, m_vWarpAim);
 	pCmd->viewangles = m_vWarpAim;

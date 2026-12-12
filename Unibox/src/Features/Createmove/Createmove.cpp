@@ -44,7 +44,6 @@ void CCreateMove::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd
 	G::LastUserCmd = G::CurrentUserCmd ? G::CurrentUserCmd : pCmd;
 	G::CurrentUserCmd = pCmd;
 	G::OriginalCmd = *pCmd;
-	F::AimbotMelee.ClearAttackTickPush();
 
 	if (!pWeapon)
 		return;
@@ -246,11 +245,9 @@ void CCreateMove::Run(int nSequenceNum, float flInputSampleFrametime)
 	{ PERF_SCOPE("Misc.SmartAvoid"); SmartAvoidRun(pLocal, pCmd); }
 	// Movement precedence, lowest priority first; see ApplyMovementPrecedence.
 	ApplyMovementPrecedence(pCmd);
-	// Attack tick is the LAST writer (Rijin interpolation_manager::post_create_move):
-	// re-apply the registered backtrack rewind after every module has run, so no
-	// later writer can undo the tick the swing was verified against.
-	if (const int iAttackTick = F::AimbotMelee.GetAttackTickPush(); iAttackTick > 0)
-		pCmd->tick_count = iAttackTick;
+	// (No attack-tick push re-apply: plants are physical writes at their
+	// pipeline points - FinalizePlannedMovement at precedence above is the
+	// last tick_count writer for ordinary/warp presses.)
 	// (SpreadOptimizer seed revalidation is part of the hitscan spread-guarantee
 	// work and lives on its own branch; not carried onto this base.)
 	{

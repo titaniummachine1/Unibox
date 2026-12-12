@@ -154,15 +154,15 @@ public:
 	float GetWarpSimTime() const { return m_flWarpSimTime; }
 	int GetChargeStateInt() const { return int(m_eChargeState); }
 
-	// Rijin-style attack-tick push (interpolation_manager::post_create_move):
-	// the backtrack rewind is registered here and re-applied as the LAST writer
-	// of CreateMove, so no later module can undo the tick the swing verified.
+	// Immediate backtrack plant on this cmd. Ordering is physical: plants
+	// run at their pipeline points (decision sites write now; the smack-tick
+	// plant for ordinary/warp presses lives in FinalizePlannedMovement at
+	// movement precedence - the last tick_count writer). No registered
+	// push re-applied later: that latch let stale values overwrite correct
+	// plants depending on registration order (out-of-order execution bug).
 	void PlantAttackTick(CUserCmd* pCmd, float flSimTime);
-	void ClearAttackTickPush() { m_iAttackTickPush = 0; }
-	int GetAttackTickPush() const { return m_iAttackTickPush; }
 
 private:
-	int m_iAttackTickPush = 0;
 };
 
 ADD_FEATURE(CAimbotMelee, AimbotMelee);
