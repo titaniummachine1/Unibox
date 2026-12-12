@@ -1170,7 +1170,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			const int iLatTicks = I::EngineClient->GetNetChannelInfo()
 				? std::max(TIME_TO_TICKS(std::max(I::EngineClient->GetNetChannelInfo()->GetLatency(FLOW_OUTGOING), 0.f)), 0) : 0;
 			const int iRecAge = std::max(0, I::GlobalVars->tickcount - pRecord->m_nTick - iLatTicks);
-			iExactK = std::clamp(iRecAge + 1, 1, 3);
+			iExactK = std::clamp(iRecAge, 1, 3); // age = 14+recAge-K <= 14 (delta<=0.18) for recAge<=4
 			m_iExactK = iExactK;
 		}
 		// Foe pose at rec+K: velocity + acceleration terms from the record
@@ -1189,8 +1189,8 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			{
 				vAccel = (pRecord->m_vVelocity - pPrevRec->m_vVelocity) / (pRecord->m_flSimTime - pPrevRec->m_flSimTime);
 				const float flALen = vAccel.Length();
-				if (flALen > 4000.f)
-					vAccel *= 4000.f / flALen;
+				if (flALen > 8000.f)
+					vAccel *= 8000.f / flALen;
 			}
 		}
 		const float flKT = float(bPlantExact ? iExactK : 0) * TICK_INTERVAL;
