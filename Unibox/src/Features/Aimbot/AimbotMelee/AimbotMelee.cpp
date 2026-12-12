@@ -3441,6 +3441,25 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			}
 		}
 
+		// RC yield (user): while the hold is still filling and a stampable
+		// real record exists with contact forecast inside the horizon, do
+		// not spend the swing on the ordinary fallback - it releases the
+		// window unstamped and whiffs at the horizon edge (telemetry:
+		// MELEE_HOLD_STAMP never fired in engagement attempts while
+		// pred presses at 200-300hu gaps spent first). Holding is clean
+		// (no cooldown); the stamp fires once held >= lead.
+		bool bRCYield = false;
+		if (MeleeTiming::SwingBufferAllowed() && F::PacketBuffer.MeleeHoldActive()
+			&& tTarget.m_bBacktrack && tTarget.m_pRecord && I::ClientState
+			&& I::ClientState->chokedcommands < MeleeTiming::ResolveCommands(pWeapon))
+		{
+			const int iLeadY = MeleeTiming::ResolveCommands(pWeapon);
+			const int iDepthY = std::max(PacketTiming::MaxHeld() - 1, iLeadY);
+			int iContactY = -1;
+			if (MeleeContactInEngine(pLocal, pWeapon, tTarget.m_pEntity, iDepthY, &iContactY) && iContactY >= iLeadY)
+				bRCYield = true;
+		}
+
 		// Tiered fallback: the RC stamp already had first refusal this tick
 		// (its block returns on a successful stamp). If it did not fire -
 		// window still filling, buffer gate refused (incl. the backdated
@@ -3452,7 +3471,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		// present-tick aimbot press. RC worst case is exactly that
 		// fallback, never a suppressed swing.
 		if (Vars::Aimbot::General::AutoShoot.Value && bTrickstabAttackAllowed && bKnifeStabLegal && !bKnifeHold
-			&& pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack
+			&& pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack && !bRCYield
 			&& (!F::PacketBuffer.MeleeHoldActive() || !bCanBuffer || bStampWindowRan
 				|| !I::ClientState || I::ClientState->chokedcommands < MeleeTiming::ResolveCommands(pWeapon))
 			&& (Vars::Aimbot::General::AimType.Value != Vars::Aimbot::General::AimTypeEnum::LegitForBots
