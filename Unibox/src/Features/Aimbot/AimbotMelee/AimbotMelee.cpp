@@ -1942,7 +1942,10 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 					{
 						const float flAhead = flSimTime - pRec->m_flSimTime;
 						if (flAhead > 0.f)
-							vFeetR = pRec->m_vOrigin + pRec->m_vVelocity * flAhead;
+							// Live velocity, not the record's: foes accelerate out of
+							// path-end turns during the execution window, and the
+							// record-era velocity understates the planted pose.
+							vFeetR = pRec->m_vOrigin + pTarget->m_vecVelocity() * flAhead;
 					}
 					const Vec3 vMinR = pRec ? pRec->m_vMins : pTarget->m_vecMins();
 					const Vec3 vMaxR = pRec ? pRec->m_vMaxs : pTarget->m_vecMaxs();
