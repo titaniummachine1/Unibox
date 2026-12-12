@@ -3308,6 +3308,11 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				// windup before the swing connects and the window only churns.
 				if (const int iEarliest = MeleeEarliestContact(pLocal, pWeapon, tTarget.m_pEntity, iDepth); iEarliest < iLead)
 					continue;
+				// Forecast contact inside the lead means the fill can never
+				// complete a windup before contact (contact only shrinks):
+				// opening would churn choke for an unstamped release.
+				if (iContact < iLead)
+					continue;
 				// Contact forecast inside the horizon: tell Ticks to stop
 				// recharge-choking so the stream is clean for PrimeMeleeHold
 				// (and so charge tracking sees a stable choke count).
@@ -3868,7 +3873,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 	{
 		if (++m_iTruthAge > 250)
 			m_iTruthTick = -1;
-		else if (g_CombatTelemetry.IsCapturing() && I::GlobalVars->tickcount >= m_iTruthTick + MeleeTiming::ResolveCommands(pWeapon))
+		else if (I::GlobalVars->tickcount >= m_iTruthTick + MeleeTiming::ResolveCommands(pWeapon) + 6) // ungated like DECIDE; +6 lets the smack-tick record arrive over the network
 		{
 			if (auto pE = reinterpret_cast<CBaseEntity*>(I::ClientEntityList->GetClientEntity(m_iTruthEnt)))
 			{
@@ -3885,7 +3890,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 						if (!pBest || std::abs(pR->m_nTick - iWantTick) < std::abs(pBest->m_nTick - iWantTick))
 							pBest = pR;
 					}
-					if (pBest && std::abs(pBest->m_nTick - iWantTick) <= 2)
+					if (pBest && std::abs(pBest->m_nTick - iWantTick) <= 6)
 					{
 						g_CombatTelemetry.LogEvent("MELEE_TRUTH", std::format(
 							"{{\"ent\":{},\"pred\":{},\"pressTick\":{},\"recTick\":{},\"posed\":[{:.2f},{:.2f},{:.2f}],\"actual\":[{:.2f},{:.2f},{:.2f}],\"err\":{:.2f},\"gapNow\":{:.1f}}}",
