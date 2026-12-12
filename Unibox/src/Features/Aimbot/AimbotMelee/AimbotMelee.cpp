@@ -433,14 +433,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	m_bShouldSwing = m_iDoubletapTicks <= m_iSwingTicks || Vars::Doubletap::AntiWarp.Value && pLocal->m_hGroundEntity();
 	m_bSimulatedLocal = false;
 
-	// Forecast freshness (ent15 warp): the forecast packets ARE the execution
-	// plan (packet-verbatim), so a press must never execute a stale plan.
-	// The old first clause skipped the forecast when swing-prediction was
-	// off and dtTicks==0 (warp-owned ticks) - press then replayed packets
-	// from 3 ticks earlier, a systematic ~34hu start offset at charge speed.
-	// Forecast now runs whenever a press is possible this tick; mid-swing
-	// (smackTime>0) still only tracks for charge-reach.
-	if (!G::CanPrimaryAttack || (pWeapon->m_flSmackTime() > 0.f && !bChargeTrackingSwing))
+	if ((!Vars::Aimbot::Melee::SwingPrediction.Value || !m_iSimulatedTicks) && !m_iDoubletapTicks || !G::CanPrimaryAttack || (pWeapon->m_flSmackTime() > 0.f && !bChargeTrackingSwing))
 	{
 		m_iSimulatedTicks = m_iSwingTicks = 0;
 		m_bWillArmDT = false; // no fresh press this tick: stale arm truth must not validate
