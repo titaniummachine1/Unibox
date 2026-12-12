@@ -4247,11 +4247,13 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			pT->m_vecOrigin() = m_vTruthPosed;
 			pT->SetAbsOrigin(m_vTruthPosed);
 			g_CombatTelemetry.LogEventNow("MELEE_SMACK_TRUTH", std::format(
-				"{{\"ent\":{},\"pred\":{},\"cond\":{},\"liveHit\":{},\"liveFrac\":{:.3f},\"liveDist\":{:.1f},\"fcHit\":{},\"fcFrac\":{:.3f},\"fcDist\":{:.1f},\"eyeErr\":{:.1f},\"idx\":{},\"pk\":{},\"brk\":\"{}\"}}",
+				"{{\"ent\":{},\"pred\":{},\"cond\":{},\"liveHit\":{},\"liveFrac\":{:.3f},\"liveDist\":{:.1f},\"fcHit\":{},\"fcFrac\":{:.3f},\"fcDist\":{:.1f},\"eyeErr\":{:.1f},\"idx\":{},\"pk\":{},\"brk\":\"{}\",\"ctc\":{},\"plant\":{},\"hp\":{},\"dt\":{}}}",
 				m_iTruthEnt, m_iTruthPred, m_iTruthCond,
 				trL.m_pEnt == pT ? 1 : 0, trL.fraction, trL.startpos.DistTo(trL.endpos),
 				trF.m_pEnt == pT ? 1 : 0, trF.fraction, trF.startpos.DistTo(trF.endpos),
-				m_vTruthForecastEye.DistTo(pLocal->GetShootPos()), m_iPressReplayIdx, int(m_vPressPlanPackets.size()), szBracket));
+				m_vTruthForecastEye.DistTo(pLocal->GetShootPos()), m_iPressReplayIdx, int(m_vPressPlanPackets.size()), szBracket,
+				pCmd->tick_count, m_iMeleePlantRecordTick, pT->IsPlayer() ? pT->As<CTFPlayer>()->m_iHealth() : -1,
+				F::Ticks.m_bDoubletap ? 1 : 0));
 			pT->m_vecOrigin() = vROrg;
 			pT->SetAbsOrigin(vRAbs);
 			pT->m_vecMins() = vRMin;
