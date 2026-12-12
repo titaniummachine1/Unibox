@@ -2544,6 +2544,7 @@ namespace
 		std::vector<LadderEnemy_t> vSnap;
 		const char* sSrc = "?";
 		int iEnt = -1;
+		int iCritsAtEdge = 0; // CritHack banked crits at edge (crit assertion)
 	};
 	std::vector<LadderEnemy_t> g_vLadderPrev;
 	std::vector<LadderSwing_t> g_vLadderSwings;
@@ -2637,6 +2638,7 @@ namespace
 
 		// Enemy tracking: alive -> dead transitions are the kills.
 		const auto vCur = LadderSnapshotEnemies(pLocal);
+		const int iKillsBeforeTick = g_iLadderKills;
 		if (g_bLadderSeeded && !g_vLadderPrev.empty() && !bSettling)
 		{
 			for (const auto& tPrev : g_vLadderPrev)
@@ -2661,6 +2663,11 @@ namespace
 				if (!bFound)
 					++g_iLadderKills; // ent vanished from the snapshot while alive: died
 			}
+		}
+		if (g_iLadderKills > iKillsBeforeTick)
+		{
+			g_flTestReturnAt = flNow + 0.01f;
+			g_iTestReturnTries = 0;
 		}
 		const auto vPrevSnap = g_vLadderPrev;
 		g_vLadderPrev = vCur;
@@ -2700,6 +2707,7 @@ namespace
 			// dead and make the killing swing unresolvable (false miss).
 			tSwing.vSnap = vPrevSnap.empty() ? vCur : vPrevSnap;
 			tSwing.sSrc = (bSmack && !g_bLadderPrevSmack) ? "smack" : ((bDT && !g_bLadderPrevDT) ? "dt" : "warp");
+			tSwing.iCritsAtEdge = F::CritHack.m_iAvailableCrits;
 			// Target-only credit: warp windows use the planner's ent.
 			tSwing.iEnt = (tSwing.sSrc == "warp") ? F::AimbotMelee.GetWarpEnt() : -1;
 			if (tSwing.iEnt <= 0)
@@ -2711,8 +2719,11 @@ namespace
 		g_bLadderPrevDT = bDT;
 		g_bLadderPrevWarp = bWarp;
 
-		// Resolve swing windows: any enemy HP drop or death = the swing
-		// landed; the deadline passing with neither = a miss = failure.
+		// Resolve swing windows: targeted enemy HP drop or death = the swing
+		// landed. Formal ladder scoring: damage suffices (kill counts
+		// toward the 12 but does not change swing scoring; legacy
+		// AutoTrickstab attempts require the kill itself). Deadline with
+		// neither = first-shot miss = failure (zero corrections).
 		for (size_t i = 0; i < g_vLadderSwings.size();)
 		{
 			const auto& tSwing = g_vLadderSwings[i];
@@ -2729,6 +2740,16 @@ namespace
 				{
 					if (tCur.iEnt == tSnap.iEnt && (!tCur.bAlive || tCur.iHP < tSnap.iHP))
 					{
+						// Crit assertion: crits banked at the edge + AlwaysMeleeCrit
+						// means a survived hit MUST be crit damage (melee base 65
+						// -> crit 195; a <130 drop is a non-crit = CritHack broke).
+						if (tCur.bAlive && tSwing.iCritsAtEdge > 1
+							&& tSnap.iHP - tCur.iHP < 130)
+						{
+							TrickstabTestLadderFinish(pLocal, false,
+								"non-crit hit with crits banked (CritHack undefined behavior)");
+							return;
+						}
 						bHit = true;
 						break;
 					}
@@ -2738,6 +2759,11 @@ namespace
 			}
 			if (bHit)
 			{
+				// Immediate re-spot on damage/kill: every engagement restarts
+				// from identical geometry (teleport block fires next tick
+				// once no warp owns the sequence).
+				g_flTestReturnAt = flNow + 0.01f;
+				g_iTestReturnTries = 0;
 				g_vLadderSwings.erase(g_vLadderSwings.begin() + i);
 				continue;
 			}
