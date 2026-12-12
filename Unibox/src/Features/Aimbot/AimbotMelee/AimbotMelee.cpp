@@ -851,7 +851,8 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	// smack resolves on the first NATURAL cmd after the burst at the resolve-
 	// time pose - telemetry: burst ctc frozen 12 cmds (ent8), resolving cmd
 	// natural -> every pred0 DT press whiffed, every pred1 press hit.
-	const bool bTickPlanted = bStampContext || F::Ticks.m_bDoubletap;
+	const bool bTickPlanted = bStampContext || F::Ticks.m_bDoubletap
+		|| (m_bWillArmDT && F::Ticks.m_iShiftedTicks >= MeleeTiming::ResolveCommands(pWeapon) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp()) + 1); // full-spend burst: resolving cmd frozen at press tick
 	Vec3 vSwingMins = { -flHull, -flHull, -flHull };
 	Vec3 vSwingMaxs = { flHull, flHull, flHull };
 	auto& vSimRecords = m_mRecordMap[tTarget.m_pEntity->entindex()];
@@ -3847,7 +3848,14 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				&& !F::Ticks.m_bWarp && !F::AutoRocketJump.IsRunning())
 			{
 				F::Ticks.m_bDoubletap = true;
-				F::Ticks.m_iShiftedGoal = std::min(F::Ticks.m_iShiftedGoal, std::max(iBank - std::max(m_iSwingTicks, 1), 0));
+				// Spend enough ticks to cover the resolve offset (user: too little DT
+				// was spent - reserve swingTicks put the resolving cmd one past
+				// the burst at a natural tick, breaking pose alignment). When the
+				// bank covers resolve+lerp+1, spend it ALL: burst cmds freeze
+				// tick_count at the press tick, resolving cmd inside the burst,
+				// server poses the foe exactly at the traced record.
+				const int iResolveFull = MeleeTiming::ResolveCommands(pWeapon) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp()) + 1;
+				F::Ticks.m_iShiftedGoal = std::min(F::Ticks.m_iShiftedGoal, iBank >= iResolveFull ? 0 : std::max(iBank - std::max(m_iSwingTicks, 1), 0));
 			}
 		}
 
