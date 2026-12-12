@@ -2377,6 +2377,7 @@ namespace
 	constexpr int DT_TEST_ATTEMPTS = 12;			// melee doubletap + antiwarp instant hits
 	constexpr float TRICKSTAB_TEST_POS[3] = { -9.851298f, 2196.169434f, -329.945496f };
 	constexpr float TRICKSTAB_TEST_ANG[3] = { 6.133539f, 89.509827f, 0.f };
+	constexpr float TRICKSTAB_TEST_POS10[3] = { 320.148702f, 2196.169434f, -329.945496f }; // angle phase: +330x off-lane
 
 	int g_iTestStage = 0;			// 0 idle, 1 map requested, 2 running, 3 done
 	int g_iTestAttempts = 0;
@@ -2410,14 +2411,16 @@ namespace
 	{
 		// One command string: two separate calls would trip the rate limit and
 		// the setpos would never be sent.
+		const float* pPos = (g_iTestPhase == 10) ? TRICKSTAB_TEST_POS10 : TRICKSTAB_TEST_POS;
 		return TrickstabTestCommand(std::format("sv_cheats 1; setpos {:.6f} {:.6f} {:.6f}; setang {:.6f} {:.6f} {:.6f}",
-			TRICKSTAB_TEST_POS[0], TRICKSTAB_TEST_POS[1], TRICKSTAB_TEST_POS[2],
+			pPos[0], pPos[1], pPos[2],
 			TRICKSTAB_TEST_ANG[0], TRICKSTAB_TEST_ANG[1], TRICKSTAB_TEST_ANG[2]).c_str(), pLocal);
 	}
 
 	bool TrickstabTestAtSpot(CTFPlayer* pLocal)
 	{
-		const Vec3 vPos = { TRICKSTAB_TEST_POS[0], TRICKSTAB_TEST_POS[1], TRICKSTAB_TEST_POS[2] };
+		const float* pPos = (g_iTestPhase == 10) ? TRICKSTAB_TEST_POS10 : TRICKSTAB_TEST_POS;
+		const Vec3 vPos = { pPos[0], pPos[1], pPos[2] };
 		// Check z too: a charge can carry us off/below the platform while x/y stay near the spot,
 		// leaving the bots vertically out of reach. A 2D-only check would call that "at the spot".
 		const Vec3 vDiff = pLocal->m_vecOrigin() - vPos;
@@ -2562,6 +2565,7 @@ namespace
 		case 7: return "rcdt";
 		case 8: return "warp";
 		case 9: return "charge";
+		case 10: return "charge-angle";
 		default: return "ladder";
 		}
 	}
@@ -2768,6 +2772,18 @@ namespace
 		// Drive: rotate onto the closest enemy and walk (warp phases) or
 		// hug at 40 hu (all other phases). Movement only, on the current
 		// view; the view yaw rotates to the target as requested.
+		// Angle phase: hold still off-lane (bots walk the lane straight past
+		// us); silent planner yaw does the aiming, charge commits must
+		// steer across the lane under the server yaw cap.
+		if (g_iTestPhase == 10)
+		{
+			// Re-spot between kills: a charge carries us across the lane, so
+			// each engagement must restart from the same off-lane geometry.
+			if (!TrickstabTestAtSpot(pLocal))
+				TrickstabTestTeleport(pLocal);
+			SetCommandMovementOnly(pCmd, { 0.f, 0.f });
+			return;
+		}
 		auto pBest = LadderNearestEnemy(pLocal, 4096.f);
 		if (!pBest)
 		{
@@ -2860,6 +2876,18 @@ namespace
 				Vars::Aimbot::Melee::AutoWarp.Value = true;
 				break;
 			case 9: // + ChargeReach, Early/Late alternated per kill
+				Vars::Aimbot::Melee::SwingPrediction.Value = true;
+				Vars::Aimbot::Melee::ReverseCausality.Value = true;
+				Vars::Fakelag::FakeLagBuffer.Value = true;
+				Vars::Doubletap::Doubletap.Value = true;
+				Vars::Doubletap::Warp.Value = true;
+				Vars::Aimbot::Melee::AutoWarp.Value = true;
+				Vars::Aimbot::Melee::ChargeReach.Value = true;
+				Vars::Aimbot::Melee::ChargeTiming.Value = (g_iLadderKills % 2 == 0)
+					? Vars::Aimbot::Melee::ChargeTimingEnum::Early
+					: Vars::Aimbot::Melee::ChargeTimingEnum::Late;
+				break;
+			case 10: // charge at an angle: same tiers as 9, rig holds still off-lane
 				Vars::Aimbot::Melee::SwingPrediction.Value = true;
 				Vars::Aimbot::Melee::ReverseCausality.Value = true;
 				Vars::Fakelag::FakeLagBuffer.Value = true;
@@ -3089,6 +3117,8 @@ void CAutoTrickstab::RunUnitTest(CTFPlayer* pLocal, CUserCmd* pCmd)
 				g_iTestPhase = 8;
 			else if (sMode == "ladd-charge")
 				g_iTestPhase = 9;
+			else if (sMode == "ladd-charge-angle")
+				g_iTestPhase = 10;
 		}
 	}
 
