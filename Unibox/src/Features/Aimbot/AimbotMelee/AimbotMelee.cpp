@@ -1038,7 +1038,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			// aimbot, AutoWarp (SolveWarpAim) and charge reach. Target is already
 			// posed to the record above; the helper poses/restores the local player.
 			const bool bPredRec = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f;
-			const float flTraceRange = bPredRec ? flRange * 0.60f : (bTickPlanted ? flRange : flRange * 0.70f);
+			const float flTraceRange = bPredRec ? flRange * 0.50f : (bTickPlanted ? flRange : flRange * 0.70f);
 			bReturn = MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange, false);
 
 			if (bReturn && bBackstab)
@@ -1080,7 +1080,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			Aim(G::CurrentUserCmd->viewangles, vAngle, tTarget.m_vAngleTo);
 
 			const bool bPredRec2 = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f;
-				const float flTraceRange2 = bPredRec2 ? flRange * 0.60f : (bTickPlanted ? flRange : flRange * 0.70f);
+				const float flTraceRange2 = bPredRec2 ? flRange * 0.50f : (bTickPlanted ? flRange : flRange * 0.70f);
 			if (MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange2, false))
 				return 2;
 		}
@@ -1443,7 +1443,7 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 						if (!pBest || std::abs(pR->m_nTick - iWantTick) < std::abs(pBest->m_nTick - iWantTick))
 							pBest = pR;
 					}
-					if (pBest && (std::abs(pBest->m_nTick - iWantTick) <= 12 || m_iTruthAge >= 60)) // fallback: emit with nearest record + recDiff instead of dying silent at unload
+					if (pBest && (std::abs(pBest->m_nTick - iWantTick) <= 12 || m_iTruthAge >= 30)) // fallback: emit with nearest record + recDiff instead of dying silent at unload
 					{
 						const Vec3 vEyeT = pLocal->GetShootPos();
 						const Vec3 vClosestT = vEyeT.Clamp(pE->m_vecOrigin() + pE->m_vecMins(), pE->m_vecOrigin() + pE->m_vecMaxs());
@@ -3767,6 +3767,15 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			const float flTravel = std::max(flGapNow - m_flRange, 0.f);
 			const float flBendErr = flTravel * sinf(Math::Deg2Rad(flDeltaYaw));
 			if (flBendErr > m_flRange * 0.4f)
+				bClosureHold = true;
+		}
+
+		// Freshness gate (pred presses): extrapolation is only as good as the
+		// newest velocity estimate. Records older than ~6 ticks mean the bot
+		// may already have turned/stopped unseen - hold clean.
+		if (iHitPredicted && !bClosureHold)
+		{
+			if (auto pLatest = F::Backtrack.GetLatestRecord(tTarget.m_pEntity); pLatest && TIME_TO_TICKS(I::GlobalVars->curtime - pLatest->m_flSimTime) > 6)
 				bClosureHold = true;
 		}
 
