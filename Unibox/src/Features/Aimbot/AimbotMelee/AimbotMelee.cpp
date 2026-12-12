@@ -3562,12 +3562,14 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				// Save-point rule (user): the buffer is a temporal save point -
 				// open the window as soon as a hit inside ONE windup (13 next
 				// ticks + this one) is physically possible under the optimistic
-				// flat-out assumption. Rolling early banks the choked ticks the
-				// stamp needs to rewrite the attack bit a full windup back.
-				// Contact arriving before held>=lead simply refuses the stamp
-				// that tick (ordinary press fallback) - opening early is never
-				// wrong, opening late is unstampable.
-				if (const int iEarliest = MeleeEarliestContact(pLocal, pWeapon, tTarget.m_pEntity, iDepth); iEarliest < 0 || iEarliest > iLead)
+				// flat-out assumption, timed so the fill completes by the press
+				// slot (contact - lead): open when earliest <= 2*lead - 1 (one
+				// tick earlier than the fill deadline). Opening later than
+				// that is unstampable forever; contact already inside the lead
+				// means the press slot has passed - the ordinary press owns it.
+				if (const int iEarliest = MeleeEarliestContact(pLocal, pWeapon, tTarget.m_pEntity, iDepth); iEarliest < 0 || iEarliest > 2 * iLead - 1)
+					continue;
+				if (iContact < iLead - 1)
 					continue;
 				// Contact forecast inside the horizon: tell Ticks to stop
 				// recharge-choking so the stream is clean for PrimeMeleeHold
