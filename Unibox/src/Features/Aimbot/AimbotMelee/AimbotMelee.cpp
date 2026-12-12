@@ -1586,6 +1586,22 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
                 iHitFail++;
                 return false;
             }
+            // Dual-pose commit gate: the forecast pose connecting is not enough
+            // — the live-extrapolated pose (live origin + velocity * lead) must
+            // connect from the same arrival eye too. Refusing HERE is a clean
+            // abort: zero warp ticks spent, no cooldown started (an abort after
+            // execution spent the warp already and is not clean by definition).
+            {
+                const float flLeadLive = TICKS_TO_TIME(iCandidateLen) + flPingSec;
+                const Vec3 vFeetLive = pTarget->m_vecOrigin() + pTarget->m_vecVelocity() * flLeadLive;
+                Vec3 vAimLive;
+                if (!WarpHitAt(vEye, pTarget, vFeetLive, vTMin, vTMax, flUseRange,
+                    vSwingMins, vSwingMaxs, pLocal, nullptr, &vAimLive))
+                {
+                    iHitFail++;
+                    return false;
+                }
+            }
             tCand.m_vAngleTo = vVerifyAim;
 
             bFound = true;
@@ -1938,8 +1954,10 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 							bReAimed = true;
 						}
 					}
-					else
-						bPressVerified = false;
+					// No abort here: the warp ticks are already spent, so a withheld
+					// press would not be a clean abort (clean = refused at commit,
+					// see the planner dual-pose gate). Press with the best aim we
+					// have; the swing either way is already paid for.
 					g_CombatTelemetry.LogEventNow("AUTOWARP_REVERIFY", std::format(
 						"ent:{} step:{} hit:{} reaim:{} bt:{} rec:{} feet:[{:.1f},{:.1f},{:.1f}]",
 						m_iWarpEnt, m_iWarpStep, bHitNow ? 1 : 0, bReAimed ? 1 : 0, bBacktrack ? 1 : 0,

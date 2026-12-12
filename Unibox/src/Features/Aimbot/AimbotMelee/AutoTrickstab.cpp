@@ -2663,10 +2663,11 @@ namespace
 		const bool bSmack = pWep && pWep->m_flSmackTime() >= 0.f;
 		const bool bDT = F::Ticks.m_bDoubletap;
 		const bool bWarp = F::AimbotMelee.IsWarpActive();
-		// Window on ACTUAL presses only (smack edge / DT latch): a warp commit
-		// whose press was aborted by execution-time re-verify never swung, and
-		// no-swing is not a miss. Warp-active alone must not open a window.
-		if ((bSmack && !g_bLadderPrevSmack) || (bDT && !g_bLadderPrevDT))
+		// Window on commit/press edges. Clean-abort definition: no resources
+		// wasted = no warp ticks spent and no cooldown started. A warp commit
+		// spends warp ticks from its first tick, so commit start opens the
+		// window; planner-refused plans (clean aborts) never reach here.
+		if ((bSmack && !g_bLadderPrevSmack) || (bDT && !g_bLadderPrevDT) || (bWarp && !g_bLadderPrevWarp))
 		{
 			LadderSwing_t tSwing;
 			tSwing.flDeadline = flNow + 1.5f;
