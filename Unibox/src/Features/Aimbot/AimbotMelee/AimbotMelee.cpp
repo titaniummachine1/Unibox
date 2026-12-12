@@ -912,7 +912,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			// player: 100% fidelity melee hit check, shared by the general melee
 			// aimbot, AutoWarp (SolveWarpAim) and charge reach. Target is already
 			// posed to the record above; the helper poses/restores the local player.
-			const float flTraceRange = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f ? flRange * 0.85f : flRange;
+			const float flTraceRange = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f ? flRange * 0.70f : flRange;
 			bReturn = MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange, false);
 
 			if (bReturn && bBackstab)
@@ -953,7 +953,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			auto vAngle = Math::CalcAngle(m_vEyePos, tTarget.m_vPos);
 			Aim(G::CurrentUserCmd->viewangles, vAngle, tTarget.m_vAngleTo);
 
-			const float flTraceRange2 = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f ? flRange * 0.85f : flRange;
+			const float flTraceRange2 = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f ? flRange * 0.70f : flRange;
 			if (MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange2, false))
 				return 2;
 		}

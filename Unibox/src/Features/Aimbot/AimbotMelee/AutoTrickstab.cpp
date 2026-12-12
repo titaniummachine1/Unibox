@@ -2847,8 +2847,7 @@ namespace
 		// geometry guarantees primer prep time; random teleports break it randomly.
 		if (!bSettling && !g_bLadderEngageFallback && g_iTestPhase != 6 && g_iTestPhase != 7)
 		{
-			if (!g_bLadderEngageInit && TrickstabTestCommand("tf_maxspeed 230", pLocal))
-				g_bLadderEngageInit = true;
+			g_bLadderEngageInit = true; // (no global speed convar: it would cap the player too; measured-speed fallback below gates instead)
 			CTFPlayer* pEngage = nullptr;
 			if (g_iLadderEngageEnt > 0)
 			{
@@ -2893,7 +2892,7 @@ namespace
 								? atan2f(pCand->m_vecVelocity().y, pCand->m_vecVelocity().x)
 								: Math::Deg2Rad(H::Entities.GetEyeAngles(iCandEnt).y);
 							const float flRad = flHeadRad + Math::Deg2Rad(flBaseAng + static_cast<float>(iTry) * 45.f);
-							Vec3 vDest = { vBot.x + cosf(flRad) * (flReach + 250.f), vBot.y + sinf(flRad) * (flReach + 250.f), vBot.z + 2.f };
+							Vec3 vDest = { vBot.x + cosf(flRad) * (flReach + 150.f), vBot.y + sinf(flRad) * (flReach + 150.f), vBot.z + 2.f };
 							CTraceFilterWorldAndPropsOnly tFl(pLocal);
 							CGameTrace tGround = {};
 							SDK::Trace(vDest + Vec3{ 0.f, 0.f, 128.f }, vDest - Vec3{ 0.f, 0.f, 512.f }, MASK_PLAYERSOLID, &tFl, &tGround);
