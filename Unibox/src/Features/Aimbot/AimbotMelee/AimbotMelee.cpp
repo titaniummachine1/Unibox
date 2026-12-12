@@ -418,6 +418,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	if ((!Vars::Aimbot::Melee::SwingPrediction.Value || !m_iSimulatedTicks) && !m_iDoubletapTicks || !G::CanPrimaryAttack || (pWeapon->m_flSmackTime() > 0.f && !bChargeTrackingSwing))
 	{
 		m_iSimulatedTicks = m_iSwingTicks = 0;
+		m_bWillArmDT = false; // no fresh press this tick: stale arm truth must not validate
 		return;
 	}
 
@@ -443,7 +444,11 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	// legally initiate + no warp/rocketjump). Forecasts key off the ACTUAL
 	// execution path, never potential: unshifted presses cancel charge at
 	// tick 0 and take margins; only armable presses forecast the burst.
-	m_bWillArmDT = m_iDoubletapTicks > 0 && Vars::Doubletap::Doubletap.Value
+	// Mirror on RAW bank (press site arms on m_iShiftedTicks>0): capped
+	// potential (m_iDoubletapTicks) zeroed this while DT still armed,
+	// validating vs sim+14 while the server posed press+4 (ent10 B).
+	m_bWillArmDT = F::Ticks.m_iShiftedTicks > 0 && pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack
+		&& Vars::Doubletap::Doubletap.Value
 		&& !IsChargeBusy() && !F::Ticks.m_bDoubletap && !F::Ticks.m_bWarp && !F::AutoRocketJump.IsRunning()
 		&& !(Vars::Aimbot::Melee::ChargeReach.Value && pLocal->m_iClass() == TF_CLASS_DEMOMAN
 			&& pLocal->m_flChargeMeter() >= 100.f && pLocal->m_bShieldEquipped()
@@ -3885,6 +3890,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_iTruthAge = 0;
 			m_iTruthPred = iHitPredicted;
 			m_vTruthPosed = tTarget.m_pRecord ? tTarget.m_pRecord->m_vOrigin : tTarget.m_pEntity->m_vecOrigin();
+			m_vTruthAim = tTarget.m_vAngleTo;
 			m_vTruthForecastEye = m_vEyePos;
 			m_vTruthPressEye = pLocal->GetShootPos();
 			m_iTruthCond = pLocal->InCond(TF_COND_SHIELD_CHARGE) ? 1 : 0;
@@ -3973,7 +3979,11 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		}
 		DrawVisuals(pLocal, pWeapon, pCmd, tTarget, m_mPaths);
 
-		Aim(pCmd, tTarget.m_vAngleTo);
+		// Press-captured aim owns the smack cmd: windup ticks re-evaluate
+		// targets from lagging live state and must not overwrite the
+		// validated aim. Warp commits keep their live re-aim path.
+		Vec3 vSwingAim = (m_iTruthTick >= 0 && !m_bWarpCommitting) ? m_vTruthAim : tTarget.m_vAngleTo;
+		Aim(pCmd, vSwingAim);
 		// The server resolves the swing on ONE command: the one where curtime passes
 		// m_flSmackTime (RemainingTicks == 0). Only that command's viewangles decide the
 		// hit, so the forced silent angle is written there and nowhere else. Writing it
@@ -3987,7 +3997,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			// FixMovement re-expresses the SAME world-space wish direction in the rotated
 			// frame, so the aim turns the command and never drags the player's feet.
 			const Vec3 vCmdAngles = pCmd->viewangles;
-			pCmd->viewangles = tTarget.m_vAngleTo;
+			pCmd->viewangles = vSwingAim;
 			SDK::FixMovement(pCmd, vCmdAngles, pCmd->viewangles);
 			G::PSilentAngles = true;
 		}
@@ -4136,8 +4146,16 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			pT->SetAbsOrigin(m_vTruthPosed);
 			const bool bClr = pLocal->InCond(TF_COND_SHIELD_CHARGE) && SwingCancelsShieldCharge(pLocal);
 			CGameTrace trL{}, trF{};
-			MeleeGameSwingTraceRaw(pWeapon, pLocal, pLocal->GetShootPos(), pCmd->viewangles, trL, bClr);
-			MeleeGameSwingTraceRaw(pWeapon, pLocal, m_vTruthForecastEye, pCmd->viewangles, trF, bClr);
+			// Wire angles = the packet this cmd will send (Finalize runs
+			// after Run; pCmd here still carries pre-Finalize aim writes).
+			Vec3 vWireAng = pCmd->viewangles;
+			if (size_t(m_iPressReplayIdx) < m_vPressPlanPackets.size())
+			{
+				const auto& tPk = m_vPressPlanPackets[size_t(m_iPressReplayIdx)];
+				vWireAng = { tPk.m_flPitch, tPk.m_flYaw, 0.f };
+			}
+			MeleeGameSwingTraceRaw(pWeapon, pLocal, pLocal->GetShootPos(), vWireAng, trL, bClr);
+			MeleeGameSwingTraceRaw(pWeapon, pLocal, m_vTruthForecastEye, vWireAng, trF, bClr);
 			g_CombatTelemetry.LogEventNow("MELEE_SMACK_TRUTH", std::format(
 				"{{\"ent\":{},\"pred\":{},\"cond\":{},\"liveHit\":{},\"liveFrac\":{:.3f},\"liveDist\":{:.1f},\"fcHit\":{},\"fcFrac\":{:.3f},\"fcDist\":{:.1f},\"eyeErr\":{:.1f},\"idx\":{},\"pk\":{}}}",
 				m_iTruthEnt, m_iTruthPred, m_iTruthCond,

@@ -109,6 +109,7 @@ public:
 	// MELEE_TRUTH: posed foe at ordinary press vs actual record at smack tick.
 	int m_iTruthEnt = 0, m_iTruthTick = -1, m_iTruthAge = 0, m_iTruthPred = 0;
 	Vec3 m_vTruthPosed = {};
+	Vec3 m_vTruthAim = {}; // solved aim captured at press (owns smack cmd)
 	Vec3 m_vTruthForecastEye = {}, m_vTruthPressEye = {};
 	Vec3 m_vTruthSmackEye = {};
 	int m_bTruthEyeCaptured = 0;
