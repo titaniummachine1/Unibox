@@ -2541,6 +2541,7 @@ namespace
 	bool g_bLadderWindowOpened = false;
 	bool g_bLadderEngageFallback = false;
 	bool g_bLadderEngageInit = false;
+	int g_iLadderEngageCount = 0; // deterministic angle-sweep index
 
 	struct LadderEnemy_t
 	{
@@ -2661,6 +2662,7 @@ namespace
 		{
 			g_bLadderSeeded = true;
 			g_uLadderRng ^= unsigned(I::GlobalVars->tickcount) * 2654435761u;
+			g_iLadderEngageCount = 0;
 			g_flLadderNextJump = flNow + 1.f + LadderRand01() * 4.f;
 		}
 
@@ -2877,7 +2879,15 @@ namespace
 						bool bPlaced = false;
 						for (int iTry = 0; iTry < 8 && !bPlaced; ++iTry)
 						{
-							const float flRad = Math::Deg2Rad(LadderRand01() * 360.f + static_cast<float>(iTry) * 45.f);
+							static const float flEngageAngles[] = { 0.f, 15.f, -15.f, 30.f, -30.f, 45.f, -45.f, 60.f, -60.f, 75.f, -75.f, 90.f, -90.f, 105.f, -105.f, 120.f, -120.f, 135.f, -135.f, 150.f, -150.f, 165.f, -165.f, 180.f };
+							// Deterministic difficulty sweep (user sequence): frontal
+							// collision first, growing left/right angles, direct
+							// chase from behind last (lowest closing probability).
+							const float flBaseAng = flEngageAngles[g_iLadderEngageCount % 24];
+							const float flHeadRad = pCand->m_vecVelocity().Length2D() > 1.f
+								? atan2f(pCand->m_vecVelocity().y, pCand->m_vecVelocity().x)
+								: Math::Deg2Rad(H::Entities.GetEyeAngles(iCandEnt).y);
+							const float flRad = flHeadRad + Math::Deg2Rad(flBaseAng + static_cast<float>(iTry) * 45.f);
 							Vec3 vDest = { vBot.x + cosf(flRad) * (flReach + 100.f), vBot.y + sinf(flRad) * (flReach + 100.f), vBot.z + 2.f };
 							CTraceFilterWorldAndPropsOnly tFl(pLocal);
 							CGameTrace tGround = {};
@@ -2893,6 +2903,7 @@ namespace
 							if (LadderTeleportTo(pLocal, vDest, flYaw))
 							{
 								g_iLadderEngageEnt = iCandEnt;
+								g_iLadderEngageCount++;
 								g_vLadderEngagePos = vDest;
 								g_flLadderEngageQueueAt = flNow;
 								g_flLadderEngageAt = 0.f;
