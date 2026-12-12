@@ -2531,6 +2531,16 @@ namespace
 	bool g_bLadderPrevWarp = false;
 	float g_flLadderNextJump = 0.f;
 	unsigned int g_uLadderRng = 0x9E3779B9u;
+	// Random-angle engagement (unit-test only, inside the ifdef block):
+	int g_iLadderSeeEnt = -1;
+	float g_flLadderSeeSince = 0.f;
+	int g_iLadderEngageEnt = -1;
+	Vec3 g_vLadderEngagePos = {};
+	float g_flLadderEngageAt = 0.f;
+	float g_flLadderEngageQueueAt = 0.f;
+	bool g_bLadderWindowOpened = false;
+	bool g_bLadderEngageFallback = false;
+	bool g_bLadderEngageInit = false;
 
 	struct LadderEnemy_t
 	{
@@ -2554,6 +2564,23 @@ namespace
 	{
 		g_uLadderRng = g_uLadderRng * 1664525u + 1013904223u;
 		return float((g_uLadderRng >> 8) & 0xFFFFFFu) / 16777216.f;
+	}
+
+	// Straight-line visibility: world/props trace eye -> target centre.
+	bool LadderVisible(CTFPlayer* pLocal, CTFPlayer* pTarget)
+	{
+		if (!pLocal || !pTarget)
+			return false;
+		CTraceFilterWorldAndPropsOnly tFilter(pLocal);
+		CGameTrace tTrace = {};
+		SDK::Trace(pLocal->GetShootPos(), pTarget->GetCenter(), MASK_SHOT, &tFilter, &tTrace);
+		return tTrace.fraction >= 0.99f;
+	}
+
+	bool LadderTeleportTo(CTFPlayer* pLocal, const Vec3& vPos, float flYaw)
+	{
+		return TrickstabTestCommand(std::format("sv_cheats 1; setpos {:.6f} {:.6f} {:.6f}; setang {:.6f} {:.6f} {:.6f}",
+			vPos.x, vPos.y, vPos.z, 0.f, flYaw, 0.f).c_str(), pLocal);
 	}
 
 	const char* LadderPhaseName()
@@ -2667,8 +2694,8 @@ namespace
 		}
 		if (g_iLadderKills > iKillsBeforeTick)
 		{
-			g_flTestReturnAt = flNow + 0.01f;
-			g_iTestReturnTries = 0;
+			g_iLadderEngageEnt = -1;
+			g_bLadderWindowOpened = false;
 		}
 		const auto vPrevSnap = g_vLadderPrev;
 		g_vLadderPrev = vCur;
@@ -2715,6 +2742,7 @@ namespace
 				if (auto pNear = LadderNearestEnemy(pLocal, 768.f))
 				tSwing.iEnt = pNear->entindex();
 			g_vLadderSwings.push_back(std::move(tSwing));
+			g_bLadderWindowOpened = true;
 		}
 		g_bLadderPrevSmack = bSmack;
 		g_bLadderPrevDT = bDT;
@@ -2760,11 +2788,10 @@ namespace
 			}
 			if (bHit)
 			{
-				// Immediate re-spot on damage/kill: every engagement restarts
-				// from identical geometry (teleport block fires next tick
-				// once no warp owns the sequence).
-				g_flTestReturnAt = flNow + 0.01f;
-				g_iTestReturnTries = 0;
+				// Hit (damage or kill): end this engagement; selection below
+				// starts a fresh random-angle one next tick.
+				g_iLadderEngageEnt = -1;
+				g_bLadderWindowOpened = false;
 				g_vLadderSwings.erase(g_vLadderSwings.begin() + i);
 				continue;
 			}
@@ -2809,7 +2836,113 @@ namespace
 			return;
 		}
 
-		// Drive: rotate onto the closest enemy and walk (warp phases) or
+				// Random-angle engagement (unit-test only): pick a bot with >=1 s
+		// continuous straight-line visibility, teleport to max-reach+100hu
+		// from it at a random angle, then seek normally. 10 s from arrival
+		// to open a swing window or the attempt fails. Bot faster than
+		// 250 hu/s cannot be chased meaningfully -> standard spot fallback.
+		if (!bSettling && !g_bLadderEngageFallback)
+		{
+			if (!g_bLadderEngageInit && TrickstabTestCommand("tf_maxspeed 230", pLocal))
+				g_bLadderEngageInit = true;
+			CTFPlayer* pEngage = nullptr;
+			if (g_iLadderEngageEnt > 0)
+			{
+				if (auto pE = I::ClientEntityList->GetClientEntity(g_iLadderEngageEnt); pE && !pE->IsDormant())
+					pEngage = pE->As<CTFPlayer>();
+				if (pEngage && !pEngage->IsAlive())
+				{
+					g_iLadderEngageEnt = -1;
+					g_bLadderWindowOpened = false;
+					pEngage = nullptr;
+				}
+			}
+			if (!pEngage)
+			{
+				auto pCand = LadderNearestEnemy(pLocal, 4096.f);
+				const int iCandEnt = pCand ? pCand->entindex() : -1;
+				const bool bVis = pCand && LadderVisible(pLocal, pCand);
+				if (bVis && iCandEnt == g_iLadderSeeEnt && flNow - g_flLadderSeeSince >= 1.0f)
+				{
+					if (pCand->m_vecVelocity().Length2D() > 250.f)
+					{
+						g_bLadderEngageFallback = true;
+						SDK::Output("trickstab_test", "Ladder engagement fallback: bot faster than 250hu/s, standard start position\n", INFO_COLOR, OUTPUT_CONSOLE | OUTPUT_MENU | OUTPUT_DEBUG);
+					}
+					else
+					{
+						auto pWepNow = H::Entities.GetWeapon();
+						const float flReach = pWepNow ? MeleeReach::Radius(pLocal, pWepNow) : 300.f;
+						const Vec3 vBot = pCand->m_vecOrigin();
+						bool bPlaced = false;
+						for (int iTry = 0; iTry < 8 && !bPlaced; ++iTry)
+						{
+							const float flRad = Math::Deg2Rad(LadderRand01() * 360.f + static_cast<float>(iTry) * 45.f);
+							Vec3 vDest = { vBot.x + cosf(flRad) * (flReach + 100.f), vBot.y + sinf(flRad) * (flReach + 100.f), vBot.z + 2.f };
+							CTraceFilterWorldAndPropsOnly tFl(pLocal);
+							CGameTrace tGround = {};
+							SDK::Trace(vDest + Vec3{ 0.f, 0.f, 128.f }, vDest - Vec3{ 0.f, 0.f, 512.f }, MASK_PLAYERSOLID, &tFl, &tGround);
+							if (tGround.fraction >= 1.f)
+								continue;
+							const float flYaw = Math::CalcAngle(vDest, vBot).y;
+							if (LadderTeleportTo(pLocal, vDest, flYaw))
+							{
+								g_iLadderEngageEnt = iCandEnt;
+								g_vLadderEngagePos = vDest;
+								g_flLadderEngageQueueAt = flNow;
+								g_flLadderEngageAt = 0.f;
+								g_bLadderWindowOpened = false;
+								bPlaced = true;
+							}
+						}
+						if (!bPlaced)
+							g_bLadderEngageFallback = true;
+					}
+				}
+				else if (!bVis || iCandEnt != g_iLadderSeeEnt)
+				{
+					g_iLadderSeeEnt = iCandEnt;
+					g_flLadderSeeSince = flNow;
+				}
+				if (!g_bLadderEngageFallback)
+				{
+					SetCommandMovementOnly(pCmd, { 0.f, 0.f });
+					return;
+				}
+			}
+			else
+			{
+				const bool bArrived = (pLocal->m_vecOrigin() - g_vLadderEngagePos).Length2D() < 24.f
+					&& fabsf(pLocal->m_vecOrigin().z - g_vLadderEngagePos.z) < 96.f;
+				if (!bArrived)
+				{
+					if (flNow - g_flLadderEngageQueueAt > 3.f)
+					{
+						g_bLadderEngageFallback = true;
+						g_iLadderEngageEnt = -1;
+					}
+					else
+					{
+						LadderTeleportTo(pLocal, g_vLadderEngagePos, Math::CalcAngle(pLocal->m_vecOrigin(), pEngage->m_vecOrigin()).y);
+						SetCommandMovementOnly(pCmd, { 0.f, 0.f });
+						return;
+					}
+				}
+				else
+				{
+					if (g_flLadderEngageAt <= 0.f)
+						g_flLadderEngageAt = flNow;
+					if (!g_bLadderWindowOpened && flNow - g_flLadderEngageAt > 10.f)
+					{
+						TrickstabTestLadderFinish(pLocal, false, "no attempt within 10s of engagement start");
+						return;
+					}
+					// Engaged and arrived: fall through to normal seek below.
+				}
+			}
+		}
+
+// Drive: rotate onto the closest enemy and walk (warp phases) or
 		// hug at 40 hu (all other phases). Movement only, on the current
 		// view; the view yaw rotates to the target as requested.
 		// Angle phase: hold still off-lane (bots walk the lane straight past
@@ -2819,7 +2952,7 @@ namespace
 		{
 			// Re-spot between kills: a charge carries us across the lane, so
 			// each engagement must restart from the same off-lane geometry.
-			if (!TrickstabTestAtSpot(pLocal))
+			if (g_iLadderEngageEnt <= 0 && !TrickstabTestAtSpot(pLocal))
 				TrickstabTestTeleport(pLocal);
 			SetCommandMovementOnly(pCmd, { 0.f, 0.f });
 			return;
