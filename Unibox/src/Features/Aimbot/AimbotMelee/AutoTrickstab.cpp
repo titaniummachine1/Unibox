@@ -601,11 +601,19 @@ bool MeleeEngineStep(CTFPlayer* pLocal, MoveStorage& tStorage, int iSequence, in
 	tMove.m_nOldButtons = mv.m_nOldButtons;
 	I::GameMovement->ProcessMovement(pLocal, &tMove);
 	I::Prediction->FinishMove(pLocal, &tCmd, &tMove);
-	if (auto pWpn = H::Entities.GetWeapon(); pWpn && pLocal->IsAlive() && pWpn->GetSlot() == SLOT_MELEE)
+	// Built-in weapon think on REPLAY steps only (real sent cmds): attack2
+	// initiates charge and attack cancels it inside game code, exactly as
+	// engine prediction does. Forecast/planner steps keep PASS-era manual
+	// posing (think there regressed plain 10-12/12 -> 6/12: smack/attack
+	// side effects mid-forecast).
+	if (iButtonsOverride >= 0)
 	{
-		pLocal->m_nButtons() = tCmd.buttons;
-		S::CBasePlayer_ItemPostFrame.Call<void>(pLocal);
-		pLocal->m_nButtons() = 0;
+		if (auto pWpn = H::Entities.GetWeapon(); pWpn && pLocal->IsAlive() && pWpn->GetSlot() == SLOT_MELEE)
+		{
+			pLocal->m_nButtons() = tCmd.buttons;
+			S::CBasePlayer_ItemPostFrame.Call<void>(pLocal);
+			pLocal->m_nButtons() = 0;
+		}
 	}
 	mv.m_nOldButtons = tMove.m_nOldButtons;
 	F::EnginePrediction.RestorePlayers();
