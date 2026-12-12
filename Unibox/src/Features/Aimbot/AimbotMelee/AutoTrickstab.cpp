@@ -13,6 +13,7 @@
 #include "../../Misc/Misc.h"
 #include "../../Backtrack/Backtrack.h"
 #include "../../CritHack/CritRefillSettings.h"
+#include "../../CritHack/CritHack.h"
 #include "../../AntiCheatCompatibility/AntiCheatCompatibility.h"
 #include "../../Createmove/CommandMovement.h"
 #include "MeleeSwingTrace.h"
