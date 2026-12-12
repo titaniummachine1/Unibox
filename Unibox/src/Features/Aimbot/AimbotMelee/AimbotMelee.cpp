@@ -3790,15 +3790,15 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		pCmd->buttons |= IN_ATTACK;
 		m_bAimbotSwing = true;
 		bPressedSwing = true;
-		// Press replay capture (user): record the world wishdir this press
-		// was forecast on; FinalizePlannedMovement replays it verbatim for
-		// the whole swing window (highest movement priority), so rig
-		// steering / user keys cannot rewrite the proven path mid-window.
+		// Packet-verbatim commit (user): the press adopts the exact cmd packet
+		// vector the forecast stepped. FinalizePlannedMovement writes those
+		// fields bit-identically, so rig steering / user keys cannot rewrite
+		// the proven path mid-window. Resolution tick carries the solved aim.
 		{
-			const float flYawR = Math::Deg2Rad(pCmd->viewangles.y);
-			const float flCR = cosf(flYawR), flSR = sinf(flYawR);
 			m_vPressPlanPackets = m_vForecastPackets;
-			m_iPressReplayIdx = 1; // packet 0 = press tick (executed by press block)
+			// Packet 0 IS this command: the forecast's first stepped tick is
+			// the tick being built and Finalize runs after the press below.
+			m_iPressReplayIdx = 0;
 			if (m_iForecastResolveIdx >= 0 && size_t(m_iForecastResolveIdx) < m_vPressPlanPackets.size())
 			{
 				// Resolving tick carries the solved aim (trace direction), all

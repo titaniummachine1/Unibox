@@ -93,19 +93,19 @@ public:
 	bool m_bFiringSolution = false;
 	float m_flPressRange = 0.f;
 	bool m_bAimbotSwing = false;
-	// Press replay (user): ordinary-press forecast inputs replayed verbatim
-	// through FinalizePlannedMovement for the whole swing window.
-	int m_iPressReplayTicks = 0;
-	Vec3 m_vPressReplayMove = {};
 	// Packet-verbatim execution (user): forecast GENERATES the cmd packets
 	// it steps with; execution sends those exact fields - no reconstruction.
 	struct PressPacket_t { float m_flFwd = 0.f, m_flSide = 0.f, m_flYaw = 0.f, m_flPitch = 0.f; int m_iButtons = 0; };
 	std::vector<PressPacket_t> m_vForecastPackets = {};
 	std::vector<PressPacket_t> m_vPressPlanPackets = {};
+	// Index into m_vPressPlanPackets consumed by FinalizePlannedMovement.
+	// Packet 0 IS the press tick (the forecast's first stepped tick is the
+	// tick being built), and Finalize runs after the press in the same
+	// command, so execution starts at 0 - starting at 1 shifts the whole
+	// replay one tick ahead of the simulation.
 	int m_iPressReplayIdx = 0;
 	int m_iForecastResolveIdx = -1;
 	Vec3 m_vForecastWishWorld = {}; // exact continuation wishdir the forecast stepped
-	float m_flPressReplayYaw = 0.f; // charge direction IS the yaw input: replay it too
 	// MELEE_TRUTH: posed foe at ordinary press vs actual record at smack tick.
 	int m_iTruthEnt = 0, m_iTruthTick = -1, m_iTruthAge = 0, m_iTruthPred = 0;
 	Vec3 m_vTruthPosed = {};
