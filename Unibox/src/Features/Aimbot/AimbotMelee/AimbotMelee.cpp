@@ -3265,15 +3265,6 @@ static bool MeleeContactInEngine(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBas
 		bool bOn;
 		~EngineGuard_t() { if (bOn) MeleeEngineEnd(p); }
 	};
-	// Input honesty (cont.): planning captures can carry charge velocity /
-	// forecast origins from planner steps (contact 17 at 382hu gaps needs
-	// ~1000hu/s closure - that velocity was phantom). Re-anchor origin,
-	// velocity, maxspeed and charge flag to the LIVE state the executed
-	// inputs start from; only move/yaw carry over from the capture.
-	tS.m_MoveData.m_vecAbsOrigin = pLocal->m_vecOrigin();
-	tS.m_MoveData.m_vecVelocity = pLocal->m_vecVelocity();
-	tS.m_MoveData.m_flMaxSpeed = tS.m_MoveData.m_flClientMaxSpeed = pLocal->CalculateMaxSpeed();
-	tS.m_bCharging = pLocal->InCond(TF_COND_SHIELD_CHARGE);
 	EngineGuard_t tGuard{ pLocal, MeleeEngineBegin(pLocal, iSequence) };
 	if (!tGuard.bOn)
 		return MeleeContactIn(pLocal, pWeapon, pTarget, iTicks, pContact);
@@ -3295,27 +3286,16 @@ static bool MeleeContactInEngine(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBas
 		}
 		if (k == iTicks)
 			break;
-		// Input honesty (user): step the inputs actually being sent (the
-		// planning state's move/yaw repeated verbatim), never a synthetic
-		// perfect-seek - the old snap-yaw 450-forward fiction fed the
-		// primer/yield (contact 9 at 293hu gaps, holds released by presses
-		// they were meant to protect). Charge only under the live cond,
-		// forced per tick exactly as the server ChargeMove sees it.
-		const bool bLiveCharge = pLocal->InCond(TF_COND_SHIELD_CHARGE);
-		const int iCondSave = bLiveCharge ? pLocal->m_nPlayerCond() : 0;
-		const int iBitsSave = bLiveCharge ? pLocal->_condition_bits() : 0;
-		if (bLiveCharge)
-		{
-			pLocal->m_nPlayerCond() |= (1 << TF_COND_SHIELD_CHARGE);
-			pLocal->_condition_bits() |= (1 << TF_COND_SHIELD_CHARGE);
-		}
-		const bool bOkStep = MeleeEngineStep(pLocal, tS, iSequence, k, false);
-		if (bLiveCharge)
-		{
-			pLocal->m_nPlayerCond() = iCondSave;
-			pLocal->_condition_bits() = iBitsSave;
-		}
-		if (!bOkStep)
+		Vec3 vTo = vClosestK - vEyeK;
+		vTo.z = 0.f;
+		const bool bMove = vTo.Length2D() >= 1.f;
+		const float flYaw = bMove ? Math::Rad2Deg(atan2f(vTo.y, vTo.x)) : tS.m_flViewYaw;
+		tS.m_flViewYaw = flYaw;
+		tS.m_MoveData.m_vecViewAngles = { 0.f, flYaw, 0.f };
+		tS.m_MoveData.m_flForwardMove = bMove ? 450.f : 0.f;
+		tS.m_MoveData.m_flSideMove = 0.f;
+		tS.m_MoveData.m_flUpMove = 0.f;
+		if (!MeleeEngineStep(pLocal, tS, iSequence, k, false))
 			break;
 	}
 	pPlayer->m_vecOrigin() = vOrigin;
