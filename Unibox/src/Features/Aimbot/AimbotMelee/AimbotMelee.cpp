@@ -622,7 +622,10 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	// ProcessMovement; the only manual input is cond at weapon-tick
 	// boundaries (attack2 edge -> charge next tick, swing initiation ->
 	// off next tick), which movement-only steps cannot run themselves.
-	if (tSwingPredGuard.bOn)
+	// BISECT STEP 5 (plain foundation): seed application disabled to test
+	// whether snapshot-restore+replay breaks plain presses. Delete block
+	// proper if plain goes green; restore condition if it stays red.
+	if (false && tSwingPredGuard.bOn)
 	{
 		// Freshness in seq space: snapshot state at its ack is fixed server
 		// truth and replaying ring cmds ack+1..seq-1 reproduces the server
