@@ -715,7 +715,6 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	m_vForecastPackets.clear();
 	m_vForecastPath.clear();
 	int iMax = std::max({ m_iSimulatedTicks, m_iDoubletapTicks, MeleeTiming::ResolveCommands(pWeapon) + 1 }), iTicks = iMax; bool bSwung = false;
-	bool bPendingChargeCancel = false; // server cancels in PostThink, after press-tick movement
 	Vec3 vLocalOrigin = mMoveStorage[pLocal->entindex()].m_MoveData.m_vecAbsOrigin;
 	// Eye captures AFTER the smack cmd's movement (server traces in
 	// PostThink): iSmackLeft steps reach the smack cmd, +1 applies its
@@ -727,19 +726,11 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	{
 		{
 			auto& tMoveStorage = mMoveStorage[pLocal->entindex()];
-			if (i == 0 && pWeapon->m_flSmackTime() < 0.f && tMoveStorage.m_bCharging && SwingCancelsShieldCharge(pLocal))
+			if (i == 0 && pWeapon->m_flSmackTime() < 0.f && tMoveStorage.m_bCharging && SwingCancelsShieldCharge(pLocal)) // always: swing initiation cancels - DT burst eye can only be ahead of this forecast
 			{
-				// Server order (player_command.cpp RunCommand): PreThink ->
-				// ProcessMovement -> PostThink(ItemPostFrame -> PrimaryAttack
-				// -> EndClassSpecialSkill). The press tick's MOVEMENT still
-				// runs charging (ChargeMove forced 750); cancel applies from
-				// the next tick. Defer the clear to step 1 (was step 0: eye
-				// short by one charging tick ~7hu, ent5 plain flips).
-				bPendingChargeCancel = true;
-			}
-			if (i == 1 && bPendingChargeCancel)
-			{
-				bPendingChargeCancel = false;
+				// Unshifted press executes THIS tick: server stops charge at the
+				// press (user rule) - cancel at forecast tick 0, not at the DT
+				// horizon swing tick the burst would have used.
 				tMoveStorage.m_bCharging = false;
 				tMoveStorage.m_tGround = tMoveStorage.m_tAir = { MoveModelEnum::Input };
 				tMoveStorage.m_MoveData.m_flForwardMove = pCmd->forwardmove;
@@ -754,20 +745,15 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 				if (!m_iSwingTicks)
 					break;
 
-				if (tMoveStorage.m_bCharging && (bSwingCancelsCharge || (pWeapon->m_flSmackTime() < 0.f && SwingCancelsShieldCharge(pLocal)))) // swing initiation stops charge after this tick's movement (PostThink) - DT ticks must not defer past step 1
+				if (tMoveStorage.m_bCharging && (bSwingCancelsCharge || (pWeapon->m_flSmackTime() < 0.f && SwingCancelsShieldCharge(pLocal)))) // swing initiation stops charge THIS tick (server rule) - DT ticks must not defer the cancel
 				{
-					if (i == 0)
-						bPendingChargeCancel = true;
-					else
-					{
-						tMoveStorage.m_bCharging = false;
-						tMoveStorage.m_tGround = tMoveStorage.m_tAir = { MoveModelEnum::Input };
-						tMoveStorage.m_MoveData.m_flForwardMove = pCmd->forwardmove;
-						tMoveStorage.m_MoveData.m_flSideMove = pCmd->sidemove;
-						tMoveStorage.m_MoveData.m_flMaxSpeed = tMoveStorage.m_MoveData.m_flClientMaxSpeed = pLocal->CalculateMaxSpeed(true);
-						if (tMoveStorage.m_flChargeExitSpeed > 0.f)
-							tMoveStorage.m_tPhysics.m_flAirCap = tMoveStorage.m_flChargeExitCap;
-					}
+					tMoveStorage.m_bCharging = false;
+					tMoveStorage.m_tGround = tMoveStorage.m_tAir = { MoveModelEnum::Input };
+					tMoveStorage.m_MoveData.m_flForwardMove = pCmd->forwardmove;
+					tMoveStorage.m_MoveData.m_flSideMove = pCmd->sidemove;
+					tMoveStorage.m_MoveData.m_flMaxSpeed = tMoveStorage.m_MoveData.m_flClientMaxSpeed = pLocal->CalculateMaxSpeed(true);
+					if (tMoveStorage.m_flChargeExitSpeed > 0.f)
+						tMoveStorage.m_tPhysics.m_flAirCap = tMoveStorage.m_flChargeExitCap;
 				}
 				else if (m_iDoubletapTicks && tMoveStorage.m_bCharging && !Vars::Aimbot::Melee::ChargeReach.Value)
 				{
