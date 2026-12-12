@@ -1174,7 +1174,9 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			const bool bPredRec = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f;
 			// Exact pose (real record + tick plant) -> full range, exactly the
 			// server's swing. Forecasts keep prediction margins.
-			const float flTraceRange = m_bExactRewind ? flRange
+			// Exact cap = range - 12hu error budget (foe extrapolation + interp):
+			// thin traces inside it are refused (re-press closer next ticks).
+			const float flTraceRange = m_bExactRewind ? flRange - 12.f
 				: (bPredRec ? flRange * 0.50f : (bTickPlanted ? flRange * 0.90f : flRange * 0.70f));
 			bReturn = MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange, false, bResolveCancelsCharge);
 
@@ -1217,7 +1219,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			Aim(G::CurrentUserCmd->viewangles, vAngle, tTarget.m_vAngleTo);
 
 			const bool bPredRec2 = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f;
-				const float flTraceRange2 = m_bExactRewind ? flRange
+				const float flTraceRange2 = m_bExactRewind ? flRange - 12.f
 					: (bPredRec2 ? flRange * 0.50f : (bTickPlanted ? flRange * 0.90f : flRange * 0.70f));
 			if (MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange2, false, bResolveCancelsCharge))
 				return 2;
@@ -4208,7 +4210,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 	// the foe pose the server rewinds to. Run-level, NOT per-target: the
 	// per-target loop is gated on CanHit, which is false during windup, so
 	// the old in-loop copy never fired. LogEventNow survives rig unload.
-	if (m_iTruthTick >= 0 && m_iTruthEnt > 0 && pWeapon && pWeapon->m_flSmackTime() > 0.f
+	if (m_iTruthEnt > 0 && pWeapon && pWeapon->m_flSmackTime() > 0.f
 		&& m_iPressReplayIdx == MeleeTiming::ResolveCommands(pWeapon))
 	{
 		if (auto pT = reinterpret_cast<CBaseEntity*>(I::ClientEntityList->GetClientEntity(m_iTruthEnt)))
