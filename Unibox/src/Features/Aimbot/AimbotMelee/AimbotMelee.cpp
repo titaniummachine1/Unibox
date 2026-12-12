@@ -584,7 +584,10 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	m_vForecastPackets.clear();
 	int iMax = std::max({ m_iSimulatedTicks, m_iDoubletapTicks, MeleeTiming::ResolveCommands(pWeapon) + 1 }), iTicks = iMax; bool bSwung = false;
 	Vec3 vLocalOrigin = mMoveStorage[pLocal->entindex()].m_MoveData.m_vecAbsOrigin;
-	const int iResolveAt = std::clamp(iSmackLeft, 0, iMax);
+	// Eye captures AFTER the smack cmd's movement (server traces in
+	// PostThink): iSmackLeft steps reach the smack cmd, +1 applies its
+	// movement. Was one step short (~7-11hu eye error on thin traces).
+	const int iResolveAt = std::clamp(iSmackLeft + 1, 0, iMax);
 	const int iTargetSteps = std::max(iResolveAt, m_iDTGuardFoeOff + 4); // guard presses validate vs processing-time foe
 	Vec3 vResolveOrigin = vLocalOrigin;
 	for (int i = 0; i < iTicks; i++)
@@ -660,11 +663,16 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 				F::MoveSim.RunTick(tMoveStorage);
 
 			vLocalOrigin = tMoveStorage.m_MoveData.m_vecAbsOrigin;
+			if (i + 1 == iResolveAt - 1)
+				m_vForecastOriginPrev = vLocalOrigin;
 			if (i + 1 == iResolveAt)
 			{
 				vResolveOrigin = vLocalOrigin;
 				m_iForecastResolveIdx = i;
+				m_vForecastOriginNext = vLocalOrigin; // overwritten at resolve+1 if stepped
 			}
+			if (i + 1 == iResolveAt + 1)
+				m_vForecastOriginNext = vLocalOrigin;
 			m_bSimulatedLocal = true;
 		}
 
@@ -1095,16 +1103,16 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	}
 
 	// Ordinary exact presses plant tick_count on the smack cmd (Rijin):
-	// target = recTick + 4. The +4 keeps the planted tick inside the
-	// 200ms lagcomp budget on localhost (age = arrival - (recTick+4) =
-	// ~12 ticks vs ~16 unplanted-offset, which the guard discards:
-	// ent12 exact press, guard fired, foe posed ~14 ticks late, whiff).
-	// Validation extrapolates the foe to recTick+4 to match.
+	// target = recTick + 3. The +3 keeps the planted tick inside the
+	// 200ms lagcomp budget on localhost (age = arrival - (recTick+3) =
+	// ~13 ticks vs ~16 unoffset, which the guard discards: ent12 exact
+	// press, guard fired, foe posed ~14 ticks late, whiff).
+	// Validation extrapolates the foe to recTick+3 to match.
 	const bool bPlantExact = m_bExactRewind && !bDTTransport;
 	for (auto pRecord : vRecords)
 	{
 		const Vec3 vRecOrigin = bPlantExact
-			? pRecord->m_vOrigin + pRecord->m_vVelocity * (4.f * TICK_INTERVAL)
+			? pRecord->m_vOrigin + pRecord->m_vVelocity * (3.f * TICK_INTERVAL)
 			: pRecord->m_vOrigin;
 		const Vec3 vBoxMins = vRecOrigin + pRecord->m_vMins, vBoxMaxs = vRecOrigin + pRecord->m_vMaxs;
 		const Vec3 vBodyClosest = m_vEyePos.Clamp(vBoxMins, vBoxMaxs);
@@ -3931,9 +3939,10 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_iTruthPred = iHitPredicted;
 			m_vTruthPosed = tTarget.m_pRecord ? tTarget.m_pRecord->m_vOrigin : tTarget.m_pEntity->m_vecOrigin();
 			m_vTruthAim = tTarget.m_vAngleTo;
+			m_vTruthVel = tTarget.m_pRecord ? tTarget.m_pRecord->m_vVelocity : Vec3{};
 			m_iMeleePlantRecordTick = (m_bExactRewind && !m_bWillArmDT && tTarget.m_bBacktrack && tTarget.m_pRecord) ? tTarget.m_pRecord->m_nTick : -1;
 			if (m_iMeleePlantRecordTick > 0 && tTarget.m_pRecord)
-				m_vTruthPosed += tTarget.m_pRecord->m_vVelocity * (4.f * TICK_INTERVAL); // truth pose == planted pose
+				m_vTruthPosed += tTarget.m_pRecord->m_vVelocity * (3.f * TICK_INTERVAL); // truth pose == planted pose
 			m_vTruthForecastEye = m_vEyePos;
 			m_vTruthPressEye = pLocal->GetShootPos();
 			m_iTruthCond = pLocal->InCond(TF_COND_SHIELD_CHARGE) ? 1 : 0;
@@ -4048,7 +4057,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			// exactly at the pose the swing trace verified. DT bursts already
 			// freeze tick_count - never overwrite those.
 			if (m_iMeleePlantRecordTick > 0 && !F::Ticks.m_bDoubletap)
-				pCmd->tick_count = m_iMeleePlantRecordTick + TIME_TO_TICKS(G::Lerp) + 4; // +4: inside 200ms guard budget (see bPlantExact)
+				pCmd->tick_count = m_iMeleePlantRecordTick + TIME_TO_TICKS(G::Lerp) + 3; // +3: inside 200ms guard budget (see bPlantExact)
 			else if (m_iMeleePlantRecordTick > 0 && F::Ticks.m_bDoubletap)
 				m_iMeleePlantRecordTick = -1;
 		}
@@ -4193,8 +4202,6 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		{
 			Vec3 vROrg = pT->m_vecOrigin(), vRAbs = pT->GetAbsOrigin();
 			Vec3 vRMin = pT->m_vecMins(), vRMax = pT->m_vecMaxs();
-			pT->m_vecOrigin() = m_vTruthPosed;
-			pT->SetAbsOrigin(m_vTruthPosed);
 			const bool bClr = pLocal->InCond(TF_COND_SHIELD_CHARGE) && SwingCancelsShieldCharge(pLocal);
 			CGameTrace trL{}, trF{};
 			// Wire angles = the packet this cmd will send (Finalize runs
@@ -4207,12 +4214,37 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			}
 			MeleeGameSwingTraceRaw(pWeapon, pLocal, pLocal->GetShootPos(), vWireAng, trL, bClr);
 			MeleeGameSwingTraceRaw(pWeapon, pLocal, m_vTruthForecastEye, vWireAng, trF, bClr);
+			// +/-1 tick brackets (user): foe pose at posed-/+vel*1tick and eye at
+			// resolve-1/resolve+1 forecast steps. Hitmask per eye row reads
+			// [foe-1, foe0, foe+1] - instantly shows early vs late on either axis.
+			char szBracket[64] = {};
+			{
+				const Vec3 vEyes[3] = { m_vForecastOriginPrev + pLocal->m_vecViewOffset(),
+					m_vTruthForecastEye, m_vForecastOriginNext + pLocal->m_vecViewOffset() };
+				int iPos = 0;
+				for (int iE = 0; iE < 3; iE++)
+				{
+					for (int iF = -1; iF <= 1; iF++)
+					{
+						const Vec3 vFoeP = m_vTruthPosed + m_vTruthVel * (float(iF) * TICK_INTERVAL);
+						pT->m_vecOrigin() = vFoeP;
+						pT->SetAbsOrigin(vFoeP);
+						CGameTrace trB{};
+						MeleeGameSwingTraceRaw(pWeapon, pLocal, vEyes[iE], vWireAng, trB, bClr);
+						szBracket[iPos++] = (trB.m_pEnt == pT) ? '1' : '0';
+					}
+					szBracket[iPos++] = '/';
+				}
+				szBracket[9] = '\0';
+			}
+			pT->m_vecOrigin() = m_vTruthPosed;
+			pT->SetAbsOrigin(m_vTruthPosed);
 			g_CombatTelemetry.LogEventNow("MELEE_SMACK_TRUTH", std::format(
-				"{{\"ent\":{},\"pred\":{},\"cond\":{},\"liveHit\":{},\"liveFrac\":{:.3f},\"liveDist\":{:.1f},\"fcHit\":{},\"fcFrac\":{:.3f},\"fcDist\":{:.1f},\"eyeErr\":{:.1f},\"idx\":{},\"pk\":{}}}",
+				"{{\"ent\":{},\"pred\":{},\"cond\":{},\"liveHit\":{},\"liveFrac\":{:.3f},\"liveDist\":{:.1f},\"fcHit\":{},\"fcFrac\":{:.3f},\"fcDist\":{:.1f},\"eyeErr\":{:.1f},\"idx\":{},\"pk\":{},\"brk\":\"{}\"}}",
 				m_iTruthEnt, m_iTruthPred, m_iTruthCond,
 				trL.m_pEnt == pT ? 1 : 0, trL.fraction, trL.startpos.DistTo(trL.endpos),
 				trF.m_pEnt == pT ? 1 : 0, trF.fraction, trF.startpos.DistTo(trF.endpos),
-				m_vTruthForecastEye.DistTo(pLocal->GetShootPos()), m_iPressReplayIdx, int(m_vPressPlanPackets.size())));
+				m_vTruthForecastEye.DistTo(pLocal->GetShootPos()), m_iPressReplayIdx, int(m_vPressPlanPackets.size()), szBracket));
 			pT->m_vecOrigin() = vROrg;
 			pT->SetAbsOrigin(vRAbs);
 			pT->m_vecMins() = vRMin;
