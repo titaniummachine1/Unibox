@@ -532,6 +532,11 @@ bool MeleeEngineStep(CTFPlayer* pLocal, MoveStorage& tStorage, int iSequence, in
 	// server executed.
 	if (iButtonsOverride >= 0)
 		tCmd.buttons = iButtonsOverride;
+	else
+		// Step/packet alignment: forecast packets carry storage buttons
+		// (mv.m_nButtons seeded from the real cmd); steps must jump iff the
+		// packet jumps, or execution desyncs by a whole jump arc (ent7).
+		tCmd.buttons |= (mv.m_nButtons & IN_JUMP);
 
 	I::GlobalVars->tickcount = tCmd.tick_count;
 	I::GlobalVars->curtime = TICKS_TO_TIME(I::GlobalVars->tickcount);

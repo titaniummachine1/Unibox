@@ -1673,6 +1673,11 @@ void CMovementSimulation::SetupMoveData(MoveStorage& tMoveStorage, const Vec3* p
 	{
 		tMoveData.m_vecVelocity = pPlayer->m_vecVelocity();
 		tMoveData.m_vecViewAngles = G::CurrentUserCmd ? G::CurrentUserCmd->viewangles : pPlayer->GetEyeAngles();
+		// Packet button source for the local forecast: forecast packets must
+		// carry the real cmd buttons (jump/duck edges), and engine steps must
+		// step those same bits - step/packet/execution jump divergence was
+		// the ent7 warp residual (forecast grounded, server jumped).
+		tMoveData.m_nButtons = G::CurrentUserCmd ? G::CurrentUserCmd->buttons : 0;
 	}
 	else if (pPlayer->IsDormant())
 	{
