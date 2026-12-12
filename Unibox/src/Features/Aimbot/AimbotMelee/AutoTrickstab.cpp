@@ -1808,26 +1808,38 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 				// server ticks, not our injected ones, so it stays at its led
 				// current-tick position for the whole warp. Ghost walks stay frozen
 				// at their record tick - the backtrack attack resolves there.
-				struct SimTarget_t { bool bCenter; int iCorner; int iSide; };
-				SimTarget_t aTargets[3] = {};
+				struct SimTarget_t { bool bCenter; int iCorner; int iSide; bool bDirect; };
+				SimTarget_t aTargets[4] = {};
 				int iTargets = 0;
 
 				const bool bBehindCone = fabsf(TrickstabNorm(TrickstabYaw(vLead, vMyPos) - (flWalkYaw + 180.f))) <= 90.f;
 				if (bHist || bStairstab)
-					aTargets[iTargets++] = { true, -1, 0 };
+					aTargets[iTargets++] = { true, -1, 0, false };
 				else
 				{
-					aTargets[iTargets++] = { false, iEntryL, -1 };
-					aTargets[iTargets++] = { false, iEntryR, 1 };
+					// Side-selected planning: simulate only the entry on the
+					// player's current side (nearest entry corner). The far-side
+					// orbit must cross the foe's front and is guaranteed-fail
+					// work; planning repeats every tick, so walking around to
+					// the other side flips the selection optimally by itself.
+					const float flDistL = (vMyPos - (vLead + vCorners[iEntryL])).Length2D();
+					const float flDistR = (vMyPos - (vLead + vCorners[iEntryR])).Length2D();
+					if (flDistL <= flDistR)
+						aTargets[iTargets++] = { false, iEntryL, -1, false };
+					else
+						aTargets[iTargets++] = { false, iEntryR, 1, false };
 					if (bBehindCone)
-						aTargets[iTargets++] = { true, -1, 0 };
+						// Behind + angle condition: direct-walk segment (dest =
+						// behind spot, no orbit dest switch) so the sim closes
+						// distance and can find a valid stab when too far to warp.
+						aTargets[iTargets++] = { true, -1, 0, true };
 				}
 
-				DirResult_t aRes[3] = {};
-				float aHitYaw[3] = {};
-				std::vector<Vec3> aMoves[3];
-				int iDirSide[3] = {};
-				bool aVelOk[3] = { true, true, true };
+				DirResult_t aRes[4] = {};
+				float aHitYaw[4] = {};
+				std::vector<Vec3> aMoves[4];
+				int iDirSide[4] = {};
+				bool aVelOk[4] = { true, true, true, true };
 				const float flWalkSpd = std::max(1.f, pLocal->m_flMaxspeed());
 				int iDirs = 0;
 				float flBestScore = -1.f;
@@ -1837,7 +1849,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 				Vec3 vBestDest = {};
 				int iHor = iBestTickG < INT_MAX ? std::min(iTicks, iBestTickG + 1) : iTicks;
 
-				for (int i = 0; i < iTargets && iDirs < 3; i++)
+				for (int i = 0; i < iTargets && iDirs < 4; i++)
 				{
 					const SimTarget_t& t = aTargets[i];
 					const int iSide = t.iSide;
@@ -1847,7 +1859,7 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 
 					const bool bWalkOk = bHist
 						? SimWalkGhost(pLocal, vLead + vBackOff, iHor, r.vPath, aMoves[iDirs], r.vEnd, r.vDir)
-						: SimWalkTick(pLocal, pTarget, iSide, vBackOff, vFarC, iHor, vFoePath, flWalkYaw, flFoeYawLive, true, false, vOMin, vOMax, vTMin, vTMax, r.vPath, aMoves[iDirs], r.vEnd, r.vDir);
+						: SimWalkTick(pLocal, pTarget, iSide, vBackOff, vFarC, iHor, vFoePath, flWalkYaw, flFoeYawLive, true, t.bDirect, vOMin, vOMax, vTMin, vTMax, r.vPath, aMoves[iDirs], r.vEnd, r.vDir);
 					if (!bWalkOk || r.vPath.empty())
 						continue;
 
@@ -2182,7 +2194,20 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 		const float flCloseSpd = std::max(SDK::MaxSpeed(pLocal) + vFoeVel.Length2D(), 200.f);
 		const float flLeadT = std::clamp(flDistA / flCloseSpd, 0.04f, 0.25f);
 
-		const Vec3 vFoePred = vFoeNow + vFoeVel * flLeadT;
+		// Progress the foe with the movement simulator (friction/air/accel)
+		// instead of linear extrapolation: bots stop/turn at path ends and a
+		// linear lead overshoots them into the assist's padded hull.
+		Vec3 vFoePred = vFoeNow + vFoeVel * flLeadT;
+		{
+			MoveStorage tFoeSim = {};
+			if (F::MoveSim.Initialize(pFoeA, tFoeSim, false, true, false) && !tFoeSim.m_bFailed)
+			{
+				const int iFoeSteps = std::clamp(int(flLeadT / TICK_INTERVAL), 1, 32);
+				for (int k = 0; k < iFoeSteps; k++)
+					F::MoveSim.RunTick(tFoeSim);
+				vFoePred = tFoeSim.m_MoveData.m_vecAbsOrigin;
+			}
+		}
 		const float flYawNow = H::Entities.GetEyeAngles(pFoeA->entindex()).y;
 		const float flYawDelta = H::Entities.GetDeltaAngles(pFoeA->entindex()).y;
 		const float flYawPred = flYawNow + flYawDelta * (flLeadT / TICK_INTERVAL);
@@ -2190,7 +2215,9 @@ void CAutoTrickstab::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pC
 		Math::AngleVectors({ 0.f, flYawPred, 0.f }, &vFoeFwdPred);
 		vFoeFwdPred.Normalize2D();
 
-		const float flHalfExt = (pFoeA->m_vecMaxs().x - pLocal->m_vecMins().x) + TRICKSTAB_MINK_PAD;
+		// Assist rides a wider clearance than the warp plan (2x the plan pad):
+		// guidance must stay comfortably off the moving hull while live.
+		const float flHalfExt = (pFoeA->m_vecMaxs().x - pLocal->m_vecMins().x) + 2.f * TRICKSTAB_MINK_PAD;
 		const Vec3 vDest = vFoePred - vFoeFwdPred * (flHalfExt + 4.f);
 		const Vec3 vAvoidFoe = vFoeNow + vFoeVel * std::min(flLeadT * 0.5f, 0.12f);
 

@@ -915,6 +915,12 @@ void SmartAvoidRun(CTFPlayer* pLocal, CUserCmd* pCmd)
 	// straight at the target, no left/right evasion.
 	if (F::AutoTrickstab.IsCommitting() || F::AimbotMelee.IsWarpActive())
 		return;
+	// Assist owns ground guidance by default: while it steers, SmartAvoid must
+	// not fight its direction (assist overwrites movement anyway, so avoidance
+	// here is pure wasted work and can only desync the steer). Air evasion
+	// still runs under assist — assist plans are ground maneuvers.
+	if (pLocal->m_hGroundEntity() && F::AutoTrickstab.GetAssistTarget() > 0)
+		return;
 	// Focus on the assist's target player by default (not every enemy). On the
 	// ground we ONLY run for that target so walking assistance slides around it
 	// instead of rigidly kissing it; in the air we evade the target if present,
