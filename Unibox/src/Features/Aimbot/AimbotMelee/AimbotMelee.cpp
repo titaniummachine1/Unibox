@@ -1578,6 +1578,9 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 		pCmd->viewangles.y = tPk.m_flYaw;
 		pCmd->viewangles.x = tPk.m_flPitch;
 		pCmd->buttons = (pCmd->buttons & IN_ATTACK) | (tPk.m_iButtons & ~IN_ATTACK);
+		g_CombatTelemetry.LogEventNow("PKT_WRITE", std::format(
+			"{{\"idx\":{},\"cmd\":{},\"ctc\":{},\"fwd\":{:.0f},\"side\":{:.0f},\"yaw\":{:.1f},\"pitch\":{:.2f},\"btn\":{}}}",
+			m_iPressReplayIdx - 1, pCmd->command_number, pCmd->tick_count, pCmd->forwardmove, pCmd->sidemove, pCmd->viewangles.y, pCmd->viewangles.x, pCmd->buttons));
 	}
 	if (!bWarpOwned)
 		return;
@@ -3967,6 +3970,16 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				m_vPressPlanPackets[size_t(iSmackPk)].m_flYaw = tTarget.m_vAngleTo.y;
 				m_vPressPlanPackets[size_t(iSmackPk)].m_flPitch = tTarget.m_vAngleTo.x;
 			}
+				{
+					std::string szPk;
+					for (size_t iPk = 0; iPk < m_vPressPlanPackets.size(); iPk++)
+					{
+						const auto& tP = m_vPressPlanPackets[iPk];
+						szPk += std::format("[{},{:.0f},{:.0f},{:.1f},{:.2f},{}]", int(iPk), tP.m_flFwd, tP.m_flSide, tP.m_flYaw, tP.m_flPitch, tP.m_iButtons);
+					}
+					g_CombatTelemetry.LogEventNow("PKT_FORECAST", std::format(
+						"{{\"ent\":{},\"pk\":\"{}\"}}", tTarget.m_pEntity->entindex(), szPk));
+				}
 			// Truth capture HERE: the G::Attacking==1 block below never runs on
 			// demo press ticks (IsAttacking for melee = smack-tick equality).
 			m_iTruthEnt = tTarget.m_pEntity->entindex();
