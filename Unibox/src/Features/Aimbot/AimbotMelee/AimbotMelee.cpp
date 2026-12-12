@@ -1445,6 +1445,8 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
     bool bBestBacktrack = false;
     bool bBestPreCapture = false;
     bool bFound = false;
+    bool bDeepFound = false;
+    float flBestMargin = 1e9f;
     MoveStorage tBestInit = {};
     int iBestSeq = 0, iBestPre = 0;
     bool bHasBestInit = false;
@@ -1463,7 +1465,7 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
     // Phase 2 (charge-first only): full-budget plain fallback when no charge
     // plan validates - the documented last fallback (RunAutoWarp comment).
     const int iPhases = bChargeFirst ? 3 : 2;
-    for (int iPhase = 0; iPhase < iPhases && !bFound; ++iPhase)
+    for (int iPhase = 0; iPhase < iPhases && !bDeepFound; ++iPhase)
     {
         bPlanCharge = (iPhase == 1) && bChargeReachReady;
         if (iPhase == 1 && !bChargeReachReady)
@@ -1649,6 +1651,16 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
                     vSimPos.x, vSimPos.y, vSimPos.z, iCandidateLen, tCand.m_bBacktrack ? 1 : 0));
             }
 
+            // Margin-preferred selection: first-hit commits arrived at
+            // trace edge (frac ~0.86 of range) and whiffed on any target
+            // deviation, wasting the bank's remaining ticks. Keep the
+            // deepest verified arrival (eye closest to the forecast
+            // centre); accept immediately only when deep (<=55% of range),
+            // otherwise keep scanning and take the best at scan end.
+            const float flMargin = vEye.DistTo(vFeetH + (vMinH + vMaxH) * 0.5f);
+            if (flMargin >= flBestMargin)
+                return false;
+            flBestMargin = flMargin;
             bFound = true;
             bBestCharge = bPlanCharge;
             bBestEarly = bPlanCharge && bEarlyCharge;
@@ -1664,7 +1676,9 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
             vBestPlanPath = vPath;
             vBestPlanMoves = vMoves;
             vBestPlanYaws = vYaws;
-            return true;
+            iBestPre = iCandidateLen - iSmackTicks - 1;
+            bHasBestInit = true;
+            return flMargin <= flUseRange * 0.55f;
         };
 
         MoveStorage tLS = {};
@@ -1781,16 +1795,18 @@ static MeleeWarpPlan_t PlanMeleeWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
             const bool bHit = (bPlanCharge && bEarlyCharge)
                 ? fTryEarlyFrom(tPre, P, vPrePath, vPreMoves, vPreYaws)
                 : fTryLatePlain(tPre, P, vPrePath, vPreMoves, vPreYaws);
-            if (bHit)
+            if (bHasBestInit)
             {
                 tBestInit = tLS;
                 iBestSeq = iSequence;
-                iBestPre = P;
-                bHasBestInit = true;
+            }
+            if (bHit)
+            {
+                bDeepFound = true;
                 break;
             }
         }
-        if (bFound)
+        if (bDeepFound)
             break;
     }
     }
@@ -2041,7 +2057,9 @@ bool CAimbotMelee::ReplayWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 					m_flPressRange = flLiveRange >= 0.f ? flLiveRange : m_flRange;
 					G::AimTarget = { m_iWarpEnt, I::GlobalVars->tickcount, 0 };
 					G::AimPoint = { m_vWarpDest + pLocal->m_vecViewOffset(), I::GlobalVars->tickcount };
-					TryArmChargeReach(pLocal, pWeapon, pCmd, m_iWarpEnt);
+					// No standalone charge arm here: the warp plant is deterministic,
+					// and Tracking/Aim racing it double-fires IN_ATTACK2 then the
+					// swing press cancels that premature charge (meter zeroed).
 				}
 
 			if (G::Attacking = SDK::IsAttacking(pLocal, pWeapon, pCmd, true))
@@ -2457,7 +2475,7 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		m_flPressRange = tPlan.flBestRange;
 		G::AimTarget = { m_iWarpEnt, I::GlobalVars->tickcount, 0 };
 		G::AimPoint = { m_vWarpDest + vEyeOff, I::GlobalVars->tickcount };
-		TryArmChargeReach(pLocal, pWeapon, pCmd, m_iWarpEnt);
+		// No standalone arm at warp press (see ReplayWarp).
 		if (G::Attacking = SDK::IsAttacking(pLocal, pWeapon, pCmd, true))
 			F::Aimbot.m_eRanType = EWeaponType::MELEE;
 	}
