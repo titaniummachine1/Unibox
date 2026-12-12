@@ -2581,7 +2581,7 @@ namespace
 			LadderPhaseName(), bPass ? "PASS" : "FAIL", g_iLadderKills, LADDER_KILLS, sReason, flElapsed);
 		file.close();
 		SDK::Output("trickstab_test", std::format("Ladder {} {}: {}/{} kills ({})\n", LadderPhaseName(), bPass ? "PASS" : "FAIL", g_iLadderKills, LADDER_KILLS, sReason).c_str(),
-			bPass ? SUCCESS_COLOR : FAILURE_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST | OUTPUT_MENU | OUTPUT_DEBUG, ICON_MD_INFO);
+			bPass ? SUCCESS_COLOR : ERROR_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST | OUTPUT_MENU | OUTPUT_DEBUG, ICON_MD_INFO);
 		I::EngineClient->ClientCmd_Unrestricted("kill");
 		U::Core.m_bUnload = true;
 	}
