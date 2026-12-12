@@ -758,6 +758,16 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	// so real records need the margin too - telemetry: full-range
 	// real-record presses at ~127/128hu whiffed on interp/ping pose error.
 	// Future sim records always carry extrapolation error: 70%.
+	// Tick-planted presses (stamp / warp solve / DT shift that will really
+	// arm - arm conditions mirrored from the press site: bank potential AND
+	// vars AND not charge-busy AND charge cannot legally initiate) resolve
+	// against the record pose server-side: full range is server-exact. All
+	// other presses resolve vs the resolve-time pose: margins apply.
+	const bool bTickPlanted = bStampContext || F::Ticks.m_bDoubletap
+		|| (m_iDoubletapTicks > 0 && Vars::Doubletap::Doubletap.Value && !IsChargeBusy() && !F::Ticks.m_bWarp
+			&& !(Vars::Aimbot::Melee::ChargeReach.Value && pLocal->m_iClass() == TF_CLASS_DEMOMAN
+				&& pLocal->m_flChargeMeter() >= 100.f && pLocal->m_bShieldEquipped()
+				&& !pLocal->InCond(TF_COND_SHIELD_CHARGE)));
 	Vec3 vSwingMins = { -flHull, -flHull, -flHull };
 	Vec3 vSwingMaxs = { flHull, flHull, flHull };
 	auto& vSimRecords = m_mRecordMap[tTarget.m_pEntity->entindex()];
@@ -932,7 +942,8 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			// player: 100% fidelity melee hit check, shared by the general melee
 			// aimbot, AutoWarp (SolveWarpAim) and charge reach. Target is already
 			// posed to the record above; the helper poses/restores the local player.
-			const float flTraceRange = (pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f || (!bStampContext && !m_iDoubletapTicks)) ? flRange * 0.70f : flRange;
+			const bool bPredRec = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f;
+			const float flTraceRange = bPredRec ? flRange * 0.60f : (bTickPlanted ? flRange : flRange * 0.70f);
 			bReturn = MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange, false);
 
 			if (bReturn && bBackstab)
@@ -973,7 +984,8 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			auto vAngle = Math::CalcAngle(m_vEyePos, tTarget.m_vPos);
 			Aim(G::CurrentUserCmd->viewangles, vAngle, tTarget.m_vAngleTo);
 
-			const float flTraceRange2 = (pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f || (!bStampContext && !m_iDoubletapTicks)) ? flRange * 0.70f : flRange;
+			const bool bPredRec2 = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f;
+				const float flTraceRange2 = bPredRec2 ? flRange * 0.60f : (bTickPlanted ? flRange : flRange * 0.70f);
 			if (MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange2, false))
 				return 2;
 		}
@@ -1285,12 +1297,23 @@ static void PlantWarpRecorded(CUserCmd* pCmd, const Vec3& vWorldMove)
 
 void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 {
-	if (!pCmd || !I::ClientState || !m_iWarpPlanSequence)
+	if (!pCmd || !I::ClientState)
 		return;
 	const int iSequence = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
-	if (iSequence != m_iWarpPlanSequence)
+	const bool bWarpOwned = m_iWarpPlanSequence && iSequence == m_iWarpPlanSequence;
+	if (bWarpOwned)
+		PlantWarpRecorded(pCmd, m_vWarpCurrentMove);
+	else if (m_iPressReplayTicks > 0)
+	{
+		// Press replay (user): execute the forecast inputs verbatim every
+		// tick of the swing window - rig steering / user keys must not
+		// rewrite the path the press was proven on. Same world-wishdir
+		// projection warp plans use; highest movement priority.
+		PlantWarpRecorded(pCmd, m_vPressReplayMove);
+		--m_iPressReplayTicks;
+	}
+	if (!bWarpOwned)
 		return;
-	PlantWarpRecorded(pCmd, m_vWarpCurrentMove);
 	if (g_CombatTelemetry.IsCapturing())
 	{
 		MoveStorage tObserved = {};
@@ -3530,6 +3553,28 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				bRCYield = true;
 		}
 
+		// Closure bound: a real-record hit whose live gap cannot honestly
+		// close within the resolve window at LIVE velocities depends on
+		// stale-pose fiction - hold clean (telemetry: hitGap 291 / range 128
+		// press whiffed exactly this way). Shifted presses exempt: the
+		// server poses the foe at the record by construction.
+		bool bClosureHold = false;
+		if (!iHitPredicted && !F::Ticks.m_bDoubletap && !m_iDoubletapTicks && tTarget.m_pEntity->IsPlayer())
+		{
+			const Vec3 vEyeL = pLocal->GetShootPos();
+			const Vec3 vOrgL = tTarget.m_pEntity->m_vecOrigin();
+			const Vec3 vClosestL = vEyeL.Clamp(vOrgL + tTarget.m_pEntity->m_vecMins(), vOrgL + tTarget.m_pEntity->m_vecMaxs());
+			const float flGapL = vEyeL.DistTo(vClosestL);
+			if (flGapL > 1.f)
+			{
+				const Vec3 vDirL = (vClosestL - vEyeL) * (1.f / flGapL);
+				const float flCloseL = std::max(pLocal->m_vecVelocity().Dot(vDirL), 0.f)
+					+ std::max(-tTarget.m_pEntity->As<CTFPlayer>()->m_vecVelocity().Dot(vDirL), 0.f);
+				if (flGapL > m_flRange + flCloseL * TICKS_TO_TIME(MeleeTiming::ResolveCommands(pWeapon)) + 24.f)
+					bClosureHold = true;
+			}
+		}
+
 		// Tiered fallback: the RC stamp already had first refusal this tick
 		// (its block returns on a successful stamp). If it did not fire -
 		// window still filling, buffer gate refused (incl. the backdated
@@ -3541,7 +3586,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		// present-tick aimbot press. RC worst case is exactly that
 		// fallback, never a suppressed swing.
 		if (Vars::Aimbot::General::AutoShoot.Value && bTrickstabAttackAllowed && bKnifeStabLegal && !bKnifeHold
-			&& pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack && !bRCYield
+			&& pWeapon->m_flSmackTime() < 0.f && G::CanPrimaryAttack && !bRCYield && !bClosureHold
 			&& (!F::PacketBuffer.MeleeHoldActive() || !bCanBuffer || bStampWindowRan
 				|| !I::ClientState || I::ClientState->chokedcommands < MeleeTiming::ResolveCommands(pWeapon))
 			&& (Vars::Aimbot::General::AimType.Value != Vars::Aimbot::General::AimTypeEnum::LegitForBots
@@ -3560,6 +3605,22 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		pCmd->buttons |= IN_ATTACK;
 		m_bAimbotSwing = true;
 		bPressedSwing = true;
+		// Press replay capture (user): record the world wishdir this press
+		// was forecast on; FinalizePlannedMovement replays it verbatim for
+		// the whole swing window (highest movement priority), so rig
+		// steering / user keys cannot rewrite the proven path mid-window.
+		{
+			const float flYawR = Math::Deg2Rad(pCmd->viewangles.y);
+			const float flCR = cosf(flYawR), flSR = sinf(flYawR);
+			m_vPressReplayMove = { pCmd->forwardmove * flCR + pCmd->sidemove * flSR,
+				pCmd->forwardmove * flSR - pCmd->sidemove * flCR, 0.f };
+			m_iPressReplayTicks = MeleeTiming::ResolveCommands(pWeapon);
+			m_iTruthEnt = tTarget.m_pEntity->entindex();
+			m_iTruthTick = I::GlobalVars->tickcount;
+			m_iTruthAge = 0;
+			m_iTruthPred = iHitPredicted;
+			m_vTruthPosed = tTarget.m_pRecord ? tTarget.m_pRecord->m_vOrigin : tTarget.m_pEntity->m_vecOrigin();
+		}
 			F::AutoTrickstab.NotePressed();
 			m_flPressRange = m_flRange;
 			G::AimTarget = { tTarget.m_pEntity->entindex(), I::GlobalVars->tickcount, 0 };
@@ -3764,6 +3825,46 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 							(pC->m_vOrigin - s_vTruthPosed).Length(), (pK->m_vOrigin - s_vTruthPosed).Length(),
 							iHpNow, pC->m_bHasAngles ? pC->m_vEyeAngles.y : 0.f));
 						s_iTruthCtc = -1;
+					}
+				}
+			}
+		}
+	}
+
+	// MELEE_TRUTH: posed foe at the ordinary press vs the actual network
+	// record at the smack tick - attributes whiffs to concrete pose error
+	// (pred extrapolation vs eye-path divergence vs stale record).
+	if (m_iTruthTick >= 0)
+	{
+		if (++m_iTruthAge > 250)
+			m_iTruthTick = -1;
+		else if (g_CombatTelemetry.IsCapturing() && I::GlobalVars->tickcount >= m_iTruthTick + MeleeTiming::ResolveCommands(pWeapon))
+		{
+			if (auto pE = reinterpret_cast<CBaseEntity*>(I::ClientEntityList->GetClientEntity(m_iTruthEnt)))
+			{
+				static thread_local std::vector<TickRecord*> vMTruthRecs = {};
+				vMTruthRecs.clear();
+				if (F::Backtrack.GetRecords(pE, vMTruthRecs))
+				{
+					const TickRecord* pBest = nullptr;
+					const int iWantTick = m_iTruthTick + MeleeTiming::ResolveCommands(pWeapon);
+					for (auto pR : vMTruthRecs)
+					{
+						if (!pR || pR->m_bInvalid)
+							continue;
+						if (!pBest || std::abs(pR->m_nTick - iWantTick) < std::abs(pBest->m_nTick - iWantTick))
+							pBest = pR;
+					}
+					if (pBest && std::abs(pBest->m_nTick - iWantTick) <= 2)
+					{
+						g_CombatTelemetry.LogEvent("MELEE_TRUTH", std::format(
+							"{{\"ent\":{},\"pred\":{},\"pressTick\":{},\"recTick\":{},\"posed\":[{:.2f},{:.2f},{:.2f}],\"actual\":[{:.2f},{:.2f},{:.2f}],\"err\":{:.2f},\"gapNow\":{:.1f}}}",
+							m_iTruthEnt, m_iTruthPred, m_iTruthTick, pBest->m_nTick,
+							m_vTruthPosed.x, m_vTruthPosed.y, m_vTruthPosed.z,
+							pBest->m_vOrigin.x, pBest->m_vOrigin.y, pBest->m_vOrigin.z,
+							(pBest->m_vOrigin - m_vTruthPosed).Length(),
+							MeleeClosestGap(pLocal, pE)));
+						m_iTruthTick = -1;
 					}
 				}
 			}

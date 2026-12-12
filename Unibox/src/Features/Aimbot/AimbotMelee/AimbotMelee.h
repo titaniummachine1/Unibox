@@ -93,6 +93,13 @@ public:
 	bool m_bFiringSolution = false;
 	float m_flPressRange = 0.f;
 	bool m_bAimbotSwing = false;
+	// Press replay (user): ordinary-press forecast inputs replayed verbatim
+	// through FinalizePlannedMovement for the whole swing window.
+	int m_iPressReplayTicks = 0;
+	Vec3 m_vPressReplayMove = {};
+	// MELEE_TRUTH: posed foe at ordinary press vs actual record at smack tick.
+	int m_iTruthEnt = 0, m_iTruthTick = -1, m_iTruthAge = 0, m_iTruthPred = 0;
+	Vec3 m_vTruthPosed = {};
 
 	bool IsChargeBusy() const { return m_eChargeState != ChargeState::Idle; }
 	bool IsWarpActive() const { return m_bWarpCommitting; }
