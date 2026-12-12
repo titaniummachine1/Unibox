@@ -2521,6 +2521,7 @@ namespace
 	constexpr float LADDER_TIMEOUT = 300.f;
 	int g_iLadderKills = 0;
 	bool g_bLadderSeeded = false;
+	bool g_bLadderPrimed = false;	// prev-edge state initialized from live values (no capture on tick 1)
 	bool g_bLadderPrevSmack = false;
 	bool g_bLadderPrevDT = false;
 	bool g_bLadderPrevWarp = false;
@@ -2667,7 +2668,11 @@ namespace
 		// wasted = no warp ticks spent and no cooldown started. A warp commit
 		// spends warp ticks from its first tick, so commit start opens the
 		// window; planner-refused plans (clean aborts) never reach here.
-		if ((bSmack && !g_bLadderPrevSmack) || (bDT && !g_bLadderPrevDT) || (bWarp && !g_bLadderPrevWarp))
+		// First tick only primes prev-edge state: a swing already in flight at
+		// load (pressed under the pre-rig config) is not this run's swing.
+		if (!g_bLadderPrimed)
+			g_bLadderPrimed = true;
+		else if ((bSmack && !g_bLadderPrevSmack) || (bDT && !g_bLadderPrevDT) || (bWarp && !g_bLadderPrevWarp))
 		{
 			LadderSwing_t tSwing;
 			tSwing.flDeadline = flNow + 1.5f;
