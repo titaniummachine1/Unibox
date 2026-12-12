@@ -3195,8 +3195,15 @@ static int MeleeEarliestContact(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CBase
 	const float flRange = SDK::AttribHookValue(pWeapon->GetSwingRange(), "melee_range_multiplier", pWeapon);
 	const float flDT = TICK_INTERVAL;
 	const float flMaxSpeed = SDK::MaxSpeed(pLocal);
-	const float flSpeed = !pLocal->m_hGroundEntity() ? std::min(MeleeReach::kAirCap, flMaxSpeed) : flMaxSpeed;
-	const float flTheir = SDK::MaxSpeed(pPlayer);
+	// Optimistic 1-D bound: airborne players keep their current closing
+	// velocity (air accel cannot add along wishdir beyond cap 30, but
+	// existing momentum toward the target persists).
+	const float flVelToward = pLocal->m_vecVelocity().Dot(vDir);
+	const float flSpeed = !pLocal->m_hGroundEntity()
+		? std::max(MeleeReach::kAirCap, std::min(flMaxSpeed, flVelToward))
+		: flMaxSpeed;
+	const float flTheirVelToward = -pPlayer->m_vecVelocity().Dot(vDir);
+	const float flTheir = std::max(SDK::MaxSpeed(pPlayer), flTheirVelToward);
 	int iEarliest = -1;
 	for (int k = 0; k <= iTicks; ++k)
 	{
@@ -3776,47 +3783,18 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			{
 				if (tTarget.m_iTargetType != TargetEnum::Player)
 					continue;
-				int iContact = -1;
-				if (!MeleeContactInEngine(pLocal, pWeapon, tTarget.m_pEntity, iDepth + iLead, &iContact)) // anticipatory: open early enough for the fill to complete before contact
-				{
-					static int s_iPrimeRejectTick = -1000;
-					if (I::GlobalVars->tickcount - s_iPrimeRejectTick >= 8)
-					{
-						s_iPrimeRejectTick = I::GlobalVars->tickcount;
-						g_CombatTelemetry.LogEvent("MELEE_PRIMER_REJECT", std::format(
-							"{{\"why\":\"nocontact\",\"tick\":{},\"gap\":{:.1f},\"choked\":{},\"canPri\":{}}}",
-							I::GlobalVars->tickcount,
-							pLocal->GetShootPos().DistTo(tTarget.m_pEntity->m_vecOrigin()),
-							I::ClientState ? I::ClientState->chokedcommands : -1,
-							G::CanPrimaryAttack ? 1 : 0));
-					}
+				// Optimistic 1-D primer (user model): no 3-D movement sim - open
+				// when the earliest possible contact (flat-out bound) is inside
+				// [lead, depth]: fill completes by the press slot (contact-lead)
+				// and the stamp tick (held>=lead) lands with live gap inside
+				// stamp range of the interp-old record. Opening earlier wastes
+				// the window (expires before eye reaches record range).
+				const int iEarliest = MeleeEarliestContact(pLocal, pWeapon, tTarget.m_pEntity, iDepth);
+				if (iEarliest >= 0 && iEarliest <= iDepth)
+					m_bHoldWanted = true; // clean the stream for the primer
+				if (iEarliest < iLead || iEarliest > iDepth)
 					continue;
-				}
-				// Optimistic bound (PASS-era gate, restored): even flat-out from
-				// this instant, the earliest possible contact must still leave
-				// a full windup of fill ahead of it - otherwise the backdated
-				// press can never be written a windup before the swing connects
-				// and the window only churns. (Save-point early-open variant
-				// regressed ladd-rc: stamp validates current-eye vs record, so
-				// contact-27 openings fill and release before the foe is ever
-				// within stamp range.)
-				if (const int iEarliest = MeleeEarliestContact(pLocal, pWeapon, tTarget.m_pEntity, iDepth); iEarliest < iLead)
-				{
-					static int s_iPrimeRejectTick2 = -1000;
-					if (I::GlobalVars->tickcount - s_iPrimeRejectTick2 >= 8)
-					{
-						s_iPrimeRejectTick2 = I::GlobalVars->tickcount;
-						g_CombatTelemetry.LogEvent("MELEE_PRIMER_REJECT", std::format(
-							"{{\"why\":\"earliest\",\"tick\":{},\"earliest\":{},\"lead\":{},\"contact\":{},\"gap\":{:.1f}}}",
-							I::GlobalVars->tickcount, iEarliest, iLead, iContact,
-							pLocal->GetShootPos().DistTo(tTarget.m_pEntity->m_vecOrigin())));
-					}
-					continue;
-				}
-				// Contact forecast inside the horizon: tell Ticks to stop
-				// recharge-choking so the stream is clean for PrimeMeleeHold
-				// (and so charge tracking sees a stable choke count).
-				m_bHoldWanted = true;
+				const int iContact = iEarliest;
 				// Any predicted contact inside the horizon arms the ring - including
 				// contact 0 (target acquired already in reach). If the fill cannot
 				// complete before the forecast hit, the stamp is refused that tick
@@ -4095,8 +4073,11 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		{
 			const int iLeadY = MeleeTiming::ResolveCommands(pWeapon);
 			const int iDepthY = std::max(PacketTiming::MaxHeld() - 1, iLeadY);
-			int iContactY = -1;
-			if (MeleeContactInEngine(pLocal, pWeapon, tTarget.m_pEntity, iDepthY, &iContactY) && iContactY >= iLeadY)
+			// Optimistic 1-D yield: hold the fallback while filling iff the
+			// earliest possible contact lands inside the window (stamp slot
+			// reachable before depth expiry).
+			const int iEarliestY = MeleeEarliestContact(pLocal, pWeapon, tTarget.m_pEntity, iDepthY);
+			if (iEarliestY >= 0 && iEarliestY <= iDepthY)
 				bRCYield = true;
 			else
 			{
@@ -4106,7 +4087,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 					s_iYieldRejectTick = I::GlobalVars->tickcount;
 					g_CombatTelemetry.LogEvent("MELEE_YIELD_REJECT", std::format(
 						"{{\"tick\":{},\"contact\":{},\"lead\":{},\"held\":{},\"gap\":{:.1f}}}",
-						I::GlobalVars->tickcount, iContactY, iLeadY,
+						I::GlobalVars->tickcount, iEarliestY, iLeadY,
 						I::ClientState->chokedcommands,
 						pLocal->GetShootPos().DistTo(tTarget.m_pEntity->m_vecOrigin())));
 				}
