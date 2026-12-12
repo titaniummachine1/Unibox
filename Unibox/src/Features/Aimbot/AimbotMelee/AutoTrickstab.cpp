@@ -18,6 +18,7 @@
 #include "../../Createmove/CommandMovement.h"
 #include "MeleeSwingTrace.h"
 #include "../../EnginePrediction/EnginePrediction.h"
+#include "../../EnginePrediction/Doors.h"
 #include <chrono>
 
 #define TRICKSTAB_SCORE_DIST 120.f
@@ -538,6 +539,7 @@ bool MeleeEngineStep(CTFPlayer* pLocal, MoveStorage& tStorage, int iSequence, in
 	I::Prediction->SetLocalViewAngles(tCmd.viewangles);
 
 	F::EnginePrediction.AdjustPlayers(pLocal);
+	F::Doors.Pose(iSequence + iStep);
 	CMoveData tMove = {};
 	I::Prediction->SetupMove(pLocal, &tCmd, I::MoveHelper, &tMove);
 	// Carry the jump edge-lock across steps exactly as consecutive real commands
@@ -546,6 +548,8 @@ bool MeleeEngineStep(CTFPlayer* pLocal, MoveStorage& tStorage, int iSequence, in
 	tMove.m_nOldButtons = mv.m_nOldButtons;
 	I::GameMovement->ProcessMovement(pLocal, &tMove);
 	I::Prediction->FinishMove(pLocal, &tCmd, &tMove);
+	F::Doors.RecordPredicted(iSequence + iStep, pLocal);
+	F::Doors.Restore();
 	mv.m_nOldButtons = tMove.m_nOldButtons;
 	F::EnginePrediction.RestorePlayers();
 
