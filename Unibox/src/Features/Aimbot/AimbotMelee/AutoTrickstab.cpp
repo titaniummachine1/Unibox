@@ -353,6 +353,12 @@ static bool s_bEngineStepDucked = false, s_bEngineStepDucking = false;
 static float s_flEngineStepDucktime = 0.f, s_flEngineStepDuckJumpTime = 0.f, s_flEngineStepDuckTimer = 0.f;
 static int s_iEngineStepAirDucked = 0;
 static Vec3 s_vEngineStepViewOff = {};
+// TF_COND_SHIELD_CHARGE=17 (<32): InCond reads m_ConditionList bits
+// (_condition_bits), which has no DEFINE_PRED_FIELD - the pred-copy restore
+// in End does not restore it, so cond-posing during steps leaks into the
+// live entity (prediction charges at 750 while the server walks at ~310,
+// rc ent2). Save/restore both cond words explicitly like duck state.
+static int s_iEngineStepCond = 0, s_iEngineStepCondBits = 0;
 
 // Server snapshot (filled by CPrediction_RunSimulation at the first
 // replayed command of each prediction pass). Forecast init restores this
@@ -438,6 +444,8 @@ bool MeleeRestoreServerSnapshot(CTFPlayer* pLocal)
 	pLocal->m_nAirDucked() = tSnap.m_iAirDucked;
 	pLocal->m_vecViewOffset() = tSnap.m_vViewOffset;
 	pLocal->m_surfaceFriction() = tSnap.m_flSurfaceFriction;
+	pLocal->m_nPlayerCond() = tSnap.m_nCond;
+	pLocal->_condition_bits() = tSnap.m_nCondBits;
 	// index 0 = worldspawn (valid ground); -1 = airborne/none. Treating 0
 	// as none Terms the handle -> CheckJumpButton sees NULL ground and
 	// blocks jumps (gamemovement.cpp:2395).
@@ -480,6 +488,8 @@ bool MeleeEngineBegin(CTFPlayer* pLocal, int iSequence)
 	s_flEngineStepDuckTimer = pLocal->m_flDuckTimer();
 	s_iEngineStepAirDucked = pLocal->m_nAirDucked();
 	s_vEngineStepViewOff = pLocal->m_vecViewOffset();
+	s_iEngineStepCond = pLocal->m_nPlayerCond();
+	s_iEngineStepCondBits = pLocal->_condition_bits();
 	s_vEngineStepOrg = pLocal->m_vecOrigin();
 	s_vEngineStepAbsOrg = pLocal->GetAbsOrigin();
 	s_vEngineStepVel = pLocal->m_vecVelocity();
@@ -531,6 +541,8 @@ void MeleeEngineEnd(CTFPlayer* pLocal)
 	pLocal->m_flDuckTimer() = s_flEngineStepDuckTimer;
 	pLocal->m_nAirDucked() = s_iEngineStepAirDucked;
 	pLocal->m_vecViewOffset() = s_vEngineStepViewOff;
+	pLocal->m_nPlayerCond() = s_iEngineStepCond;
+	pLocal->_condition_bits() = s_iEngineStepCondBits;
 }
 
 // One tick of the walk: load the planned state, run the game's movement, read the
