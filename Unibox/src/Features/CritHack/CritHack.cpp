@@ -145,7 +145,13 @@ void CCritHack::UpdateWeaponInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 	{
 		static auto pBucketDef = H::ConVars.FindVar("tf_weapon_criticals_bucket_default");
 		const bool bWasInit = s_flSimBucket < 0.f;
-		s_flSimBucket = pBucketDef ? pBucketDef->GetFloat() : 300.f;
+		// Fresh weapon (constructor sets checks=1): server bucket is the
+		// convar default. Pre-existing weapon at DLL load: the true bucket
+		// persisted across reloads and drained - init LOW (0). Overstating
+		// is the killer (snapshot available>1 + server denial); understating
+		// is safe (snapshot<=1, refill deposits + outcome reconciliation
+		// heal the sim upward to truth).
+		s_flSimBucket = bWasInit && iCritChecks > 1 ? 0.f : (pBucketDef ? pBucketDef->GetFloat() : 300.f);
 		s_pSimWeapon = pWeapon;
 		g_CombatTelemetry.LogEventNow("CRIT_RESET", std::format(
 			"{{\"why\":\"{}\",\"bucket\":{:.1f},\"checks\":{},\"lastChecks\":{}}}",
