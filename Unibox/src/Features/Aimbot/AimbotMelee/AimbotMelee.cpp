@@ -548,6 +548,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	const int iSwingPredSeq = I::ClientState ? I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1 : 0;
 	SwingPredEngineGuard_t tSwingPredGuard{ pLocal, iSwingPredSeq > 0 && MeleeEngineBegin(pLocal, iSwingPredSeq) };
 
+	m_vForecastPackets.clear();
 	int iMax = std::max(m_iSimulatedTicks, m_iDoubletapTicks), iTicks = iMax; bool bSwung = false;
 	Vec3 vLocalOrigin = mMoveStorage[pLocal->entindex()].m_MoveData.m_vecAbsOrigin;
 	const int iResolveAt = std::clamp(iSmackLeft, 0, iMax);
@@ -598,6 +599,10 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			if (m_iDoubletapTicks && bSimAntiWarp)
 				F::Ticks.AntiWarp(pLocal, pCmd->viewangles.y, tMoveStorage.m_MoveData.m_flForwardMove, tMoveStorage.m_MoveData.m_flSideMove, iMax - i - 1);
 
+			// Packet capture (user): the exact cmd fields this tick steps with.
+			m_vForecastPackets.push_back({ tMoveStorage.m_MoveData.m_flForwardMove, tMoveStorage.m_MoveData.m_flSideMove,
+				tMoveStorage.m_flViewYaw, tMoveStorage.m_MoveData.m_vecViewAngles.x, tMoveStorage.m_MoveData.m_nButtons });
+
 			if (tSwingPredGuard.bOn)
 			{
 				// Engine-step charge ticks too (cond forced per tick, restored
@@ -623,6 +628,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			vLocalOrigin = tMoveStorage.m_MoveData.m_vecAbsOrigin;
 			if (i + 1 == iResolveAt)
 				vResolveOrigin = vLocalOrigin;
+				m_iForecastResolveIdx = i;
 			m_bSimulatedLocal = true;
 		}
 
@@ -1417,15 +1423,17 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 	const bool bWarpOwned = m_iWarpPlanSequence && iSequence == m_iWarpPlanSequence;
 	if (bWarpOwned)
 		PlantWarpRecorded(pCmd, m_vWarpCurrentMove);
-	else if (m_iPressReplayTicks > 0)
+	else if (m_iPressReplayIdx < int(m_vPressPlanPackets.size()))
 	{
-		// Press replay (user): execute the forecast inputs verbatim every
-		// tick of the swing window - rig steering / user keys must not
-		// rewrite the path the press was proven on. Same world-wishdir
-		// projection warp plans use; highest movement priority.
-		pCmd->viewangles.y = m_flPressReplayYaw;
-		PlantWarpRecorded(pCmd, m_vPressReplayMove);
-		--m_iPressReplayTicks;
+		// Packet-verbatim execution (user): send the exact cmd fields the
+		// plan simulation stepped - no reconstruction. IN_ATTACK stays
+		// owned by press logic; plan attack2/jump pass through.
+		const auto& tPk = m_vPressPlanPackets[size_t(m_iPressReplayIdx++)];
+		pCmd->forwardmove = tPk.m_flFwd;
+		pCmd->sidemove = tPk.m_flSide;
+		pCmd->viewangles.y = tPk.m_flYaw;
+		pCmd->viewangles.x = tPk.m_flPitch;
+		pCmd->buttons = (pCmd->buttons & IN_ATTACK) | (tPk.m_iButtons & ~IN_ATTACK);
 	}
 	if (!bWarpOwned)
 		return;
@@ -3789,9 +3797,15 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		{
 			const float flYawR = Math::Deg2Rad(pCmd->viewangles.y);
 			const float flCR = cosf(flYawR), flSR = sinf(flYawR);
-			m_vPressReplayMove = m_vForecastWishWorld; // exact continuation inputs (see UpdateInfo)
-			m_iPressReplayTicks = MeleeTiming::ResolveCommands(pWeapon);
-			m_flPressReplayYaw = tTarget.m_vAngleTo.y;
+			m_vPressPlanPackets = m_vForecastPackets;
+			m_iPressReplayIdx = 1; // packet 0 = press tick (executed by press block)
+			if (m_iForecastResolveIdx >= 0 && size_t(m_iForecastResolveIdx) < m_vPressPlanPackets.size())
+			{
+				// Resolving tick carries the solved aim (trace direction), all
+				// other packets stay bit-identical to the simulation inputs.
+				m_vPressPlanPackets[size_t(m_iForecastResolveIdx)].m_flYaw = tTarget.m_vAngleTo.y;
+				m_vPressPlanPackets[size_t(m_iForecastResolveIdx)].m_flPitch = tTarget.m_vAngleTo.x;
+			}
 			// Truth capture HERE: the G::Attacking==1 block below never runs on
 			// demo press ticks (IsAttacking for melee = smack-tick equality).
 			m_iTruthEnt = tTarget.m_pEntity->entindex();
