@@ -731,7 +731,7 @@ bool CAimbotMelee::CanBackstab(CBaseEntity* pTarget, CTFPlayer* pLocal, CTFWeapo
 	return true;
 }
 
-int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
+int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pWeapon, bool bStampContext)
 {
 	PERF_SCOPE("Melee.CanHit");
 	if (Vars::Aimbot::General::Ignore.Value & Vars::Aimbot::General::IgnoreEnum::Unsimulated && H::Entities.GetChoke(tTarget.m_pEntity->entindex()) > Vars::Aimbot::General::TickTolerance.Value)
@@ -751,8 +751,13 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	}
 	// First-try margin is applied PER RECORD below (forecast records
 	// only): real backtrack records are server-exact poses and need the
-	// full range (RC stamp eligibility); future sim records carry
-	// extrapolation error and must connect at 85%.
+	// full range ONLY when the press plants tick_count to the record
+	// (RC stamp / warp solve / DT-shifted press; bStampContext or DT ticks
+	// available): the server then poses the foe exactly at the record.
+	// An unshifted ordinary press resolves against the resolve-time pose,
+	// so real records need the margin too - telemetry: full-range
+	// real-record presses at ~127/128hu whiffed on interp/ping pose error.
+	// Future sim records always carry extrapolation error: 70%.
 	Vec3 vSwingMins = { -flHull, -flHull, -flHull };
 	Vec3 vSwingMaxs = { flHull, flHull, flHull };
 	auto& vSimRecords = m_mRecordMap[tTarget.m_pEntity->entindex()];
@@ -927,7 +932,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			// player: 100% fidelity melee hit check, shared by the general melee
 			// aimbot, AutoWarp (SolveWarpAim) and charge reach. Target is already
 			// posed to the record above; the helper poses/restores the local player.
-			const float flTraceRange = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f ? flRange * 0.70f : flRange;
+			const float flTraceRange = (pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f || (!bStampContext && !m_iDoubletapTicks)) ? flRange * 0.70f : flRange;
 			bReturn = MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange, false);
 
 			if (bReturn && bBackstab)
@@ -968,7 +973,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			auto vAngle = Math::CalcAngle(m_vEyePos, tTarget.m_vPos);
 			Aim(G::CurrentUserCmd->viewangles, vAngle, tTarget.m_vAngleTo);
 
-			const float flTraceRange2 = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f ? flRange * 0.70f : flRange;
+			const float flTraceRange2 = (pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f || (!bStampContext && !m_iDoubletapTicks)) ? flRange * 0.70f : flRange;
 			if (MeleeGameSwingTrace(pWeapon, pLocal, tTarget.m_pEntity, m_vEyePos, tTarget.m_vAngleTo, flTraceRange2, false))
 				return 2;
 		}
@@ -1136,7 +1141,7 @@ bool CAimbotMelee::SolveWarpAim(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponB
 	m_iSimulatedTicks = m_iSwingTicks = 0;
 	m_iDoubletapTicks = 0;
 	m_bWarpSolving = true;
-	const int iResult = CanHit(tTarget, pLocal, pWeapon);
+	const int iResult = CanHit(tTarget, pLocal, pWeapon, true); // warp solve plants the record tick at commit - server-exact
 	m_bWarpSolving = false;
 	return iResult == 1;
 }
@@ -3298,7 +3303,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 
 		for (auto& tTarget : vTargets)
 		{
-			if (CanHit(tTarget, pLocal, pWeapon) != 1)
+			if (CanHit(tTarget, pLocal, pWeapon, true) != 1) // stamp context: tick_count planted to record - server-exact, full range
 				continue;
 			// Reverse causality only commits to a record the SERVER has. A forecast can be
 			// proven client-side and still be refused server-side, which is exactly how a
