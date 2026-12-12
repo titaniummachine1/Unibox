@@ -2235,9 +2235,16 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		return false;
 
 	int iCooldownTicks = 0;
-	if (pWeapon->m_flSmackTime() >= 0.f || !G::CanPrimaryAttack)
+	if (pWeapon->m_flSmackTime() >= 0.f)
 	{
-		const float flReadyAt = std::max(pWeapon->m_flNextPrimaryAttack(), pWeapon->m_flSmackTime());
+		// Smack windup in flight: never plan over it — the previous swing may
+		// kill the target mid-execution (respawn teleport under the commit).
+		s_bSkipPlain = false;
+		return false;
+	}
+	if (!G::CanPrimaryAttack)
+	{
+		const float flReadyAt = pWeapon->m_flNextPrimaryAttack();
 		iCooldownTicks = std::max(int(ceilf((flReadyAt - I::GlobalVars->curtime) / TICK_INTERVAL)), 0);
 		if (iCooldownTicks + iSmackTicks + 1 > iMaxPacket)
 		{
