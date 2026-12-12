@@ -4082,7 +4082,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_vTruthPressEye = pLocal->GetShootPos();
 			m_vTruthPressVel = pLocal->m_vecVelocity();
 			m_iTruthCond = pLocal->InCond(TF_COND_SHIELD_CHARGE) ? 1 : 0;
-			g_CombatTelemetry.LogEvent("MELEE_TRUTH_CAPTURE", std::format(
+			g_CombatTelemetry.LogEventNow("MELEE_TRUTH_CAPTURE", std::format(
 				"{{\"ent\":{},\"tick\":{},\"pred\":{},\"cond\":{},\"bank\":{},\"willArm\":{},\"guard\":{},\"recTick\":{},\"posed\":[{:.1f},{:.1f},{:.1f}],\"fEye\":[{:.1f},{:.1f},{:.1f}],\"pEye\":[{:.1f},{:.1f},{:.1f}],\"gLerp\":{},\"sLerp\":{},\"vFrac\":{:.3f},\"vDist\":{:.1f},\"pVel\":[{:.1f},{:.1f},{:.1f}],\"sOrg\":[{:.1f},{:.1f},{:.1f}],\"sVel\":[{:.1f},{:.1f},{:.1f}],\"duck\":{},\"duckT\":{:.3f},\"duckJ\":{:.3f},\"voZ\":{:.1f},\"netOrg\":[{:.1f},{:.1f},{:.1f}]}}",
 				m_iTruthEnt, m_iTruthTick, m_iTruthPred, m_iTruthCond,
 				F::Ticks.m_iShiftedTicks, m_bWillArmDT ? 1 : 0, m_iDTGuardFoeOff,
