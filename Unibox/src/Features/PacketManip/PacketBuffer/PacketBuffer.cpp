@@ -638,44 +638,11 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 						pCmd->command_number = iCritCmd;
 					}
 
-					// Does the written seed actually roll a crit server-side? Test
-					// the exact value with the melee mask at the 1.0x bound - the
-					// same roll the server makes (tf_weaponbase_melee.cpp:1080-1102)
-					// at minimum multiplier, so it holds at any server crit mult.
-					bool bSeedCrit = false;
+					// Book the exact bucket transaction against the sim (the client
+					// netvar bucket is frozen; CritHack's sim is the only tracked
+					// copy). Same shared helper as live swings.
 					if (iCritCmd > 0)
-					{
-						const int iMask = (pWeapon->entindex() << 16) | (I::EngineClient->GetLocalPlayer() << 8);
-						SDK::RandomSeed((iCritSeed ^ iMask) & std::numeric_limits<int>::max());
-						bSeedCrit = SDK::RandomInt(0, 9999)
-							< 1500.f * SDK::AttribHookValue(1.f, "mult_crit_chance", pWeapon);
-					}
-
-					// Mirror the server bucket transaction for this press on the
-					// client weapon. m_flCritTokenBucket is neither networked nor in
-					// the prediction copy - it only moves when the local crit helper
-					// runs, which RC presses never do - so without this the crit
-					// indicator and refill read a frozen bucket. Same order as the
-					// server helper: deposit weapon damage first, then withdraw the
-					// melee crit cost (damage * 3 * 0.5) iff a crit seed was written
-					// and the bucket affords it.
-					{
-						static auto sv_bucket_cap = H::ConVars.FindVar("tf_weapon_criticals_bucket_cap");
-						static auto sv_bucket_bottom = H::ConVars.FindVar("tf_weapon_criticals_bucket_bottom");
-						const float flCap = sv_bucket_cap ? sv_bucket_cap->GetFloat() : 1000.f;
-						const float flBottom = sv_bucket_bottom ? sv_bucket_bottom->GetFloat() : -250.f;
-						const float flDamage = pWeapon->GetDamage();
-						float& flBucket = pWeapon->m_flCritTokenBucket();
-						if (flBucket < flCap)
-							flBucket = std::min(flBucket + flDamage, flCap);
-						const float flCost = flDamage * 3.f * 0.5f;
-						if (bSeedCrit && flCost <= flBucket)
-						{
-							flBucket -= flCost;
-							if (flBucket < flBottom)
-								flBucket = flBottom;
-						}
-					}
+						F::CritHack.BookSwingTransaction(iCritCmd, 1, pLocal, pWeapon);
 				}
 			}
 		}, false))

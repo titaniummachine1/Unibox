@@ -30,6 +30,13 @@
 static float s_flSimBucket = -1.f;
 static void* s_pSimWeapon = nullptr;
 static bool s_bSimWasAlive = false;
+// Last booked swing awaiting its server outcome (player_hurt reconcile).
+static bool s_bTxnPending = false;
+static bool s_bTxnGrant = false;
+static bool s_bTxnRolledCrit = false;
+static bool s_bTxnCharge = false;
+static int s_iTxnWeaponID = 0;
+static float s_flTxnBefore = 0.f;
 
 int CCritHack::GetCritCommand(CTFWeaponBase* pWeapon, int iCommandNumber, bool bCrit, bool bSafe)
 {
@@ -109,6 +116,7 @@ void CCritHack::UpdateWeaponInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 	pStaticWeapon = pWeapon;
 
 	static float flStaticBucket = 0.f;
+	static float flStaticSimBucket = -999.f;
 	const float flLastBucket = flStaticBucket;
 	const float flBucket = pWeapon->m_flCritTokenBucket();
 	flStaticBucket = flBucket;
@@ -123,7 +131,7 @@ void CCritHack::UpdateWeaponInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 	const int iCritSeedRequests = pWeapon->m_nCritSeedRequests();
 	iStaticCritSeedRequests = iCritSeedRequests;
 
-	if (pWeapon == pOldWeapon && flBucket == flLastBucket && iCritChecks == iLastCritChecks && iCritSeedRequests == iLastCritSeedRequests)
+	if (pWeapon == pOldWeapon && flBucket == flLastBucket && iCritChecks == iLastCritChecks && iCritSeedRequests == iLastCritSeedRequests && s_flSimBucket == flStaticSimBucket)
 		return;
 
 	// Server resets the bucket ONLY in the weapon constructor
@@ -245,6 +253,7 @@ void CCritHack::UpdateWeaponInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 	m_iPotentialCrits = iPotentialCrits;
 	m_iAvailableCrits = iAvailableCrits;
 	m_iNextCrit = iNextCrit;
+	flStaticSimBucket = s_flSimBucket;
 }
 
 int CritTotals_t::Total() const
@@ -935,49 +944,10 @@ void CCritHack::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 		}
 		// Exact bucket transaction (server order: deposit base damage, roll
 		// from FINAL wire number, withdraw iff granted+afforded). Charge crits
-		// (cond survives initiation) bypass deposit+bucket entirely.
-		if (bAttacking && pWeapon->m_flSmackTime() < 0.f && s_flSimBucket >= 0.f)
-		{
-			bool bChargeCrit = false;
-			if (pLocal->InCond(TF_COND_SHIELD_CHARGE))
-			{
-				bool bCancels = true;
-				auto& vWear = pLocal->m_hMyWearables();
-				for (int i = 0; i < vWear.Count(); ++i)
-				{
-					auto pW = vWear[i].Get();
-					if (pW && pW->GetClassID() == ETFClassID::CTFWearableDemoShield)
-						bCancels = SDK::AttribHookValue(0, "attack_not_cancel_charge", pW) <= 0;
-				}
-				bChargeCrit = !bCancels;
-			}
-			if (!bChargeCrit)
-			{
-				static auto pBucketCap = H::ConVars.FindVar("tf_weapon_criticals_bucket_cap");
-				static auto pBucketBottom = H::ConVars.FindVar("tf_weapon_criticals_bucket_bottom");
-				const float flCapS = pBucketCap ? pBucketCap->GetFloat() : 1000.f;
-				const float flBefore = s_flSimBucket;
-				if (s_flSimBucket < flCapS)
-					s_flSimBucket = std::min(s_flSimBucket + m_flDamage, flCapS);
-				SDK::RandomSeed(CommandToSeed(pCmd->command_number));
-				const int iRoll = SDK::RandomInt(0, WEAPON_RANDOM_RANGE - 1);
-				const bool bGrant = IsCritCommand(pCmd->command_number, pWeapon, true, false) && m_flCost <= s_flSimBucket;
-				if (bGrant)
-				{
-					s_flSimBucket -= m_flCost;
-					s_flSimBucket = std::max(s_flSimBucket, pBucketBottom ? pBucketBottom->GetFloat() : -250.f);
-				}
-				g_CombatTelemetry.LogEventNow("CRIT_TXN", std::format(
-					"{{\"wire\":{},\"req\":{},\"roll\":{},\"grant\":{},\"dep\":{:.1f},\"cost\":{:.1f},\"before\":{:.1f},\"after\":{:.1f},\"charge\":0}}",
-					pCmd->command_number, iRequest, iRoll, bGrant ? 1 : 0, m_flDamage, m_flCost, flBefore, s_flSimBucket));
-			}
-			else
-			{
-				g_CombatTelemetry.LogEventNow("CRIT_TXN", std::format(
-					"{{\"wire\":{},\"req\":{},\"roll\":-1,\"grant\":1,\"dep\":0.0,\"cost\":0.0,\"before\":{:.1f},\"after\":{:.1f},\"charge\":1}}",
-					pCmd->command_number, iRequest, s_flSimBucket, s_flSimBucket));
-			}
-		}
+		// (cond survives initiation) bypass deposit+bucket entirely. Shared
+		// with the RC stamp path so every swing books exactly once.
+		if (bAttacking && pWeapon->m_flSmackTime() < 0.f)
+			BookSwingTransaction(pCmd->command_number, iRequest, pLocal, pWeapon);
 	}
 	else if (Vars::Misc::Game::AntiCheatCritHack.Value)
 	{
@@ -988,6 +958,57 @@ void CCritHack::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 			G::PSilentAngles = false;
 		}
 	}
+}
+
+void CCritHack::BookSwingTransaction(int iWireCmdNumber, int iRequest, CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
+{
+	if (!pLocal || !pWeapon || s_flSimBucket < 0.f)
+		return;
+	bool bChargeCrit = false;
+	if (pLocal->InCond(TF_COND_SHIELD_CHARGE))
+	{
+		bool bCancels = true;
+		auto& vWear = pLocal->m_hMyWearables();
+		for (int i = 0; i < vWear.Count(); ++i)
+		{
+			auto pW = vWear[i].Get();
+			if (pW && pW->GetClassID() == ETFClassID::CTFWearableDemoShield)
+				bCancels = SDK::AttribHookValue(0, "attack_not_cancel_charge", pW) <= 0;
+		}
+		bChargeCrit = !bCancels;
+	}
+	s_bTxnPending = true;
+	s_bTxnCharge = bChargeCrit;
+	s_bTxnGrant = bChargeCrit;
+	s_bTxnRolledCrit = bChargeCrit;
+	s_iTxnWeaponID = pWeapon->GetWeaponID();
+	s_flTxnBefore = s_flSimBucket;
+	if (bChargeCrit)
+	{
+		g_CombatTelemetry.LogEventNow("CRIT_TXN", std::format(
+			"{{\"wire\":{},\"req\":{},\"roll\":-1,\"grant\":1,\"dep\":0.0,\"cost\":0.0,\"before\":{:.1f},\"after\":{:.1f},\"charge\":1}}",
+			iWireCmdNumber, iRequest, s_flSimBucket, s_flSimBucket));
+		return;
+	}
+	static auto pBucketCap = H::ConVars.FindVar("tf_weapon_criticals_bucket_cap");
+	static auto pBucketBottom = H::ConVars.FindVar("tf_weapon_criticals_bucket_bottom");
+	const float flCapS = pBucketCap ? pBucketCap->GetFloat() : 1000.f;
+	const float flBefore = s_flSimBucket;
+	if (s_flSimBucket < flCapS)
+		s_flSimBucket = std::min(s_flSimBucket + m_flDamage, flCapS);
+	SDK::RandomSeed(CommandToSeed(iWireCmdNumber));
+	const int iRoll = SDK::RandomInt(0, WEAPON_RANDOM_RANGE - 1);
+	s_bTxnRolledCrit = IsCritCommand(iWireCmdNumber, pWeapon, true, false);
+	const bool bGrant = s_bTxnRolledCrit && m_flCost <= s_flSimBucket;
+	if (bGrant)
+	{
+		s_flSimBucket -= m_flCost;
+		s_flSimBucket = std::max(s_flSimBucket, pBucketBottom ? pBucketBottom->GetFloat() : -250.f);
+	}
+	s_bTxnGrant = bGrant;
+	g_CombatTelemetry.LogEventNow("CRIT_TXN", std::format(
+		"{{\"wire\":{},\"req\":{},\"roll\":{},\"grant\":{},\"dep\":{:.1f},\"cost\":{:.1f},\"before\":{:.1f},\"after\":{:.1f},\"charge\":0}}",
+		iWireCmdNumber, iRequest, iRoll, bGrant ? 1 : 0, m_flDamage, m_flCost, flBefore, s_flSimBucket));
 }
 
 int CCritHack::PredictCmdNum(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
@@ -1143,6 +1164,33 @@ void CCritHack::Event(IGameEvent* pEvent, uint32_t uHash, CTFPlayer* pLocal)
 			break;
 		}
 
+		// Bucket outcome reconciliation: the server verdict on our last
+		// booked swing pins the sim bucket to a consistent range (the
+		// true bucket is unobservable client-side; init/reset drift).
+		if (pWeapon && pWeapon->GetSlot() == SLOT_MELEE && s_bTxnPending && s_iTxnWeaponID == iWeaponID && !pLocal->IsCritBoosted())
+		{
+			s_bTxnPending = false;
+			const float flSimBefore = s_flSimBucket;
+			if (bCrit && !s_bTxnGrant && !s_bTxnCharge)
+			{
+				// Server granted a crit the sim denied: force its withdraw.
+				static auto pBucketBottomR = H::ConVars.FindVar("tf_weapon_criticals_bucket_bottom");
+				s_flSimBucket -= m_flCost;
+				s_flSimBucket = std::max(s_flSimBucket, pBucketBottomR ? pBucketBottomR->GetFloat() : -250.f);
+			}
+			else if (!bCrit && s_bTxnGrant && !s_bTxnCharge)
+			{
+				// Server denied a crit the sim granted: true post-swing
+				// bucket is below the withdraw cost.
+				s_flSimBucket = std::min(s_flSimBucket, m_flCost - 1.f);
+			}
+			if (s_flSimBucket != flSimBefore)
+			{
+				g_CombatTelemetry.LogEventNow("CRIT_RECONCILE", std::format(
+					"{{\"crit\":{},\"grantBooked\":{},\"rolled\":{},\"before\":{:.1f},\"after\":{:.1f}}}",
+					bCrit ? 1 : 0, s_bTxnGrant ? 1 : 0, s_bTxnRolledCrit ? 1 : 0, flSimBefore, s_flSimBucket));
+			}
+		}
 		m_tHistory.Add(iDamage, pWeapon && pWeapon->GetSlot() == SLOT_MELEE, bCrit && !pLocal->IsCritBoosted(), I::GlobalVars->realtime);
 		return;
 	}

@@ -143,6 +143,9 @@ public:
 
 	bool WeaponCanCrit(CTFWeaponBase* pWeapon, bool bWeaponOnly = false);
 	int PredictCmdNum(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd);
+	// Exact bucket transaction for a swing whose final wire command number
+	// is known (live Run path and RC stamp path share this one booking).
+	void BookSwingTransaction(int iWireCmdNumber, int iRequest, CTFPlayer* pLocal, CTFWeaponBase* pWeapon);
 	bool ShouldForceEffects(CTFPlayer* pLocal);
 	
 	bool m_bForce = false;
