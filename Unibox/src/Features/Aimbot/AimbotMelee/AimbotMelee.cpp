@@ -845,7 +845,13 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	// vars AND not charge-busy AND charge cannot legally initiate) resolve
 	// against the record pose server-side: full range is server-exact. All
 	// other presses resolve vs the resolve-time pose: margins apply.
-	const bool bTickPlanted = bStampContext || F::Ticks.m_bDoubletap || m_bWillArmDT;
+	// Tick-planted = resolving cmd's tick_count is planted/shifted by construction
+	// (stamp/warp plants, or a DT burst already executing). DT-ARMABLE does NOT
+	// count: burst spend is bank-reserve (~13 cmds < 14 resolve offset), so the
+	// smack resolves on the first NATURAL cmd after the burst at the resolve-
+	// time pose - telemetry: burst ctc frozen 12 cmds (ent8), resolving cmd
+	// natural -> every pred0 DT press whiffed, every pred1 press hit.
+	const bool bTickPlanted = bStampContext || F::Ticks.m_bDoubletap;
 	Vec3 vSwingMins = { -flHull, -flHull, -flHull };
 	Vec3 vSwingMaxs = { flHull, flHull, flHull };
 	auto& vSimRecords = m_mRecordMap[tTarget.m_pEntity->entindex()];
@@ -1408,10 +1414,7 @@ void CAimbotMelee::FinalizePlannedMovement(CUserCmd* pCmd)
 	auto pWeapon = H::Entities.GetWeapon();
 	if (m_iTruthTick >= 0 && pLocal && pWeapon)
 	{
-		if ((++m_iTruthAge % 50) == 0)
-			g_CombatTelemetry.LogEvent("MELEE_TRUTH_STATE", std::format(
-				"{{\"ent\":{},\"age\":{},\"tc\":{},\"tick\":{},\"want\":{},\"captured\":{}}}", m_iTruthEnt, m_iTruthAge, I::GlobalVars->tickcount, m_iTruthTick, m_iTruthTick + MeleeTiming::ResolveCommands(pWeapon), m_bTruthEyeCaptured));
-		if (m_iTruthAge > 250)
+		if (++m_iTruthAge > 250)
 			{
 				g_CombatTelemetry.LogEvent("MELEE_TRUTH_TIMEOUT", std::format(
 					"{{\"ent\":{},\"tick\":{},\"captured\":{}}}", m_iTruthEnt, m_iTruthTick, m_bTruthEyeCaptured));
