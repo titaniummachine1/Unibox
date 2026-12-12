@@ -3782,17 +3782,15 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 				int iContact = -1;
 				if (!MeleeContactInEngine(pLocal, pWeapon, tTarget.m_pEntity, iDepth + iLead, &iContact)) // anticipatory: open early enough for the fill to complete before contact
 					continue;
-				// Save-point rule (user): the buffer is a temporal save point -
-				// open the window as soon as a hit inside ONE windup (13 next
-				// ticks + this one) is physically possible under the optimistic
-				// flat-out assumption, timed so the fill completes by the press
-				// slot (contact - lead): open when earliest <= 2*lead - 1 (one
-				// tick earlier than the fill deadline). Opening later than
-				// that is unstampable forever; contact already inside the lead
-				// means the press slot has passed - the ordinary press owns it.
-				if (const int iEarliest = MeleeEarliestContact(pLocal, pWeapon, tTarget.m_pEntity, iDepth); iEarliest < 0 || iEarliest > 2 * iLead - 1)
-					continue;
-				if (iContact < iLead - 1)
+				// Optimistic bound (PASS-era gate, restored): even flat-out from
+				// this instant, the earliest possible contact must still leave
+				// a full windup of fill ahead of it - otherwise the backdated
+				// press can never be written a windup before the swing connects
+				// and the window only churns. (Save-point early-open variant
+				// regressed ladd-rc: stamp validates current-eye vs record, so
+				// contact-27 openings fill and release before the foe is ever
+				// within stamp range.)
+				if (const int iEarliest = MeleeEarliestContact(pLocal, pWeapon, tTarget.m_pEntity, iDepth); iEarliest < iLead)
 					continue;
 				// Contact forecast inside the horizon: tell Ticks to stop
 				// recharge-choking so the stream is clean for PrimeMeleeHold
