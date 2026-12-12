@@ -1170,12 +1170,33 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 			const int iLatTicks = I::EngineClient->GetNetChannelInfo()
 				? std::max(TIME_TO_TICKS(std::max(I::EngineClient->GetNetChannelInfo()->GetLatency(FLOW_OUTGOING), 0.f)), 0) : 0;
 			const int iRecAge = std::max(0, I::GlobalVars->tickcount - pRecord->m_nTick - iLatTicks);
-			iExactK = std::clamp(iRecAge + 1, 2, 3);
+			iExactK = std::clamp(iRecAge + 1, 1, 3);
 			m_iExactK = iExactK;
 		}
-		const Vec3 vRecOrigin = bPlantExact
-			? pRecord->m_vOrigin + pRecord->m_vVelocity * (float(iExactK) * TICK_INTERVAL)
-			: pRecord->m_vOrigin;
+		// Foe pose at rec+K: velocity + acceleration terms from the record
+		// trajectory (prev record by simtime). Turns/jump onsets inside the
+		// extrapolation window are the residual (ent11 plain whiff).
+		Vec3 vAccel = {};
+		if (bPlantExact)
+		{
+			const TickRecord* pPrevRec = nullptr;
+			for (const auto pR : vRecords)
+			{
+				if (pR->m_flSimTime < pRecord->m_flSimTime - 1e-4f && (!pPrevRec || pR->m_flSimTime > pPrevRec->m_flSimTime))
+					pPrevRec = pR;
+			}
+			if (pPrevRec && pRecord->m_flSimTime > pPrevRec->m_flSimTime)
+			{
+				vAccel = (pRecord->m_vVelocity - pPrevRec->m_vVelocity) / (pRecord->m_flSimTime - pPrevRec->m_flSimTime);
+				const float flALen = vAccel.Length();
+				if (flALen > 4000.f)
+					vAccel *= 4000.f / flALen;
+			}
+		}
+		const float flKT = float(bPlantExact ? iExactK : 0) * TICK_INTERVAL;
+		const Vec3 vRecOrigin = pRecord->m_vOrigin + pRecord->m_vVelocity * flKT + vAccel * (0.5f * flKT * flKT);
+		if (bPlantExact)
+			m_vExactPose = vRecOrigin;
 		const Vec3 vBoxMins = vRecOrigin + pRecord->m_vMins, vBoxMaxs = vRecOrigin + pRecord->m_vMaxs;
 		const Vec3 vBodyClosest = m_vEyePos.Clamp(vBoxMins, vBoxMaxs);
 		const Vec3 vEpsilon = { 0.03125f, 0.03125f, 0.03125f };
@@ -4056,7 +4077,7 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			m_vTruthVel = tTarget.m_pRecord ? tTarget.m_pRecord->m_vVelocity : Vec3{};
 			m_iMeleePlantRecordTick = (m_bExactRewind && tTarget.m_bBacktrack && tTarget.m_pRecord) ? tTarget.m_pRecord->m_nTick : -1;
 			if (m_iMeleePlantRecordTick > 0 && tTarget.m_pRecord)
-				m_vTruthPosed += tTarget.m_pRecord->m_vVelocity * (float(m_iExactK) * TICK_INTERVAL); // truth pose == planted pose
+				m_vTruthPosed = m_vExactPose; // truth pose == validation pose (computed once in CanHit)
 			m_vTruthForecastEye = m_vEyePos;
 			m_vTruthPressEye = pLocal->GetShootPos();
 			m_vTruthPressVel = pLocal->m_vecVelocity();
