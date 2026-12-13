@@ -1299,7 +1299,10 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		// pose is the record itself, 0.0 error - aligned means 0.0).
 		// Extrapolation only ever covers unseen ticks (recAge>=2).
 		int iExactK = 3;
-		if (bPlantExact)
+		// Stamp context poses the foe at record+K too (same adaptive offset as
+		// exact-rewind presses): K=clamp(recAge-1,0,3) puts the pose at most
+		// 3 ticks past the record - unseen ticks only, seen ticks record-exact.
+		if (bPlantExact || bStampContext)
 		{
 			const int iLatTicks = I::EngineClient->GetNetChannelInfo()
 				? std::max(TIME_TO_TICKS(std::max(I::EngineClient->GetNetChannelInfo()->GetLatency(FLOW_OUTGOING), 0.f)), 0) : 0;
@@ -1311,7 +1314,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		// trajectory (prev record by simtime). Turns/jump onsets inside the
 		// extrapolation window are the residual (ent11 plain whiff).
 		Vec3 vAccel = {};
-		if (bPlantExact)
+		if (bPlantExact || bStampContext)
 		{
 			const TickRecord* pPrevRec = nullptr;
 			for (const auto pR : vRecords)
@@ -1327,7 +1330,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 					vAccel *= 8000.f / flALen;
 			}
 		}
-		const float flKT = float(bPlantExact ? iExactK : 0) * TICK_INTERVAL;
+		const float flKT = float((bPlantExact || bStampContext) ? iExactK : 0) * TICK_INTERVAL;
 		Vec3 vRecOrigin = pRecord->m_vOrigin + pRecord->m_vVelocity * flKT + vAccel * (0.5f * flKT * flKT);
 		if (bPlantExact)
 			m_vExactPose = vRecOrigin;
@@ -2861,6 +2864,8 @@ bool CAimbotMelee::RunAutoWarp(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 		// let warp replan next tick at its normal price.
 		if (F::PacketBuffer.MeleeHoldActive())
 			F::PacketBuffer.CancelMeleeHold("warp-bank");
+		else if (F::PacketBuffer.IsMeleeBufferArmed())
+			F::PacketBuffer.DrainSwingRoll();
 		return false;
 	}
 
@@ -3772,10 +3777,12 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		const int iDepth = std::max(PacketTiming::MaxHeld() - 1, iLead);
 		if (MeleeTiming::MeleeHoldAlways)
 		{
-			// DEBUG: hold permanently instead of arming on predicted contact. Same
-			// legal-swing gates as production (PrimeMeleeHold refuses during cooldown /
-			// mid-smack / dirty stream).
-			F::PacketBuffer.PrimeMeleeHold(iDepth);
+			// Permanent window: the rolling swing roll (started in PrePrediction)
+			// is the transport - each tick choked individually for the selected
+			// duration, the stamp slot always present. The batch hold is only a
+			// fallback for ticks where the roll could not start; never both.
+			if (!F::PacketBuffer.IsRollingActive())
+				F::PacketBuffer.PrimeMeleeHold(iDepth);
 		}
 		else
 		{
@@ -3858,6 +3865,10 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			// one - the stamp would whiff on a pose never verified.
 			if (TIME_TO_TICKS(I::GlobalVars->curtime - tTarget.m_pRecord->m_flSimTime) - TIME_TO_TICKS(F::Backtrack.GetFakeInterp()) > 12)
 				continue;
+			// Guard bound: drain-on-stamp sends press+resolving in one datagram this
+			// tick, so server age at the resolving cmd = recAge - K (+latency) -
+			// a few ticks, always inside the 200ms window. No depth term: nothing
+			// ages out alone after the stamp.
 
 			if (Vars::Aimbot::General::AimType.Value == Vars::Aimbot::General::AimTypeEnum::LegitForBots
 				&& !F::BotUtils.IsLegitAimReady(tTarget.m_pEntity->entindex()))
@@ -3918,8 +3929,10 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 			// server consumes cmd->tick_count as a tick and rejects anything not
 			// tick-quantized to its lagcomp window (player_lagcompensation.cpp).
 			// Record simtimes are floats - always convert via TIME_TO_TICKS first.
+			// Plant at the VALIDATED pose (record + K, the extrapolation CanHit
+			// traced): server targettick = plant - lerpTicks = pose tick.
 			const int iStampTick = tTarget.m_pRecord
-				? TIME_TO_TICKS(tTarget.m_pRecord->m_flSimTime) + TIME_TO_TICKS(F::Backtrack.GetFakeInterp())
+				? TIME_TO_TICKS(tTarget.m_pRecord->m_flSimTime) + m_iExactK + TIME_TO_TICKS(F::Backtrack.GetFakeInterp())
 				: 0;
 			// Melee crit is rolled on the PRESS command. CritHack runs its own swing
 			// initiation (bucket, request, safe seed search) on that command inside
@@ -4068,10 +4081,19 @@ void CAimbotMelee::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd
 		// must hold for pred-record targets too - the stamp tier re-checks
 		// real records itself; yield only needs honest contact >= lead.)
 		const int iLeadY = MeleeTiming::ResolveCommands(pWeapon);
-		const int iDepthY = std::max(PacketTiming::MaxHeld() - 1, iLeadY);
-		if (MeleeTiming::SwingBufferAllowed() && F::PacketBuffer.MeleeHoldActive()
+		const bool bRollingY = F::PacketBuffer.IsMeleeBufferArmed();
+		const int iDepthY = bRollingY ? F::PacketBuffer.RollingDepth()
+			: std::max(PacketTiming::MaxHeld() - 1, iLeadY);
+		// Batch: yield while filling (choked < depth). Rolling: the slot
+		// (now - lead) always exists in steady state - yield while that slot was
+		// attack-eligible when created, i.e. while a stamp can still be written.
+		const bool bYieldWindow = bRollingY
+			? (I::ClientState && F::PacketBuffer.MeleeHoldSlotEligible(
+				I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1 - iLeadY))
+			: (I::ClientState && I::ClientState->chokedcommands < iDepthY);
+		if (MeleeTiming::SwingBufferAllowed() && (F::PacketBuffer.MeleeHoldActive() || bRollingY)
 			&& tTarget.m_pRecord && I::ClientState
-			&& I::ClientState->chokedcommands < iDepthY)
+			&& bYieldWindow)
 		{
 			// Optimistic 1-D yield: hold the fallback while filling iff the
 			// earliest possible contact lands inside the window (stamp slot

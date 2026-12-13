@@ -86,6 +86,9 @@ private:
 	// backdated press with the old camera yaw is a whiff no matter how good the aim was when
 	// the swing was requested.
 	Vec3 m_vPendingSwingAim = {};
+	// tick_count planted on the RESOLVING command (press + ResolveCommands) when the
+	// pending swing is applied on the way out of the rolling window.
+	int m_iPendingSwingTick = 0;
 	// Minimal melee hold state (see PrimeMeleeHold/RunMeleeHold).
 	bool m_bMeleeHold = false;
 	int m_iMeleeHoldDepth = 0;
@@ -208,6 +211,10 @@ public:
 	// Give the stream back (a normal press must never wait for the window). Sends on the
 	// next ManagePacket because a melee slot never chokes.
 	void CancelMeleeHold(const char* szWhy);
+	// Warp-bank yield (rolling twin of CancelMeleeHold): drain every retained cmd
+	// now so the warp burst gets the full packet budget. The roll restarts next
+	// tick in PrePrediction if RC still owns the stream.
+	void DrainSwingRoll();
 	// History-modification protocol, in the order a consumer must use it:
 	//   edit ... edit   -> MarkHistoryDirty (done by PatchVerifiedCmd, never by hand)
 	//   SyncClientToHistory()   <- "I am finished editing": the client is re-simulated from

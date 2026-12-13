@@ -645,7 +645,7 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 						F::CritHack.BookSwingTransaction(iCritCmd, 1, pLocal, pWeapon);
 				}
 			}
-		}, false))
+		}))
 		{
 			// The press is in history; exactly one consumer owns it, so the legacy
 			// pending-stamp path must not patch it a second time on release.
@@ -713,6 +713,12 @@ void CPacketBuffer::RunMeleeHold(CUserCmd* pCmd, bool* pSendPacket)
 					}
 				}
 			}
+			// History invalidation (user model): modifying the backdated cmd
+			// invalidates all predicted future after it - PatchVerifiedCmd
+			// (bRepredict=true) resets m_nCommandsPredicted so the engine
+			// resimulates the SAME packets (modified slot included) exactly:
+			// movement identical (same cmds), weapon think fires on the
+			// stamped slot (smackTime/charge cancel emerge by design).
 			// No m_nCommandsPredicted reset here: the press only added a button and a seed
 			// to a command 14 ticks back. Movement was never edited, so forcing the engine
 			// to replay the whole choke re-simulates movement for nothing - that replay is
@@ -775,6 +781,12 @@ void CPacketBuffer::CancelMeleeHold(const char* szWhy)
 	m_iPendingSwingCmd = 0;
 	g_CombatTelemetry.LogEvent("MELEE_HOLD_RELEASE", std::format(
 		"{{\"why\":\"{}\",\"held\":{}}}", szWhy ? szWhy : "cancel", iHeld));
+}
+
+void CPacketBuffer::DrainSwingRoll()
+{
+	if (m_bSwingRoll && m_tRollingWindow.Active())
+		m_bRollingDrainPending = true;
 }
 
 void CPacketBuffer::SyncClientToHistory()
@@ -1214,7 +1226,12 @@ bool CPacketBuffer::PrepareRollingSend()
 		return false;
 
 	const bool bShiftPath = !m_tRollingBatch.commit && !m_tRollingBatch.endSession;
-	const std::size_t iPatchCount = bShiftPath ? m_tRollingWindow.Size() : m_tRollingBatch.count;
+	// Only the peek rewrites every retained slot (shifted input). A swing roll patches
+	// ONLY the commands actually leaving: patching the whole window with batch.commands
+	// past [0] wrote zeroed cmds into the retained ring - the bug that froze the swing
+	// roll. Retained swing cmds stay untouched until they age out or are stamped.
+	const std::size_t iPatchCount = (bShiftPath && m_eRollOwner == ERollOwner::Peek)
+		? m_tRollingWindow.Size() : m_tRollingBatch.count;
 	if (iPatchCount > m_aRollingOriginals.size()
 		|| m_tRollingBatch.lastSequence - m_tRollingBatch.firstSequence + 1
 			!= static_cast<int>(m_tRollingBatch.count))
@@ -1324,30 +1341,65 @@ bool CPacketBuffer::PrepareRollingSend()
 		{
 			const int iInject = m_iPendingSwingCmd;
 			const Vec3 vAim = m_vPendingSwingAim;
+			const int iPlantTick = m_iPendingSwingTick;
 			m_iPendingSwingCmd = 0;
+			m_iPendingSwingTick = 0;
 			const int iNowSeq = I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1;
 			const int iFloor = m_tRollingWindow.Size() ? m_tRollingWindow.At(0)->sequence : 0;
 			if (iInject >= iFloor && iInject < iNowSeq)
 			{
-				// The press AND the aim it was proven with. The server resolves the smack on
-				// THIS command, so IN_ATTACK carrying the command's original camera yaw is a
-				// guaranteed whiff - which is why buffered swings were applied but never
-				// landed. FixMovement keeps the command's own movement direction intact.
-				if (!PatchVerifiedCmd(iInject, [vAim](CUserCmd* pCmd)
+				// Two commands, two jobs (source model):
+				//   inject (backdated) -> BUTTON only (+ crit renumber: the server
+				//     recomputes the seed from command_number, usercmd.cpp:280).
+				//     PrimaryAttack there only arms m_flSmackTime; it never traces.
+				//   inject + ResolveCommands (leaving this tick, the newest retained)
+				//     -> AIM + record tick_count. ItemPostFrame runs Smack() on THAT
+				//     command: lagcomp targettick = tick_count - lerpTicks
+				//     (player_lagcompensation.cpp:385) poses the foe at the record.
+				// PatchVerifiedCmd resets prediction, so the client resimulates the
+				// SAME packets (modified slots included) - the modified tick's future
+				// is invalid and replays exactly, movement bit-identical.
+				const int iResolveSeq = iInject + MeleeTiming::ResolveCommands(H::Entities.GetWeapon());
+				int iCritSeed = 0;
+				const bool bPressOk = PatchVerifiedCmd(iInject, [&iCritSeed](CUserCmd* pCmd)
+				{
+					pCmd->buttons |= IN_ATTACK;
+					if (const auto pLocal = H::Entities.GetLocal(); pLocal && pLocal->IsAlive()
+						&& !F::AntiCheatCompatibility.Active())
+					{
+						if (const auto pWeapon = H::Entities.GetWeapon(); pWeapon && pWeapon->GetSlot() == SLOT_MELEE)
+						{
+							const int iCritCmd = F::CritHack.PredictCmdNum(pLocal, pWeapon, pCmd);
+							if (iCritCmd > 0)
+							{
+								iCritSeed = MD5_PseudoRandom(iCritCmd) & std::numeric_limits<int>::max();
+								pCmd->random_seed = iCritSeed;
+								pCmd->command_number = iCritCmd;
+							}
+							if (iCritCmd > 0)
+								F::CritHack.BookSwingTransaction(iCritCmd, 1, pLocal, pWeapon);
+						}
+					}
+				});
+				const bool bAimOk = bPressOk && iResolveSeq >= iInject && iResolveSeq < iNowSeq
+					&& PatchVerifiedCmd(iResolveSeq, [vAim, iPlantTick](CUserCmd* pCmd)
 				{
 					const Vec3 vOld = pCmd->viewangles;
-					pCmd->buttons |= IN_ATTACK;
+					pCmd->buttons &= ~IN_ATTACK;
 					pCmd->viewangles = vAim;
+					if (iPlantTick > 0)
+						pCmd->tick_count = iPlantTick;
 					SDK::FixMovement(pCmd, vOld, pCmd->viewangles);
-				}))
+				});
+				if (!bAimOk)
 				{
 					m_bRollingSendPrepared = true;
 					CancelRollingSend();
 					return false;
 				}
 				g_CombatTelemetry.LogEvent("MELEE_SWING_APPLIED", std::format(
-					"{{\"cmd\":{},\"now\":{},\"age\":{},\"aimYaw\":{:.2f}}}",
-					iInject, iNowSeq, iNowSeq - iInject, vAim.y));
+					"{{\"cmd\":{},\"now\":{},\"age\":{},\"resolve\":{},\"aimYaw\":{:.2f},\"plant\":{},\"seed\":{}}}",
+					iInject, iNowSeq, iNowSeq - iInject, iResolveSeq, vAim.y, iPlantTick, iCritSeed));
 			}
 		}
 	}
@@ -1470,6 +1522,20 @@ void CPacketBuffer::Snapshot(CUserCmd* pCmd, bool bSendPacket)
 				m_bRollingZoomPending = true;
 				m_iRollingScopeLead = iWeaponID == TF_WEAPON_SNIPERRIFLE_CLASSIC ? 1 : 7;
 			}
+		}
+		// Attack eligibility of THIS command, recorded now (the only honest moment):
+		// a backdated press written here later arms the server swing only if
+		// PrimaryAttack was legal on this tick. Same predicate as the batch hold.
+		{
+			const auto pWeapon = H::Entities.GetWeapon();
+			auto& slot = m_aMeleeHoldSlots[iSequence % MELEE_HOLD_SLOTS];
+			slot.m_iSequence = iSequence;
+			slot.m_iWeapon = pWeapon ? pWeapon->entindex() : 0;
+			slot.m_bCanPrimary = pWeapon
+				&& pWeapon->GetSlot() == SLOT_MELEE && pWeapon->GetWeaponID() != TF_WEAPON_KNIFE
+				&& G::CanPrimaryAttack
+				&& pWeapon->m_flSmackTime() <= 0.f
+				&& pWeapon->m_flNextPrimaryAttack() <= I::GlobalVars->curtime;
 		}
 		if (!m_tRollingWindow.Append(iSequence, *pCmd))
 		{
@@ -1598,25 +1664,11 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 
 	if (m_tRollingWindow.Active() || !pLocal || !pWeapon)
 		return;
-	// OFF until the melee hold has its OWN minimal window. The freeze is not the hold length:
-	// a swing roll reuses the fake-peek rolling machine, and that machine deadlocks when its
-	// prepared send is not consumed (PrepareRollingSend refuses, SendMoveFunc then holds the
-	// packet, and nothing ever leaves), and its teardown restores peek pose/anchor state the
-	// swing never set. Both are peek state, not latency. The next implementation must be a
-	// separate small ring: hold N commands, accept one staged edit, release, sync. No pose,
-	// no anchor, no zoom, no commit.
-	{
-		static bool s_bLogged = false;
-		if (!s_bLogged && MeleeTiming::SwingBufferAllowed())
-		{
-			s_bLogged = true;
-			g_CombatTelemetry.LogEvent("MELEE_HOLD_DISABLED", "{\"reason\":\"needs_own_window\"}");
-		}
-	}
-	return;
-	// The roll is enabled: the hold is bounded by PacketTiming (release at the server's
-	// own limit), the release is forced by the stall failsafe, a swing roll never rewrites
-	// movement, and it stamps exactly one press.
+	// Permanent rolling window (user model): each tick is choked individually for the
+	// full selected duration (ResolveCommands), the oldest leaving each tick. The stamp
+	// slot (now - ResolveCommands) therefore always exists in steady state - no primer
+	// timing prediction. The roll starts only on a tick a swing could legally start
+	// (same gates as PrimeMeleeHold); it never rewrites movement, only the attack bit.
 	// The toggle is checked HERE, not only in RunSwingRoll. Without it the ring still
 	// started and drained every tick with the feature off, and CanMeleeBufferSwing saw
 	// an active window and took its ring branch instead of the ordinary buffered-swing
@@ -1630,11 +1682,17 @@ void CPacketBuffer::StartSwingRoll(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 		fWhy("weapon");
 		return;
 	}
-	if (!MeleeBufferReachable(pLocal, pWeapon))
+	if (pWeapon->m_flSmackTime() > 0.f || !G::CanPrimaryAttack
+		|| pWeapon->m_flNextPrimaryAttack() > I::GlobalVars->curtime)
 	{
-		fWhy("reach");
+		fWhy("notready");
 		return;
 	}
+	// One press per swing, same latch as PrimeMeleeHold: after a stamp the local
+	// weapon can look ready again before the server update arrives.
+	if (m_iBufferedSwingCmd > 0 && I::GlobalVars
+		&& I::GlobalVars->tickcount - m_iBufferedSwingTick <= MeleeTiming::ResolveCommands(pWeapon) + 2)
+		return;
 
 	// RC economy (user): reverse causality costs ZERO bank ticks - it runs at
 	// any bank, including zero, because the stamp spends only the held window.
@@ -1736,10 +1794,14 @@ void CPacketBuffer::RunSwingRoll(CTFPlayer* pLocal, CUserCmd* pCmd, bool* pSendP
 	}
 
 	CTFWeaponBase* pWeapon = H::Entities.GetWeapon();
+	// Permanent while RC owns the stream: the window does not end when the foe leaves
+	// reach (that timing prediction is what the rolling model removes). It ends only
+	// when a higher tier executes (DT burst / warp owns the stream - those drain the
+	// window and take over) or the feature dies.
 	const bool bKeep = MeleeTiming::SwingBufferAllowed() && !F::AntiCheatCompatibility.Active()
 		&& pLocal && pLocal->IsAlive() && pWeapon && pWeapon->GetSlot() == SLOT_MELEE
 		&& pWeapon->GetWeaponID() != TF_WEAPON_KNIFE
-		&& (HasPendingMeleeSwing() || MeleeBufferReachable(pLocal, pWeapon));
+		&& !F::Ticks.m_bDoubletap && !F::Ticks.m_bWarp;
 
 	if (!bKeep)
 	{
@@ -1822,9 +1884,10 @@ bool CPacketBuffer::CanMeleeBufferSwing(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 	// it on the one tick whose windup ends when the target actually enters the trace. The
 	// buffer does not guess reach here - guessing armed the window ~12 ticks early, the fill
 	// finished, and the ordinary press won while the window was still filling.
-	if (!m_bMeleeHold)
+	const bool bRollingTransport = m_tRollingWindow.Active() && m_bSwingRoll;
+	if (!m_bMeleeHold && !bRollingTransport)
 		return fReject("priming");
-	if (m_iMeleeHoldDepth < iSwingOffset)
+	if ((bRollingTransport ? m_iRollingDepth : m_iMeleeHoldDepth) < iSwingOffset)
 		return fReject("depth");
 
 	// The backdated slot must be a command the server has never seen, and it must have
@@ -1851,9 +1914,14 @@ void CPacketBuffer::RequestMeleeSwing(int iInjectCommandNumber, const Vec3& vAim
 	// a swing it is not allowed to carry.
 	if (!MeleeTiming::SwingBufferAllowed())
 		return;
-	RequestMeleeHoldSwing(iInjectCommandNumber, vAimAngles, iTickCount, vOriginalAngles);
+	if (m_bMeleeHold)
+		RequestMeleeHoldSwing(iInjectCommandNumber, vAimAngles, iTickCount, vOriginalAngles);
+	// Rolling transport: the edit is applied on the way out (PrepareRollingSend),
+	// press on the backdated cmd, aim+plant on the resolving cmd. The staged
+	// values must survive until that send - same tick in steady state.
 	m_iPendingSwingCmd = iInjectCommandNumber;
 	m_vPendingSwingAim = vAimAngles;
+	m_iPendingSwingTick = iTickCount;
 	m_iBufferedSwingCmd = iInjectCommandNumber;
 	m_iBufferedSwingTick = I::GlobalVars ? I::GlobalVars->tickcount : 0;
 	g_CombatTelemetry.LogEvent("MELEE_SWING_BUFFERED", std::format(
@@ -1862,12 +1930,14 @@ void CPacketBuffer::RequestMeleeSwing(int iInjectCommandNumber, const Vec3& vAim
 		I::ClientState ? I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1 : 0,
 		(I::ClientState ? I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1 : 0) - iInjectCommandNumber,
 		m_tRollingWindow.Active() ? 1 : 0, m_iRollingDepth));
-	// While a rolling window owns the stream, the injected command is the window's
-	// oldest, i.e. exactly what the aged release sends. Force that release this tick:
-	// the whole point is that the server processes a swing pressed smack-delay ticks
-	// ago, so it smacks now.
+	// Fakelag attack rule: the moment a swing is stamped, UNCHOKE EVERYTHING held.
+	// The press (backdated) and the resolving cmd (aim + planted tick) must reach
+	// the server in one datagram so it processes the sequence in order and the
+	// smack executes on the resolving cmd this tick - not 14 ticks later when
+	// that cmd would age out alone. Drain sends all retained originals; the
+	// pending edit (press + resolving patches in PrepareRollingSend) rides it.
 	if (m_tRollingWindow.Active())
-		m_bRollingForceSend = true;
+		m_bRollingDrainPending = true;
 }
 
 void CPacketBuffer::OnMeleeDamage(int iDamage, int iVictim)

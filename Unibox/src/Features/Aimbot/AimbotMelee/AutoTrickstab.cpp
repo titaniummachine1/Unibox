@@ -3496,6 +3496,22 @@ void CAutoTrickstab::RunUnitTestMenu()
 	std::ifstream tModeFile("C:/gitProjects/amalgam-unibox/output/unittest_mode.txt");
 	if (!tModeFile)
 		return; // no test requested
+	// map from the menu must be issued EXACTLY once: re-issuing while the load is
+	// still running restarts it mid-parse (MapEntity_ParseAllEntities error,
+	// found empty when expecting {). changelevel below is refused instantly in
+	// the menu, so its 3 s retry cadence is harmless there - map is not.
+	if (!I::EngineClient->IsInGame())
+	{
+		static bool s_bMapIssued = false;
+		if (!s_bMapIssued)
+		{
+			s_bMapIssued = true;
+			g_iTestStage = 1;
+			SDK::Output("trickstab_test", "Unit test: loading tr_walkway_rc2 (main menu)", INFO_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST | OUTPUT_MENU | OUTPUT_DEBUG);
+			I::EngineClient->ClientCmd_Unrestricted("map tr_walkway_rc2");
+		}
+		return;
+	}
 	static auto s_tpNext = std::chrono::steady_clock::now();
 	const auto tpNow = std::chrono::steady_clock::now();
 	if (tpNow < s_tpNext)
@@ -3504,7 +3520,11 @@ void CAutoTrickstab::RunUnitTestMenu()
 	if (g_iTestStage == 0)
 		SDK::Output("trickstab_test", "Unit test: loading tr_walkway_rc2 (main menu)", INFO_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST | OUTPUT_MENU | OUTPUT_DEBUG);
 	g_iTestStage = 1;
-	I::EngineClient->ClientCmd_Unrestricted("changelevel tr_walkway_rc2");
+	// From the menu there is no server running and changelevel is refused
+	// ("not running server") forever - map starts the listen server instead.
+	// In-game (stale level) changelevel stays the fast path.
+	I::EngineClient->ClientCmd_Unrestricted(I::EngineClient->IsInGame()
+		? "changelevel tr_walkway_rc2" : "map tr_walkway_rc2");
 }
 
 void CAutoTrickstab::RunUnitTest(CTFPlayer* pLocal, CUserCmd* pCmd)
