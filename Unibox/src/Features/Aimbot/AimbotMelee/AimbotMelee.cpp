@@ -207,7 +207,10 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	m_flRange = pWeapon->GetSwingRange();
 	m_iSimulatedTicks = GetSwingTime(pWeapon), m_iSwingTicks = GetSwingTime(pWeapon, false);
 	m_iDoubletapTicks = F::Ticks.GetTicks(pWeapon);
-	m_bShouldSwing = m_iDoubletapTicks <= m_iSwingTicks || Vars::Doubletap::AntiWarp.Value && pLocal->m_hGroundEntity();
+	// Swing prediction must always simulate the full target horizon; DT ticks
+	// no longer shrink it (old code did m_iSimulatedTicks - m_iDoubletapTicks
+	// which went <= 0 with a banked doubletap, leaving zero predicted records).
+	m_bShouldSwing = true;
 	m_bSimulatedLocal = false;
 
 	if ((!Vars::Aimbot::Melee::SwingPrediction.Value || !m_iSimulatedTicks) && !m_iDoubletapTicks || !G::CanPrimaryAttack || pWeapon->m_flSmackTime() > 0.f)
@@ -276,7 +279,10 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			m_bSimulatedLocal = true;
 		}
 
-		if (i < m_iSimulatedTicks - m_iDoubletapTicks)
+		// Full target horizon every tick, independent of DT bank size: the
+		// records are where the target will be when the smack resolves
+		// (MoveSim target sim honours Vars::Aimbot::Projectile::StrafePrediction).
+		if (i < m_iSimulatedTicks)
 		{
 			for (auto& tTarget : vTargets)
 				fStepTarget(tTarget);
