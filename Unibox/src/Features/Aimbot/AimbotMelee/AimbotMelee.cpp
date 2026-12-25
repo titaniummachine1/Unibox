@@ -193,11 +193,23 @@ std::vector<int> CAimbotMelee::GetTimeMods()
 	return vTimeMods;
 }
 
+// Commands from the press command to the smack command. Smack() runs when
+// curtime > m_flSmackTime (strict >, tf_weaponbase_melee.cpp:382) and the
+// press sets m_flSmackTime = pressTime + GetSmackDelay(), so the smack lands
+// on command k = floor(delay / TICK_INTERVAL) + 1 after the press.
+// Stock melee (0.2 s): floor(13.33) + 1 = 14 commands.
+static inline int GetResolveTicks(CTFWeaponBase* pWeapon)
+{
+	const float flDelay = pWeapon->GetSmackDelay();
+	if (flDelay <= 0.f)
+		return 0;
+	return int(std::floor(flDelay / TICK_INTERVAL)) + 1;
+}
 static inline int GetSwingTime(CTFWeaponBase* pWeapon, bool bVar = true)
 {
-	return pWeapon->GetWeaponID() == TF_WEAPON_KNIFE ? 0
-		: bVar ? Vars::Aimbot::Melee::SwingTicks.Value
-		: ceilf(pWeapon->GetSmackDelay() / TICK_INTERVAL);
+	if (pWeapon->GetWeaponID() == TF_WEAPON_KNIFE)
+		return 0;
+	return bVar ? Vars::Aimbot::Melee::SwingTicks.Value : GetResolveTicks(pWeapon);
 }
 
 void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd, const std::vector<Target_t>& vTargets)
@@ -205,15 +217,17 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	m_mRecordMap.clear(); m_mPaths.clear();
 	m_vEyePos = pLocal->GetShootPos();
 	m_flRange = pWeapon->GetSwingRange();
-	m_iSimulatedTicks = GetSwingTime(pWeapon), m_iSwingTicks = GetSwingTime(pWeapon, false);
+	// Exact smack timing: press command C0 sets smackTime; the smack executes on
+	// command C_resolve (C14 for 0.2s), AFTER that command's ProcessMovement.
+	// Local player must therefore simulate C0..C_resolve = resolve+1 ticks
+	// (starts from the state before C0); the target advances resolve ticks.
+	m_iSwingTicks = GetResolveTicks(pWeapon);
+	m_iSimulatedTicks = m_iSwingTicks + 1;
 	m_iDoubletapTicks = F::Ticks.GetTicks(pWeapon);
-	// Swing prediction must always simulate the full target horizon; DT ticks
-	// no longer shrink it (old code did m_iSimulatedTicks - m_iDoubletapTicks
-	// which went <= 0 with a banked doubletap, leaving zero predicted records).
 	m_bShouldSwing = true;
 	m_bSimulatedLocal = false;
 
-	if ((!Vars::Aimbot::Melee::SwingPrediction.Value || !m_iSimulatedTicks) && !m_iDoubletapTicks || !G::CanPrimaryAttack || pWeapon->m_flSmackTime() > 0.f)
+	if ((!Vars::Aimbot::Melee::SwingPrediction.Value || !m_iSwingTicks) && !m_iDoubletapTicks || !G::CanPrimaryAttack || pWeapon->m_flSmackTime() > 0.f)
 	{
 		m_iSimulatedTicks = m_iSwingTicks = 0;
 		return;
@@ -251,27 +265,23 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		tRecord.m_flModelScale = tTarget.m_pEntity->As<CBaseAnimating>()->m_flModelScale();
 	};
 
-	int iMax = std::max(m_iSimulatedTicks, m_iDoubletapTicks), iTicks = iMax; bool bSwung = false;
+	const int iLocalTicks = m_iSimulatedTicks;
+	const int iTargetTicks = m_iSwingTicks;
 	Vec3 vLocalOrigin = mMoveStorage[pLocal->entindex()].m_MoveData.m_vecAbsOrigin;
-	for (int i = 0; i < iTicks; i++)
+	for (int i = 0; i < iLocalTicks; i++)
 	{
 		{
 			auto& tMoveStorage = mMoveStorage[pLocal->entindex()];
-			if (!bSwung && (!m_iDoubletapTicks || Vars::Doubletap::AntiWarp.Value && pLocal->m_hGroundEntity() || iMax - i <= m_iSwingTicks))
+			// Swing initiation cancels an active shield charge server-side
+			// (PrimaryAttack -> EndClassSpecialSkill) at the press command C0.
+			if (i == 0 && pLocal->InCond(TF_COND_SHIELD_CHARGE))
 			{
-				iTicks = std::min(i + m_iSwingTicks, iMax), bSwung = true;
-				if (!m_iSwingTicks)
-					break;
-
-				if (pLocal->InCond(TF_COND_SHIELD_CHARGE))
-				{
-					pLocal->RemoveCond(TF_COND_SHIELD_CHARGE);
-					tMoveStorage.m_MoveData.m_flMaxSpeed = tMoveStorage.m_MoveData.m_flClientMaxSpeed = SDK::MaxSpeed(pLocal);
-					pLocal->m_flMaxspeed() = tMoveStorage.m_MoveData.m_flMaxSpeed;
-				}
+				pLocal->RemoveCond(TF_COND_SHIELD_CHARGE);
+				tMoveStorage.m_MoveData.m_flMaxSpeed = tMoveStorage.m_MoveData.m_flClientMaxSpeed = SDK::MaxSpeed(pLocal);
+				pLocal->m_flMaxspeed() = tMoveStorage.m_MoveData.m_flMaxSpeed;
 			}
 			if (m_iDoubletapTicks && Vars::Doubletap::AntiWarp.Value && pLocal->m_hGroundEntity())
-				F::Ticks.AntiWarp(pLocal, pCmd->viewangles.y, tMoveStorage.m_MoveData.m_flForwardMove, tMoveStorage.m_MoveData.m_flSideMove, iMax - i - 1);
+				F::Ticks.AntiWarp(pLocal, pCmd->viewangles.y, tMoveStorage.m_MoveData.m_flForwardMove, tMoveStorage.m_MoveData.m_flSideMove, iLocalTicks - i - 1);
 
 			F::MoveSim.RunTick(tMoveStorage);
 
@@ -279,35 +289,22 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			m_bSimulatedLocal = true;
 		}
 
-		// Full target horizon every tick, independent of DT bank size: the
-		// records are where the target will be when the smack resolves
-		// (MoveSim target sim honours Vars::Aimbot::Projectile::StrafePrediction).
-		if (i < m_iSimulatedTicks)
+		// Target advances the resolve-tick count, independent of DT bank size
+		// (old code subtracted m_iDoubletapTicks, which is <= 0 with a banked
+		// doubletap, leaving zero predicted records). MoveSim target sim
+		// honours Vars::Aimbot::Projectile::StrafePrediction (bStrafe = true
+		// in Initialize; flags read at MovementSimulation.cpp:2087).
+		if (i < iTargetTicks)
 		{
 			for (auto& tTarget : vTargets)
 				fStepTarget(tTarget);
 		}
 	}
 
-	if (bAccountPing)
-	{
-		const auto vTimeMods = GetTimeMods();
-		const int iMaxExtra = TIME_TO_TICKS(0.2f);
-		for (auto& tTarget : vTargets)
-		{
-			if (!tTarget.m_pEntity->IsPlayer())
-				continue;
-
-			const int iRewound = TIME_TO_TICKS(tTarget.m_pEntity->m_flSimulationTime()) + mTargetTicks[tTarget.m_pEntity->entindex()];
-			int iExtra = 0;
-			for (int iTimeMod : vTimeMods)
-				iExtra = std::max(iExtra, F::Backtrack.GetRewindTick(-TICKS_TO_TIME(iTimeMod)) - iRewound);
-
-			for (int i = 0; i < std::min(iExtra, iMaxExtra); i++)
-				fStepTarget(tTarget);
-		}
-	}
-	m_vEyePos =vLocalOrigin + pLocal->m_vecViewOffset();
+	// (No extra account-ping stepping: the simulated records are already at the
+	// exact resolve tick; appending beyond it made m_mRecordMap.front() a
+	// later-than-smack pose and swung the aim past the target.)
+	m_vEyePos = vLocalOrigin + pLocal->m_vecViewOffset();
 	m_flRange = pWeapon->GetSwingRange();
 
 	if (Vars::Visuals::Prediction::SwingLines.Value && Vars::Visuals::Prediction::PlayerPath.Value)
@@ -572,7 +569,11 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 		if (bReturn)
 		{
 			tTarget.m_pRecord = pRecord;
-			tTarget.m_bBacktrack = tTarget.m_iTargetType == TargetEnum::Player;
+			// A future-dated record is our own MoveSim forecast, not a lag-comp
+			// record: the press must NOT plant its simtime as tick_count (server
+			// would clamp/guard it and pose the foe at processing time instead).
+			const bool bPredictedRec = pRecord->m_flSimTime > tTarget.m_pEntity->m_flSimulationTime() + 1e-4f;
+			tTarget.m_bBacktrack = !bPredictedRec && tTarget.m_iTargetType == TargetEnum::Player;
 
 			return true;
 		}
