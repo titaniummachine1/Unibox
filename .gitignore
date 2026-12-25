@@ -35,7 +35,11 @@ bld/
 [Ll]og/
 !Unibox/src/Utils/Log/
 [Ll]ogs/
-/tools/
+/tools/*
+!/tools/fast-compile/
+!/tools/fast-build.ps1
+!/tools/Unibox.FastBuild.targets
+!/tools/pch-exclude.txt
 
 # Visual Studio 2015/2017 cache/options directory
 .vs/
