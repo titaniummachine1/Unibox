@@ -23,7 +23,7 @@ just import it (MSBuild auto-imports those at the repo root). Measured on the
 
 Opt out for a normal optimized Release build: add `/p:UniboxSlowRelease=true`.
 
-### Build governor (`tools/fast-build.ps1`, not in this folder)
+### Build governor (`tools/fast-build.ps1`, tracked alongside)
 
 - PCH adoption (`Unibox/pch.h` + `pch.cpp` + generated `Unibox/PchAdoption.props`):
   279 of 292 TUs compile with `/Yu pch.h` (only `NeuralPrediction.cpp`, `bitbuf.cpp`,
