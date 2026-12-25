@@ -47,15 +47,25 @@ Opt out for a normal optimized Release build: add `/p:UniboxSlowRelease=true`.
     unchanged vs `last-success.json` and full `Test-Tracking` ok → skip MSBuild
     entirely and print `Up to date`.
   - `-Profile` env var: `FASTBUILD_PROFILE=1` prints a per-phase millisecond table.
+  - **Compiled hot-path helper** (`tools/fast-compile/FastBuildHelper.cs`):
+    compiled on first use / source change into
+    `build\x64\Release\fast-recovery\FastBuildHelper.dll` and loaded with
+    `Assembly.LoadFile` (~30 ms). Provides manifest-cached fingerprint
+    (per-file SHA256 reused when size+mtime match → warm ~60 ms vs ~520 ms PS),
+    tracking validation (292 items in C# vs PowerShell Test-Path/Get-Item loops
+    → `seal-post` 300 ms → 44 ms), and in-memory zip validation
+    (`backup-validate` 600 ms → 113 ms). Falls back to pure PowerShell if the
+    helper cannot load.
 
 ## Measured results (same machine)
 
 | Build | Before | After |
 |---|---|---|
 | 292-TU full wave (first build after flag change) | 587.3 s (CL 562.7 s, Link 16.4 s) | 162.7 s (CL 147.6 s, Link 6.4 s) → after x64 host 137.4 s (CL 128.5 s) |
-| No-op build wall | 5.8 s | 1.3 s (fast path; MSBuild skipped) |
-| No-op through MSBuild (no fast path) | 5.2 s Complete | 3.5 s Complete (MSBuild eval alone ~1.7 s) |
-| 1-TU edit build | ~10.7 s Complete | ~6.9 s Complete (2 s compile, 1.4-1.7 s incremental link, rest MSBuild eval + script) |
+| No-op build wall | 5.8 s | 1.17 s (fast path + compiled helper; MSBuild skipped) |
+| No-op through MSBuild (no fast path) | 5.2 s Complete | 3.2-3.5 s Complete (MSBuild eval alone ~1.7-2.2 s) |
+| 1-TU edit build | ~10.7 s Complete | 4.5 s Complete / 5.3 s wall (was ~6.9-7.6 s before helper; load-dependent) |
+| Script overhead per build | ~3.5 s | ~1.2 s (preflight 110 ms, branch/JIT 200 ms cold, helper 34 ms, fastpath 290 ms, seals 100 ms, snapshot 145 ms, backup 180 ms) |
 | Link step | 12-27 s | 3.9 s full, 1.4-1.7 s incremental |
 
 Compile rate in recovery: ~8 TUs/min cold (no PCH during `-RecoverTracking`) →

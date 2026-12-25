@@ -57,6 +57,7 @@ if ([string]::IsNullOrWhiteSpace($script:BranchSlug)) {
     $script:BranchSlug = ((& git -C $root branch --show-current 2>$null) -replace '[^A-Za-z0-9._-]', '_')
 }
 if ([string]::IsNullOrWhiteSpace($script:BranchSlug)) { $script:BranchSlug = 'detached' }
+Prof 'branch-slug'
 $lastGoodName = "tracking-last-good.$($script:BranchSlug).zip"
 # Sealed tlog: a verified copy of the tracking dir, immune to torn writes
 # from a killed/failed build. Auto-heal restores it on rerun so progress
@@ -134,9 +135,18 @@ function Get-TuSortKey([string]$path) {
 
 function Get-InputFingerprint {
     if ($script:_FingerprintCache) { return $script:_FingerprintCache }
+    $uniboxDir = Join-Path $root 'Unibox'
+    $extras = @($targets, $msbuild, $solution)
+    foreach ($bf in @((Join-Path $root 'Directory.Build.props'), (Join-Path $root 'Directory.Build.targets'))) {
+        if (Test-Path -LiteralPath $bf) { $extras += $bf }
+    }
+    # Compiled helper (manifest-cached): warm ~60 ms vs ~520 ms pure PowerShell.
+    if ($script:HelperLoaded) {
+        $script:_FingerprintCache = [UniboxFastBuild.FastBuildHelper]::Fingerprint($uniboxDir, [string[]]$extras, (Join-Path $run 'fp-manifest.txt'))
+        return $script:_FingerprintCache
+    }
     # Raw .NET enumeration (Get-ChildItem -Recurse -Include on Unibox cost
     # ~460 ms; EnumerateFiles + extension filter ~30 ms). Same file set/order.
-    $uniboxDir = Join-Path $root 'Unibox'
     $list = New-Object System.Collections.Generic.List[System.IO.FileInfo]
     foreach ($f in [IO.Directory]::EnumerateFiles($uniboxDir, '*', [IO.SearchOption]::AllDirectories)) {
         $ext = [IO.Path]::GetExtension($f).ToLowerInvariant()
@@ -225,6 +235,9 @@ function Invoke-MsBuild([string[]]$arguments, [string]$label) {
 
 function Test-Tracking([switch]$IgnoreMarker, [switch]$SkipObjectCheck, [string]$TlogDir = '') {
     if ([string]::IsNullOrEmpty($TlogDir)) { $TlogDir = $tlog }
+    if ($script:HelperLoaded) {
+        return [UniboxFastBuild.FastBuildHelper]::TrackingValid($TlogDir, $IgnoreMarker.IsPresent, $SkipObjectCheck.IsPresent)
+    }
     if (!$IgnoreMarker -and (Test-Path -LiteralPath (Join-Path $TlogDir 'unsuccessfulbuild'))) { return $false }
     foreach ($name in @('Cl.items.tlog', 'CL.command.1.tlog', 'CL.read.1.tlog', 'CL.write.1.tlog')) {
         $path = Join-Path $TlogDir $name
@@ -251,6 +264,50 @@ function Test-Tracking([switch]$IgnoreMarker, [switch]$SkipObjectCheck, [string]
             (!$SkipObjectCheck -and !$sourceSet.Contains($parts[0].ToUpperInvariant()))) { return $false }
     }
     return $true
+}
+
+function Test-TrackingZip([string]$ZipPath) {
+    if ($script:HelperLoaded) {
+        return [UniboxFastBuild.FastBuildHelper]::TrackingZipValid($ZipPath)
+    }
+    # Validate a tracking zip IN MEMORY (same contract as Test-Tracking:
+    # required entries present/non-empty, every Cl.items.tlog object exists on
+    # disk and non-empty, every item source appears in CL.command.1.tlog).
+    # Replaces extract-to-disk + Test-Tracking on the extraction (~250 ms).
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction SilentlyContinue
+    $zip = $null
+    try {
+        $zip = [IO.Compression.ZipFile]::OpenRead($ZipPath)
+        $entries = @{}
+        foreach ($e in $zip.Entries) { $entries[$e.FullName.ToLowerInvariant()] = $e }
+        foreach ($name in @('cl.items.tlog', 'cl.command.1.tlog', 'cl.read.1.tlog', 'cl.write.1.tlog')) {
+            if (!$entries.ContainsKey($name) -or $entries[$name].Length -eq 0) { $zip.Dispose(); return $false }
+        }
+        $readEntry = {
+            param($entry)
+            $s = $entry.Open()
+            try { $sr = New-Object IO.StreamReader($s); $t = $sr.ReadToEnd(); $sr.Dispose(); return $t } finally { try { $s.Dispose() } catch { } }
+        }
+        $cmdText = & $readEntry $entries['cl.command.1.tlog']
+        $itemsText = & $readEntry $entries['cl.items.tlog']
+        $srcSet = [Collections.Generic.HashSet[string]]::new()
+        foreach ($clLine in ($cmdText -split "`r?`n")) {
+            if ($clLine.Length -gt 1 -and $clLine[0] -eq '^') { [void]$srcSet.Add($clLine.Substring(1).ToUpperInvariant()) }
+        }
+        $items = @($itemsText -split "`r?`n" | Where-Object { $_ })
+        if ($items.Count -eq 0) { $zip.Dispose(); return $false }
+        foreach ($line in $items) {
+            $parts = $line -split ';', 2
+            if ($parts.Count -ne 2 -or !(Test-Path -LiteralPath $parts[1]) -or (Get-Item -LiteralPath $parts[1]).Length -eq 0 -or !$srcSet.Contains($parts[0].ToUpperInvariant())) {
+                $zip.Dispose(); return $false
+            }
+        }
+        $zip.Dispose()
+        return $true
+    } catch {
+        if ($zip) { try { $zip.Dispose() } catch { } }
+        return $false
+    }
 }
 
 function Seal-Tlog([switch]$Force, [switch]$Verified) {
@@ -320,12 +377,31 @@ if ($BatchSize -lt 1 -or $BatchSize -gt 8) { throw 'BatchSize must be between 1 
 foreach ($file in @($msbuild, $project, $solution, $targets)) {
     if (!(Test-Path -LiteralPath $file)) { throw "Required file is missing: $file" }
 }
+Prof 'funcdefs'
 if (Get-Process MSBuild, cl, link -ErrorAction SilentlyContinue) {
     throw 'A build process is already running. Check it before starting another build.'
 }
+Prof 'proc-check'
 Assert-HeaderBlastRadius $AllowWide.IsPresent
 Prof 'preflight'
 New-Item -ItemType Directory -Force -Path $run | Out-Null
+# Compiled hot-path helper (tools/fast-compile/FastBuildHelper.cs): compiled to
+# the build dir on first use / source change, then loaded via LoadFile (~30 ms).
+$script:HelperLoaded = $false
+try {
+    $helperSrc = Join-Path $root 'tools\fast-compile\FastBuildHelper.cs'
+    $helperDll = Join-Path $run 'FastBuildHelper.dll'
+    if (Test-Path -LiteralPath $helperSrc) {
+        $needBuild = !(Test-Path -LiteralPath $helperDll) -or ([IO.File]::GetLastWriteTimeUtc($helperSrc) -gt [IO.File]::GetLastWriteTimeUtc($helperDll))
+        if ($needBuild) {
+            Add-Type -TypeDefinition ([IO.File]::ReadAllText($helperSrc)) -ReferencedAssemblies 'System.IO.Compression','System.IO.Compression.FileSystem','System.Core','System.dll' -OutputAssembly $helperDll -ErrorAction Stop
+        }
+        try { [void][Reflection.Assembly]::LoadFile($helperDll) } catch { }
+        $null = [UniboxFastBuild.FastBuildHelper]::TrackingValid('C:\nonexistent-fastbuild-probe', $true, $true)
+        $script:HelperLoaded = $true
+    }
+} catch { $script:HelperLoaded = $false }
+Prof 'helper-load'
 Assert-NotStopped
 Assert-DllAvailable
 
@@ -663,15 +739,11 @@ try {
     $tmpZip = Join-Path $run "tracking-last-good.new.$($script:BranchSlug).zip"
     if (Test-Path -LiteralPath $tmpZip) { Remove-Item -LiteralPath $tmpZip -Force }
     [IO.Compression.ZipFile]::CreateFromDirectory($tlog, $tmpZip, [IO.Compression.CompressionLevel]::Fastest, $false)
-    # Validate the NEW snapshot before it may replace anything: extract it and
-    # verify its tracking resolves to real objects. A malformed backup must NEVER
-    # overwrite a good one - that cascade is what forced a full recovery once.
-    $valDir = Join-Path $run 'backup-validate-tmp'
-    if (Test-Path -LiteralPath $valDir) { Remove-Item -LiteralPath $valDir -Recurse -Force }
-    New-Item -ItemType Directory -Force -Path $valDir | Out-Null
-    [IO.Compression.ZipFile]::ExtractToDirectory($tmpZip, $valDir)
-    $newOk = Test-Tracking -TlogDir $valDir
-    Remove-Item -LiteralPath $valDir -Recurse -Force
+    # Validate the NEW snapshot before it may replace anything: verify the zip
+    # entries in memory (required tlogs, items resolve to real objects, sources
+    # present in the command log). A malformed backup must NEVER overwrite a
+    # good one - that cascade is what forced a full recovery once.
+    $newOk = Test-TrackingZip $tmpZip
     if (!$newOk) {
         Remove-Item -LiteralPath $tmpZip -Force
         Write-Host 'WARNING: new tracking snapshot is malformed; keeping the existing verified backup (no replacement).'
