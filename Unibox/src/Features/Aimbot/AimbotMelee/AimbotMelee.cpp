@@ -464,12 +464,22 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	static thread_local std::vector<TickRecord*> vRecords = {};
 	vRawRecords.clear();
 	vRecords.clear();
-	if (F::Backtrack.GetRecords(tTarget.m_pEntity, vRawRecords))
+	if (!vSimRecords.empty())
+	{
+		// Swing prediction: MoveSim target trajectory (honours
+		// Vars::Aimbot::Projectile::StrafePrediction flags when initialized
+		// with bStrafe = true) provides the resolve pose. These records are
+		// FUTURE-dated and must not go through the lag-comp backtrack window
+		// filter - GetValidRecords' time-mod window drops them, which is why
+		// strafe prediction never reached validation. m_mRecordMap is a deque
+		// built with emplace_front, so front() is the furthest simulated tick
+		// (= the pose at smack time).
+		vRecords.push_back(&vSimRecords.front());
+	}
+	else if (F::Backtrack.GetRecords(tTarget.m_pEntity, vRawRecords))
 	{
 		const auto vTimeMods = GetTimeMods();
 
-		for (auto& tRecord : vSimRecords)
-			vRawRecords.push_back(&tRecord);
 		for (auto iTimeMod : vTimeMods)
 		{
 			F::Backtrack.GetValidRecords(vRawRecords, vRecords, pLocal, true, -TICKS_TO_TIME(iTimeMod));
