@@ -516,7 +516,7 @@ function Update-PchAdoption([int]$MaxNew = 4) {
         $propsUtc = [IO.File]::GetLastWriteTimeUtc($props)
         $projUtc = [IO.File]::GetLastWriteTimeUtc($project)
         $exclUtc = if (Test-Path -LiteralPath $excludeFile) { [IO.File]::GetLastWriteTimeUtc($excludeFile) } else { [DateTime]::MinValue }
-        if ($propsUtc -ge $projUtc -and $propsUtc -ge $exclUtc -and $propsUtc -ge [IO.File]::GetLastWriteTimeUtc($pchHeader)) { return 0 }
+        if ($propsUtc -ge $projUtc -and $propsUtc -ge $exclUtc) { return 0 }
     }
     # (Feature sources, ImGui and the files already on it adopt the header.)
     # Files that must never use the precompiled header. pch-exclude.txt lists the

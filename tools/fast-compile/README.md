@@ -72,12 +72,19 @@ Compile rate in recovery: ~8 TUs/min cold (no PCH during `-RecoverTracking`) →
 4. Restore NuGet package `boost.1.87.0` into `packages/` if missing.
 5. Build: `powershell -NoProfile -ExecutionPolicy Bypass -File tools\fast-build.ps1`.
 
-## Known remaining opportunities (not yet applied)
+## PCH trim (applied)
 
-- **PCH trim**: `build\x64\Release\Uniboxx64Release.pch` is ~320 MB (mostly SDK/
-  Steam interface headers + 50 std headers in `pch.h`); MS says >250 MB is large.
-  Trimming std includes from `pch.h` (adding per-file includes where needed)
-  should cut per-TU PCH load time. Every `pch.h` edit triggers a 292-TU wave (~137 s).
+`Unibox/pch.h` std include block trimmed from ~55 headers to the widely used
+core; removed headers the compiler no longer needs pre-parsed per TU: `chrono`,
+`filesystem`, `format`, `fstream`, `future`, `iomanip`, `iostream`, `list`,
+`queue`, `random`, `ranges`, `set`, `shared_mutex`, `sstream`, `stdexcept`,
+`variant` (files that use them include them themselves or get them transitively).
+Result: `Uniboxx64Release.pch` **320.7 MB -> 275.6 MB (-14%)**, full 292-TU
+wave compiles clean (zero errors), CL wave 128.5 s -> 113.5 s on a quiet
+measurement (~12%; later numbers under external CPU load). Every `pch.h` edit
+still costs a ~2-minute 292-TU wave — batch such edits.
+
+## Known remaining opportunities (not yet applied)
 - **sccache** content-addressed object cache (MSVC support requires
   `UseMultiToolTask=true`, no `/MP`, wrapper `cl.exe`; our no-PDB config makes
   this viable) — big win for clean/branch-switch rebuilds.
