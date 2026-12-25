@@ -1,0 +1,6 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- Fast-compile package (shareable: tools/fast-compile/). Imported after the
+       project's ItemDefinitionGroups so its metadata wins. Opt out with
+       /p:UniboxSlowRelease=true. See tools/fast-compile/README.md -->
+  <Import Project="$(MSBuildThisFileDirectory)tools\fast-compile\FastCompile.targets" Condition="Exists('$(MSBuildThisFileDirectory)tools\fast-compile\FastCompile.targets')" />
+</Project>

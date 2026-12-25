@@ -35,7 +35,8 @@ bld/
 [Ll]og/
 !Unibox/src/Utils/Log/
 [Ll]ogs/
-/tools/
+/tools/*
+!/tools/fast-compile/
 
 # Visual Studio 2015/2017 cache/options directory
 .vs/
