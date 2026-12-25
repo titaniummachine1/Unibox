@@ -47,6 +47,10 @@ Opt out for a normal optimized Release build: add `/p:UniboxSlowRelease=true`.
     unchanged vs `last-success.json` and full `Test-Tracking` ok → skip MSBuild
     entirely and print `Up to date`.
   - `-Profile` env var: `FASTBUILD_PROFILE=1` prints a per-phase millisecond table.
+  - Plain-text success marker (`last-success.txt`: `fingerprint|dllTicks|variant`)
+    read/written with `[IO.File]` (no `Get-Content`/`ConvertFrom-Json`/`Get-Item`);
+    top path setup + `.git`/HEAD branch slug use pure .NET (`Path.Combine`/
+    `IO.File.Exists`/`ReadAllText`) — avoids ~200 ms PowerShell cmdlet cold start.
   - **Compiled hot-path helper** (`tools/fast-compile/FastBuildHelper.cs`):
     compiled on first use / source change into
     `build\x64\Release\fast-recovery\FastBuildHelper.dll` and loaded with
@@ -62,7 +66,7 @@ Opt out for a normal optimized Release build: add `/p:UniboxSlowRelease=true`.
 | Build | Before | After |
 |---|---|---|
 | 292-TU full wave (first build after flag change) | 587.3 s (CL 562.7 s, Link 16.4 s) | 162.7 s (CL 147.6 s, Link 6.4 s) → after x64 host 137.4 s (CL 128.5 s) |
-| No-op build wall | 5.8 s | 1.17 s (fast path + compiled helper; MSBuild skipped) |
+| No-op build wall | 5.8 s | 1.17–1.26 s (fast path + compiled helper + text marker; MSBuild skipped) |
 | No-op through MSBuild (no fast path) | 5.2 s Complete | 3.2-3.5 s Complete (MSBuild eval alone ~1.7-2.2 s) |
 | 1-TU edit build | ~10.7 s Complete | 4.5 s Complete / 5.3 s wall (was ~6.9-7.6 s before helper; load-dependent) |
 | Script overhead per build | ~3.5 s | ~1.2 s (preflight 110 ms, branch/JIT 200 ms cold, helper 34 ms, fastpath 290 ms, seals 100 ms, snapshot 145 ms, backup 180 ms) |

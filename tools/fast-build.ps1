@@ -19,18 +19,18 @@ Prof 'startup'
 
 # Repo root derived from the script location (tools\fast-build.ps1 -> parent),
 # so the toolchain is portable to any clone instead of a hardcoded path.
-$root = Split-Path -Parent $PSScriptRoot
+$root = [IO.Directory]::GetParent($PSScriptRoot).FullName
 # -UnitTest builds the in-game trickstab self test into the DLL.
 $unitTestArgs = @()
 if ($UnitTest.IsPresent) { $unitTestArgs = @('/p:UniboxUnitTest=true') }
-$project = Join-Path $root 'Unibox\Unibox.vcxproj'
-$solution = Join-Path $root 'Unibox.sln'
-$targets = Join-Path $root 'tools\Unibox.FastBuild.targets'
+$project = [IO.Path]::Combine($root, 'Unibox\Unibox.vcxproj')
+$solution = [IO.Path]::Combine($root, 'Unibox.sln')
+$targets = [IO.Path]::Combine($root, 'tools\Unibox.FastBuild.targets')
 $msbuild = 'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\MSBuild\Current\Bin\MSBuild.exe'
-$build = Join-Path $root 'build\x64\Release'
-$tlog = Join-Path $build 'Unibox.tlog'
-$run = Join-Path $build 'fast-recovery'
-$statePath = Join-Path $run 'state.json'
+$build = [IO.Path]::Combine($root, 'build\x64\Release')
+$tlog = [IO.Path]::Combine($build, 'Unibox.tlog')
+$run = [IO.Path]::Combine($build, 'fast-recovery')
+$statePath = [IO.Path]::Combine($run, 'state.json')
 # Last-good tracking backups are scoped to the current git branch. Restoring
 # a backup written on another branch reverts the tlog a generation and
 # forces MSBuild to revalidate/recompile everything it disagrees with,
@@ -40,18 +40,19 @@ $statePath = Join-Path $run 'state.json'
 # of spawning git.exe (~150 ms saved per build); fall back to git if unusual.
 function Get-BranchSlugFast([string]$repo) {
     try {
-        $gitPath = Join-Path $repo '.git'
+        $gitPath = [IO.Path]::Combine($repo, '.git')
         $gitDir = $gitPath
-        if (Test-Path -LiteralPath $gitPath -PathType Leaf) {
+        if ([IO.File]::Exists($gitPath)) {
             $line = [IO.File]::ReadAllText($gitPath).Trim()
             if ($line.StartsWith('gitdir:')) { $gitDir = $line.Substring(7).Trim() }
         }
-        if (-not [IO.Path]::IsPathRooted($gitDir)) { $gitDir = Join-Path $repo $gitDir }
-        $head = [IO.File]::ReadAllText((Join-Path $gitDir 'HEAD')).Trim()
+        if (-not [IO.Path]::IsPathRooted($gitDir)) { $gitDir = [IO.Path]::Combine($repo, $gitDir) }
+        $head = [IO.File]::ReadAllText([IO.Path]::Combine($gitDir, 'HEAD')).Trim()
         if ($head.StartsWith('ref: refs/heads/')) { return ($head.Substring(16) -replace '[^A-Za-z0-9._-]', '_') }
         return 'detached'
     } catch { return $null }
 }
+Prof 'slug-fn'
 $script:BranchSlug = Get-BranchSlugFast $root
 if ([string]::IsNullOrWhiteSpace($script:BranchSlug)) {
     $script:BranchSlug = ((& git -C $root branch --show-current 2>$null) -replace '[^A-Za-z0-9._-]', '_')
@@ -650,12 +651,14 @@ Assert-DllAvailable
 # MSBuild entirely (~1.7 s eval + ~1.5 s seals/zips on a no-op run).
 $variantTag = "unit=$($UnitTest.IsPresent);debug=$($DebugInfo.IsPresent)"
 if (!$needsRecovery) {
-    $successPath = Join-Path $run 'last-success.json'
-    if ((Test-Path -LiteralPath $successPath) -and (Test-Path -LiteralPath $dll)) {
+    # Plain-text marker (fingerprint|dllTicks|variant): ReadAllText + split
+    # instead of Get-Content/ConvertFrom-Json/Get-Item cmdlets (~100 ms saved).
+    $successPath = [IO.Path]::Combine($run, 'last-success.txt')
+    if ([IO.File]::Exists($successPath) -and [IO.File]::Exists($dll)) {
         try {
-            $marker = Get-Content -Raw -LiteralPath $successPath | ConvertFrom-Json
-            $dllTicks = [long](Get-Item -LiteralPath $dll).LastWriteTimeUtc.Ticks
-            if ($marker.Fingerprint -eq (Get-InputFingerprint) -and [long]$marker.DllTicks -eq $dllTicks -and $marker.Variant -eq $variantTag -and (Test-Tracking)) {
+            $mParts = [IO.File]::ReadAllText($successPath).Trim().Split('|')
+            $dllTicks = [IO.File]::GetLastWriteTimeUtc($dll).Ticks
+            if ($mParts.Length -ge 3 -and $mParts[0] -eq (Get-InputFingerprint) -and $mParts[1] -eq [string]$dllTicks -and $mParts[2] -eq $variantTag -and (Test-Tracking)) {
                 Prof 'fastpath'
                 Write-Host ("Up to date: inputs unchanged since last build ({0})" -f $dll)
                 exit 0
@@ -771,13 +774,10 @@ try {
 }
 Prof 'backup-validate'
 try {
-    $successMarker = [pscustomobject]@{
-        Fingerprint = (Get-InputFingerprint)
-        DllTicks = [long](Get-Item -LiteralPath $dll).LastWriteTimeUtc.Ticks
-        Variant = $variantTag
-    }
-    $successMarker | ConvertTo-Json -Compress | Set-Content -LiteralPath (Join-Path $run 'last-success.json') -Encoding UTF8
-} catch { }
+    $dllTicksOut = [IO.File]::GetLastWriteTimeUtc($dll).Ticks
+    $markerText = (Get-InputFingerprint) + '|' + [string]$dllTicksOut + '|' + $variantTag
+    [IO.File]::WriteAllText([IO.Path]::Combine($run, 'last-success.txt'), $markerText)
+} catch { Write-Host ("WARNING: success marker write failed: {0}" -f $_.Exception.Message) }
 $totalWatch.Stop()
 Write-Host ("Complete: {0:N1}s; {1}" -f $totalWatch.Elapsed.TotalSeconds, $dll)
 Get-Item -LiteralPath $dll | Select-Object FullName, Length, LastWriteTime
