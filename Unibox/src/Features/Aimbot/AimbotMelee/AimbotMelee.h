@@ -13,8 +13,6 @@ private:
 	bool Aim(const Vec3& vCurAngle, const Vec3& vToAngle, Vec3& vOut, int iMethod = Vars::Aimbot::General::AimType.Value);
 	void Aim(CUserCmd* pCmd, Vec3& vAngles, int iMethod = Vars::Aimbot::General::AimType.Value);
 
-	std::vector<int> GetTimeMods();
-
 	bool FindNearestBuildPoint(CBaseObject* pBuilding, CTFPlayer* pLocal, Vec3& vPoint);
 	bool RunSapper(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd);
 
@@ -24,7 +22,6 @@ private:
 	bool m_bSimulatedLocal = false;
 
 	int m_iSwingTicks = 0;
-	int m_iSimulatedTicks = 0;
 	int m_iDoubletapTicks = 0;
 
 	std::unordered_map<int, std::deque<TickRecord>> m_mRecordMap;

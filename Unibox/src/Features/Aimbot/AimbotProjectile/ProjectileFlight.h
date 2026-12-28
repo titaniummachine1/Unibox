@@ -3,9 +3,89 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
+#include <vector>
 
 namespace ProjectileFlight
 {
+	inline float DirectChance(float flError, float flHalfWidth)
+	{
+		if (flError <= 0.f)
+			return 1.f;
+		const float flAxis = std::erf(std::max(flHalfWidth, 0.f) / flError);
+		return flAxis * flAxis;
+	}
+
+	inline float SplashChance(float flError, float flRadius, float flDistance)
+	{
+		const float flReach = flRadius - flDistance;
+		if (flReach <= 0.f)
+			return 0.f;
+		return flError > 0.f ? 1.f - std::exp(-(flReach * flReach) / (flError * flError)) : 1.f;
+	}
+
+	inline float SplashValue(float flError, float flRadius, float flDistance)
+	{
+		if (flRadius <= 0.f)
+			return 0.f;
+		const float flFalloff = std::min((flDistance + flError * 0.6f) / flRadius, 1.f);
+		return SplashChance(flError, flRadius, flDistance) * (1.f - 0.5f * flFalloff);
+	}
+
+	template <typename TVector>
+	bool SegmentHitsBox(const TVector& vStart, const TVector& vEnd, const TVector& vMins, const TVector& vMaxs)
+	{
+		float flEnter = 0.f, flLeave = 1.f;
+		for (int i = 0; i < 3; i++)
+		{
+			const float flDelta = vEnd[i] - vStart[i];
+			if (std::abs(flDelta) < 1e-6f)
+			{
+				if (vStart[i] < vMins[i] || vStart[i] > vMaxs[i])
+					return false;
+				continue;
+			}
+			const float flFirst = (vMins[i] - vStart[i]) / flDelta, flSecond = (vMaxs[i] - vStart[i]) / flDelta;
+			flEnter = std::max(flEnter, std::min(flFirst, flSecond));
+			flLeave = std::min(flLeave, std::max(flFirst, flSecond));
+		}
+		return flEnter <= flLeave;
+	}
+
+	template <typename TVector>
+	bool PathHitsMover(const std::vector<TVector>& vPath, int iFirstTick, float flLead, const TVector& vOrigin, const TVector& vVelocity, const TVector& vMins, const TVector& vMaxs, float flInterval)
+	{
+		for (size_t i = std::max(iFirstTick, 1); i < vPath.size(); i++)
+		{
+			const TVector vAt = vOrigin + vVelocity * ((float(i) + flLead) * flInterval);
+			if (SegmentHitsBox<TVector>(vPath[i - 1], vPath[i], vAt + vMins, vAt + vMaxs))
+				return true;
+		}
+		return false;
+	}
+
+	template <typename TItem, typename TOpen>
+	void KeepReachable(std::vector<TItem>& vItems, size_t uLimit, TOpen fOpen)
+	{
+		if (vItems.size() <= uLimit)
+			return;
+		std::vector<char> vReachable(vItems.size());
+		std::transform(vItems.begin(), vItems.end(), vReachable.begin(), fOpen);
+		const size_t uOpen = size_t(std::count(vReachable.begin(), vReachable.end(), 1));
+		size_t uBlocked = uLimit - std::min(uOpen, uLimit - uLimit / 2);
+		size_t uKept = 0;
+		for (size_t i = 0; i < vItems.size() && uKept < uLimit; i++)
+		{
+			if (!vReachable[i] && !uBlocked)
+				continue;
+			uBlocked -= !vReachable[i];
+			if (uKept != i)
+				vItems[uKept] = std::move(vItems[i]);
+			uKept++;
+		}
+		vItems.erase(vItems.begin() + uKept, vItems.end());
+	}
+
 	inline bool Arc(double dRangeSqr, double dHeight, double dSpeed, double dGravity, bool bLob, double& dTime)
 	{
 		if (!(dSpeed > 0.) || !(dRangeSqr >= 0.) || !std::isfinite(dRangeSqr) || !std::isfinite(dHeight)
@@ -141,5 +221,182 @@ namespace ProjectileFlight
 		vOut = TVector{ float(x / dLength), float(y / dLength), float(z / dLength) };
 		flTime = float(dRoot);
 		return true;
+	}
+
+	constexpr double RAD_TO_DEG = 57.29577951308232;
+
+	struct FlightTable
+	{
+		struct Sample
+		{
+			float reach = 0.f, drop = 0.f, lateral = 0.f;
+		};
+		static constexpr int Rows = 17;
+		static constexpr int MaxTicks = 192;
+		static constexpr float PitchStep = 10.f;
+
+		Sample samples[Rows][MaxTicks + 1] = {};
+		float speed = 0.f;
+		float gravity = 0.f;
+		float pitch_fix = 0.f;
+		float interval = 0.f;
+		bool level_body = false;
+
+		static constexpr float RowPitch(int iRow)
+		{
+			return (iRow - Rows / 2) * PitchStep;
+		}
+
+		template <typename TVector>
+		void Store(int iRow, int iTick, const TVector& vPos)
+		{
+			const double dPitch = RowPitch(iRow) / RAD_TO_DEG;
+			samples[iRow][iTick] = { float(vPos.x / std::cos(dPitch)), float(vPos.x * std::tan(dPitch) - vPos.z), vPos.y };
+		}
+
+		bool Solve(float flDist, float flHeight, bool bLob, float& flPitch, float& flTime,
+			float flForward = 0.f, float flUp = 0.f, float flSide = 0.f, float* pYaw = nullptr) const
+		{
+			if (!(flDist > 0.f) || !std::isfinite(flDist) || !std::isfinite(flHeight) || !std::isfinite(flTime))
+				return false;
+
+			constexpr float flStep = float(PitchStep / RAD_TO_DEG);
+			float flTick = std::min(flTime / interval, float(MaxTicks));
+			float flAngle = flPitch;
+			for (int j = 0; j < 10; ++j)
+			{
+				if (!(flTick > 0.f && flTick <= MaxTicks) || !std::isfinite(flAngle))
+					return false;
+				const float flRow = std::clamp(flAngle / flStep + Rows / 2, 0.f, float(Rows - 1));
+				int i = std::clamp(int(flRow + 0.5f), 1, Rows - 2);
+				if (level_body && i == Rows / 2)
+					i += flRow < i ? -1 : 1;
+				const float u = flRow - i;
+				const int n = std::min(int(flTick), MaxTicks - 1);
+				auto fSample = [&](int k, Sample& tSlope) -> Sample
+				{
+					const auto& a = samples[i - 1][k];
+					const auto& b = samples[i][k];
+					const auto& c = samples[i + 1][k];
+					auto fBlend = [u](float flLeft, float flMid, float flRight, float& flSlope)
+					{
+						const float flLinear = 0.5f * (flRight - flLeft);
+						const float flQuadratic = 0.5f * (flLeft - 2.f * flMid + flRight);
+						flSlope = (flLinear + 2.f * flQuadratic * u) / flStep;
+						return flMid + u * (flLinear + u * flQuadratic);
+					};
+					return { fBlend(a.reach, b.reach, c.reach, tSlope.reach), fBlend(a.drop, b.drop, c.drop, tSlope.drop),
+						fBlend(a.lateral, b.lateral, c.lateral, tSlope.lateral) };
+				};
+				Sample da, db;
+				const Sample a = fSample(n, da), b = fSample(n + 1, db);
+				const float f = flTick - n;
+				auto fLerp = [f](float x, float y) { return x + (y - x) * f; };
+				const float flReach = fLerp(a.reach, b.reach) + flForward, flDrop = fLerp(a.drop, b.drop);
+				const float dr = fLerp(da.reach, db.reach), dd = fLerp(da.drop, db.drop);
+				const float s = std::sin(flAngle), c = std::cos(flAngle);
+				const float x = flReach * c - flUp * s, z = flReach * s + flUp * c;
+				const float flLateral = pYaw ? flSide - fLerp(a.lateral, b.lateral) : 0.f;
+				const float flRange = pYaw ? std::sqrt(std::max(0.f, flDist * flDist - flLateral * flLateral)) : flDist;
+				if (!(flRange > 0.f))
+					return false;
+
+				const float dx = flRange - x, dz = flHeight + flDrop - z;
+				const float xt = (b.reach - a.reach) * c - flLateral / flRange * (b.lateral - a.lateral);
+				const float zt = (b.reach - a.reach) * s - (b.drop - a.drop);
+				const float xp = dr * c - z - flLateral / flRange * fLerp(da.lateral, db.lateral);
+				const float zp = dr * s + x - dd;
+				const float flDet = xt * zp - xp * zt;
+				if (!std::isfinite(flDet) || (bLob ? flDet >= 0.f : flDet <= 0.f))
+					return false;
+				if (dx * dx + dz * dz < 0.0001f)
+				{
+					flPitch = flAngle;
+					flTime = flTick * interval;
+					if (pYaw)
+						*pYaw = std::atan2(flLateral, flRange);
+					return true;
+				}
+				flTick += (dx * zp - dz * xp) / flDet;
+				flAngle += (xt * dz - zt * dx) / flDet;
+				if (std::fabs(flAngle) > 1.5707964f)
+					return false;
+			}
+			return false;
+		}
+
+		template <typename TVector>
+		bool Muzzle(const TVector& vDelta, const TVector& vOffset, bool bLob, float& flPitch, float& flYaw, float& flTime) const
+		{
+			const double dDistSqr = double(vDelta.x) * vDelta.x + double(vDelta.y) * vDelta.y;
+			const double dRangeSqr = dDistSqr - double(vOffset.y) * vOffset.y;
+			if (!(dRangeSqr > 0.))
+				return false;
+			const float flFix = float(pitch_fix / RAD_TO_DEG);
+			const float flForward = vOffset.x * std::cos(flFix) - vOffset.z * std::sin(flFix);
+			const float flUp = vOffset.x * std::sin(flFix) + vOffset.z * std::cos(flFix);
+			float flAngle, flYawOffset;
+			if (!Angle(std::max(std::sqrt(dRangeSqr) - flForward, 0.), vDelta.z - flUp, speed, gravity, bLob, flAngle, flTime)
+				|| !Solve(float(std::sqrt(dDistSqr)), vDelta.z, bLob, flAngle, flTime, flForward, flUp, vOffset.y, &flYawOffset))
+				return false;
+			flPitch = float(-flAngle * RAD_TO_DEG) - pitch_fix;
+			flYaw = float(std::remainder((std::atan2(vDelta.y, vDelta.x) + flYawOffset) * RAD_TO_DEG, 360.));
+			return std::fabs(flPitch) <= 89.f;
+		}
+	};
+
+	template <typename TVector>
+	bool Muzzle(const TVector& vDelta, const TVector& vOffset, float flRedirect, float flPitchFix, double dSpeed, double dGravity, bool bLob,
+		float& flPitch, float& flYaw, float& flTime)
+	{
+		if (!(dSpeed > 0.) || (bLob && !dGravity) || !std::isfinite(vDelta.x) || !std::isfinite(vDelta.y) || !std::isfinite(vDelta.z))
+			return false;
+
+		double dDir[3] = { std::cos(flPitchFix / RAD_TO_DEG), 0., -std::sin(flPitchFix / RAD_TO_DEG) };
+		if (flRedirect)
+		{
+			const double x = flRedirect - vOffset.x, y = -vOffset.y, z = -vOffset.z;
+			const double dLength = std::sqrt(x * x + y * y + z * z);
+			if (!(dLength > 0.))
+				return false;
+			dDir[0] = x / dLength, dDir[1] = y / dLength, dDir[2] = z / dLength;
+		}
+		const double dRangeSqr = double(vDelta.x) * vDelta.x + double(vDelta.y) * vDelta.y;
+		const double dAlong = vOffset.x * dDir[0] + vOffset.y * dDir[1] + vOffset.z * dDir[2];
+		const double dDistance = dRangeSqr + double(vDelta.z) * vDelta.z
+			- (double(vOffset.x) * vOffset.x + double(vOffset.y) * vOffset.y + double(vOffset.z) * vOffset.z);
+		if (!(dDistance > 0.))
+			return false;
+
+		double dTime = (std::sqrt(dAlong * dAlong + dDistance) - dAlong) / dSpeed;
+		if (dGravity)
+		{
+			if (bLob && !Arc(dRangeSqr, vDelta.z, dSpeed, dGravity, true, dTime))
+				return false;
+			const double dLinear = 2. * dSpeed * dAlong, dQuadratic = dSpeed * dSpeed - dGravity * vDelta.z;
+			for (int i = 0; i < 12; ++i)
+			{
+				const double dFall = dGravity * dGravity * dTime * dTime;
+				const double dError = (dQuadratic - 0.25 * dFall) * dTime * dTime + dLinear * dTime - dDistance;
+				const double dSlope = (2. * dQuadratic - dFall) * dTime + dLinear;
+				if (bLob ? dSlope >= 0. : dSlope <= 0.)
+					return false;
+				if (std::fabs(dError) < 0.001)
+					break;
+				dTime -= dError / dSlope;
+				if (i == 11 || !(dTime > 0.))
+					return false;
+			}
+		}
+
+		const double x = vOffset.x + dDir[0] * dTime * dSpeed, y = vOffset.y + dDir[1] * dTime * dSpeed, z = vOffset.z + dDir[2] * dTime * dSpeed;
+		const double dForwardSqr = dRangeSqr - y * y;
+		if (!(dForwardSqr > 0.) || !std::isfinite(dTime))
+			return false;
+		const double dForward = std::sqrt(dForwardSqr);
+		flPitch = float((std::atan2(z, x) - std::atan2(vDelta.z + 0.5 * dGravity * dTime * dTime, dForward)) * RAD_TO_DEG);
+		flYaw = float(std::remainder((std::atan2(vDelta.y, vDelta.x) + std::atan2(y, dForward)) * RAD_TO_DEG, 360.));
+		flTime = float(dTime);
+		return std::fabs(flPitch) <= 89.f && std::isfinite(flTime);
 	}
 }

@@ -35,7 +35,10 @@
 #endif
 #ifdef TEXTMODE
 #include "../Features/Misc/AutoQueue/AutoQueue.h"
+#include "../Features/Misc/AutoParty/AutoParty.h"
+#include "../Features/NavBot/NavEngine.h"
 #include "../Features/Misc/NamedPipe/NamedPipe.h"
+#include "../Features/Commands/Commands.h"
 #endif 
 
 MAKE_HOOK(CHLClient_FrameStageNotify, U::Memory.GetVirtual(I::Client, 35), void,
@@ -147,7 +150,10 @@ MAKE_HOOK(CHLClient_FrameStageNotify, U::Memory.GetVirtual(I::Client, 35), void,
 		}
 #endif
 #ifdef TEXTMODE
+		F::NavEngine.ServiceNavGeneration();
+		F::Commands.ServiceSteamFriendAdd();
 		{ PERF_SCOPE("AutoQueue.Run"); F::AutoQueue.Run(); }
+		{ PERF_SCOPE("AutoParty.Run"); F::AutoParty.Run(); }
 		{ PERF_SCOPE("NamedPipe.Commands"); F::NamedPipe.ProcessCommandQueue(); }
 #endif
 		for (auto& tBind : F::Binds.m_vBinds)

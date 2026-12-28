@@ -6,317 +6,6 @@
 #include "../../Backtrack/Backtrack.h"
 #include "../../Aimbot/AimbotProjectile/ProjProfiler.h"
 
-constexpr double k_dDeltaPsi = 1.0 / 66.0;
-
-static void QuatToMatrix3(const double q[4], double m[3][3])
-{
-	const double x2 = q[0] + q[0];
-	const double y2 = q[1] + q[1];
-	const double z2 = q[2] + q[2];
-
-	const double xx = q[0] * x2;
-	const double xy = q[0] * y2;
-	const double xz = q[0] * z2;
-
-	const double yy = q[1] * y2;
-	const double yz = q[1] * z2;
-	const double zz = q[2] * z2;
-
-	const double wx = q[3] * x2;
-	const double wy = q[3] * y2;
-	const double wz = q[3] * z2;
-
-	m[0][0] = 1.0 - (yy + zz);
-	m[0][1] = xy - wz;
-	m[0][2] = xz + wy;
-
-	m[1][0] = xy + wz;
-	m[1][1] = 1.0 - (xx + zz);
-	m[1][2] = yz - wx;
-
-	m[2][0] = xz - wy;
-	m[2][1] = yz + wx;
-	m[2][2] = 1.0 - (xx + yy);
-}
-
-static void Matrix3ToQuat(const double m[3][3], double q[4])
-{
-	const double dTrace = m[0][0] + m[1][1] + m[2][2];
-	if (dTrace > 0.0)
-	{
-		double s = std::sqrt(dTrace + 1.0);
-		q[3] = s * 0.5;
-		s = 0.5 / s;
-		q[0] = (m[2][1] - m[1][2]) * s;
-		q[1] = (m[0][2] - m[2][0]) * s;
-		q[2] = (m[1][0] - m[0][1]) * s;
-	}
-	else
-	{
-		static constexpr int aNext[3] = { 1, 2, 0 };
-		int i = 0;
-		if (m[1][1] > m[0][0])
-			i = 1;
-		if (m[2][2] > m[i][i])
-			i = 2;
-		const int j = aNext[i];
-		const int k = aNext[j];
-
-		double s = std::sqrt((m[i][i] - (m[j][j] + m[k][k])) + 1.0);
-		q[i] = s * 0.5;
-		if (s != 0.0)
-			s = 0.5 / s;
-		q[3] = (m[k][j] - m[j][k]) * s;
-		q[j] = (m[j][i] + m[i][j]) * s;
-		q[k] = (m[k][i] + m[i][k]) * s;
-	}
-
-	const double dNorm2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
-	if (dNorm2 > 1e-19)
-	{
-		const double dInvNorm = 1.0 / std::sqrt(dNorm2);
-		q[0] *= dInvNorm;
-		q[1] *= dInvNorm;
-		q[2] *= dInvNorm;
-		q[3] *= dInvNorm;
-	}
-}
-
-static void QuatMult(const double a[4], const double b[4], double out[4])
-{
-	const double x = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1];
-	const double y = a[3] * b[1] + a[1] * b[3] + a[2] * b[0] - a[0] * b[2];
-	const double z = a[3] * b[2] + a[2] * b[3] + a[0] * b[1] - a[1] * b[0];
-	const double w = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2];
-	out[0] = x;
-	out[1] = y;
-	out[2] = z;
-	out[3] = w;
-}
-
-static void FastNormizeQuat(double q[4])
-{
-	const double dLen2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
-	if (std::fabs(1.0 - dLen2) > 1e-12)
-	{
-		const double dInv = 1.0 / std::sqrt(dLen2);
-		q[0] *= dInv;
-		q[1] *= dInv;
-		q[2] *= dInv;
-		q[3] *= dInv;
-	}
-}
-
-static void SetFastMultipleWithClip(const float aAngles[3], double dFactor, double q[4])
-{
-	const double dHalf = dFactor * 0.5;
-	q[0] = std::sin(double(aAngles[0]) * dHalf);
-	q[1] = std::sin(double(aAngles[1]) * dHalf);
-	q[2] = std::sin(double(aAngles[2]) * dHalf);
-
-	double dS2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
-	if (dS2 > 1.0)
-	{
-		const double dScale = 0.999999999 / std::sqrt(dS2);
-		q[0] *= dScale;
-		q[1] *= dScale;
-		q[2] *= dScale;
-		dS2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2];
-	}
-	q[3] = std::sqrt(std::max(0.0, 1.0 - dS2));
-}
-
-static void InitPhysicsState(PhysicsObject_t& tObj, const Vec3& vPos, const QAngle& vAng, const Vec3& vVel, const Vec3& vAngVel, float flGravity, float flDrag, const Vec3& vDragBasis, const Vec3& vAngDragBasis, float flMaxVel, float flMaxAngVel)
-{
-	constexpr double dMetersPerInch = double(METERS_PER_INCH);
-	constexpr float flInvMetersPerInch = 1.f / METERS_PER_INCH;
-
-	tObj.m_vOrigin = vPos;
-
-	tObj.m_adPosLastPsi[0] = double(vPos.x) * dMetersPerInch;
-	tObj.m_adPosLastPsi[1] = -double(vPos.z) * dMetersPerInch;
-	tObj.m_adPosLastPsi[2] = double(vPos.y) * dMetersPerInch;
-
-	tObj.m_afVelLastPsi[0] = 0.f;
-	tObj.m_afVelLastPsi[1] = 0.f;
-	tObj.m_afVelLastPsi[2] = 0.f;
-
-	tObj.m_afSpeed[0] = float(double(vVel.x) * dMetersPerInch);
-	tObj.m_afSpeed[1] = float(-double(vVel.z) * dMetersPerInch);
-	tObj.m_afSpeed[2] = float(double(vVel.y) * dMetersPerInch);
-
-	tObj.m_afRotSpeed[0] = Math::Deg2Rad(vAngVel.x);
-	tObj.m_afRotSpeed[1] = -Math::Deg2Rad(vAngVel.z);
-	tObj.m_afRotSpeed[2] = Math::Deg2Rad(vAngVel.y);
-
-	tObj.m_flMaxVelIVP = flMaxVel * METERS_PER_INCH;
-	tObj.m_flMaxAngVelIVP = Math::Deg2Rad(flMaxAngVel);
-
-	if (tObj.m_flMaxVelIVP > 0.f)
-	{
-		const double dVelLen = std::sqrt(double(tObj.m_afSpeed[0]) * tObj.m_afSpeed[0] + double(tObj.m_afSpeed[1]) * tObj.m_afSpeed[1] + double(tObj.m_afSpeed[2]) * tObj.m_afSpeed[2]);
-		if (float(dVelLen) > tObj.m_flMaxVelIVP)
-		{
-			const double dScale = double(tObj.m_flMaxVelIVP) / dVelLen;
-			tObj.m_afSpeed[0] = float(double(tObj.m_afSpeed[0]) * dScale);
-			tObj.m_afSpeed[1] = float(double(tObj.m_afSpeed[1]) * dScale);
-			tObj.m_afSpeed[2] = float(double(tObj.m_afSpeed[2]) * dScale);
-		}
-	}
-
-	if (tObj.m_flMaxAngVelIVP > 0.f)
-	{
-		const float flMaxAngCheck = float(66.0 * double(tObj.m_flMaxAngVelIVP * float(k_dDeltaPsi)));
-		const double dAngLen = std::sqrt(double(tObj.m_afRotSpeed[0]) * tObj.m_afRotSpeed[0] + double(tObj.m_afRotSpeed[1]) * tObj.m_afRotSpeed[1] + double(tObj.m_afRotSpeed[2]) * tObj.m_afRotSpeed[2]);
-		if (float(dAngLen) > flMaxAngCheck)
-		{
-			const double dScale = double(flMaxAngCheck) / dAngLen;
-			tObj.m_afRotSpeed[0] = float(double(tObj.m_afRotSpeed[0]) * dScale);
-			tObj.m_afRotSpeed[1] = float(double(tObj.m_afRotSpeed[1]) * dScale);
-			tObj.m_afRotSpeed[2] = float(double(tObj.m_afRotSpeed[2]) * dScale);
-		}
-	}
-
-	tObj.m_vVelocity = {
-		tObj.m_afSpeed[0] * flInvMetersPerInch,
-		tObj.m_afSpeed[2] * flInvMetersPerInch,
-		-tObj.m_afSpeed[1] * flInvMetersPerInch
-	};
-
-	Vec3 vForward, vRight, vUp;
-	Math::AngleVectors(vAng, &vForward, &vRight, &vUp);
-	const double m[3][3] = {
-		{ double(vForward.x), double(-vUp.x), double(-vRight.x) },
-		{ double(-vForward.z), double(vUp.z), double(vRight.z) },
-		{ double(vForward.y), double(-vUp.y), double(-vRight.y) }
-	};
-	Matrix3ToQuat(m, tObj.m_adQuatNextPsi);
-
-	tObj.m_dCurrentTime = 0.0;
-	tObj.m_dLastPsiTime = 0.0;
-	tObj.m_dNextPsiTime = 0.0;
-
-	tObj.m_flGravityIVP = flGravity * METERS_PER_INCH;
-	tObj.m_flDragCoeff = flDrag;
-	tObj.m_vDragBasis = vDragBasis;
-	tObj.m_vAngDragBasis = vAngDragBasis;
-}
-
-static void StepPhysicsPsi(PhysicsObject_t& tObj)
-{
-	double m[3][3];
-	QuatToMatrix3(tObj.m_adQuatNextPsi, m);
-
-	tObj.m_afSpeed[1] += tObj.m_flGravityIVP * float(k_dDeltaPsi);
-
-	const float afLocal[3] = {
-		float(m[0][0] * double(tObj.m_afSpeed[0]) + m[1][0] * double(tObj.m_afSpeed[1]) + m[2][0] * double(tObj.m_afSpeed[2])),
-		float(m[0][1] * double(tObj.m_afSpeed[0]) + m[1][1] * double(tObj.m_afSpeed[1]) + m[2][1] * double(tObj.m_afSpeed[2])),
-		float(m[0][2] * double(tObj.m_afSpeed[0]) + m[1][2] * double(tObj.m_afSpeed[1]) + m[2][2] * double(tObj.m_afSpeed[2]))
-	};
-
-	const float flLinDrag = tObj.m_flDragCoeff * std::fabs(afLocal[0] * tObj.m_vDragBasis.x)
-		+ std::fabs(afLocal[1] * tObj.m_vDragBasis.y)
-		+ std::fabs(afLocal[2] * tObj.m_vDragBasis.z);
-	float flDragForce = float(-0.5 * double(flLinDrag) * double(AIR_DENSITY) * k_dDeltaPsi);
-	if (flDragForce < -1.0f)
-		flDragForce = -1.0f;
-	if (flDragForce < 0.0f)
-	{
-		tObj.m_afSpeed[0] += tObj.m_afSpeed[0] * flDragForce;
-		tObj.m_afSpeed[1] += tObj.m_afSpeed[1] * flDragForce;
-		tObj.m_afSpeed[2] += tObj.m_afSpeed[2] * flDragForce;
-	}
-
-	const float flAngDrag = tObj.m_flDragCoeff * std::fabs(tObj.m_afRotSpeed[0] * tObj.m_vAngDragBasis.x)
-		+ std::fabs(tObj.m_afRotSpeed[1] * tObj.m_vAngDragBasis.y)
-		+ std::fabs(tObj.m_afRotSpeed[2] * tObj.m_vAngDragBasis.z);
-	float flAngDragForce = float(-double(flAngDrag) * double(AIR_DENSITY) * k_dDeltaPsi);
-	if (flAngDragForce < -1.0f)
-		flAngDragForce = -1.0f;
-	if (flAngDragForce < 0.0f)
-	{
-		tObj.m_afRotSpeed[0] += tObj.m_afRotSpeed[0] * flAngDragForce;
-		tObj.m_afRotSpeed[1] += tObj.m_afRotSpeed[1] * flAngDragForce;
-		tObj.m_afRotSpeed[2] += tObj.m_afRotSpeed[2] * flAngDragForce;
-	}
-
-	if (tObj.m_flMaxAngVelIVP > 0.f)
-	{
-		const double dRotLen2 = double(tObj.m_afRotSpeed[0]) * tObj.m_afRotSpeed[0]
-			+ double(tObj.m_afRotSpeed[1]) * tObj.m_afRotSpeed[1]
-			+ double(tObj.m_afRotSpeed[2]) * tObj.m_afRotSpeed[2];
-		const double dMaxAng = double(tObj.m_flMaxAngVelIVP);
-		if (dRotLen2 > dMaxAng * dMaxAng)
-		{
-			const float flScale = float((dMaxAng * 0.9) / std::sqrt(dRotLen2));
-			tObj.m_afRotSpeed[0] *= flScale;
-			tObj.m_afRotSpeed[1] *= flScale;
-			tObj.m_afRotSpeed[2] *= flScale;
-		}
-	}
-
-	if (tObj.m_flMaxVelIVP > 0.f)
-	{
-		const double dVelLen2 = double(tObj.m_afSpeed[0]) * tObj.m_afSpeed[0]
-			+ double(tObj.m_afSpeed[1]) * tObj.m_afSpeed[1]
-			+ double(tObj.m_afSpeed[2]) * tObj.m_afSpeed[2];
-		const double dMaxVel = double(tObj.m_flMaxVelIVP);
-		if (dVelLen2 > dMaxVel * dMaxVel)
-		{
-			const float flScale = float((dMaxVel * 0.99) / std::sqrt(dVelLen2));
-			tObj.m_afSpeed[0] *= flScale;
-			tObj.m_afSpeed[1] *= flScale;
-			tObj.m_afSpeed[2] *= flScale;
-		}
-	}
-
-	double qRot[4];
-	SetFastMultipleWithClip(tObj.m_afRotSpeed, k_dDeltaPsi, qRot);
-
-	const double dDeltaPos = tObj.m_dNextPsiTime - tObj.m_dLastPsiTime;
-	tObj.m_dLastPsiTime = tObj.m_dNextPsiTime;
-	tObj.m_adPosLastPsi[0] += double(tObj.m_afVelLastPsi[0]) * dDeltaPos;
-	tObj.m_adPosLastPsi[1] += double(tObj.m_afVelLastPsi[1]) * dDeltaPos;
-	tObj.m_adPosLastPsi[2] += double(tObj.m_afVelLastPsi[2]) * dDeltaPos;
-
-	tObj.m_afVelLastPsi[0] = tObj.m_afSpeed[0];
-	tObj.m_afVelLastPsi[1] = tObj.m_afSpeed[1];
-	tObj.m_afVelLastPsi[2] = tObj.m_afSpeed[2];
-
-	double qNext[4];
-	QuatMult(tObj.m_adQuatNextPsi, qRot, qNext);
-	FastNormizeQuat(qNext);
-	tObj.m_adQuatNextPsi[0] = qNext[0];
-	tObj.m_adQuatNextPsi[1] = qNext[1];
-	tObj.m_adQuatNextPsi[2] = qNext[2];
-	tObj.m_adQuatNextPsi[3] = qNext[3];
-
-	tObj.m_dNextPsiTime += k_dDeltaPsi;
-}
-
-static void SimulatePhysicsTick(PhysicsObject_t& tObj, float flDeltaTime)
-{
-	constexpr float flInvMetersPerInch = 1.f / METERS_PER_INCH;
-
-	const double dTarget = tObj.m_dCurrentTime + double(flDeltaTime);
-	while (float(tObj.m_dNextPsiTime) < float(dTarget))
-		StepPhysicsPsi(tObj);
-	tObj.m_dCurrentTime = dTarget;
-
-	const double dSubTime = std::max(0.0, tObj.m_dCurrentTime - tObj.m_dLastPsiTime);
-	tObj.m_vOrigin = {
-		float(tObj.m_adPosLastPsi[0] + double(tObj.m_afVelLastPsi[0]) * dSubTime) * flInvMetersPerInch,
-		float(tObj.m_adPosLastPsi[2] + double(tObj.m_afVelLastPsi[2]) * dSubTime) * flInvMetersPerInch,
-		-float(tObj.m_adPosLastPsi[1] + double(tObj.m_afVelLastPsi[1]) * dSubTime) * flInvMetersPerInch
-	};
-	tObj.m_vVelocity = {
-		tObj.m_afSpeed[0] * flInvMetersPerInch,
-		tObj.m_afSpeed[2] * flInvMetersPerInch,
-		-tObj.m_afSpeed[1] * flInvMetersPerInch
-	};
-}
-
 static const char* GetPasstimeThrowSpeedCvar(CTFPlayer* pPlayer)
 	{
 		switch (pPlayer ? pPlayer->m_iClass() : TF_CLASS_UNDEFINED)
@@ -608,7 +297,11 @@ bool CProjectileSimulation::GetInfoMain(CTFPlayer* pPlayer, CTFWeaponBase* pWeap
 		SDK::GetProjectileFireSetup(pPlayer, vAngles, { 23.5f, int(SDK::AttribHookValue(0, "centerfire_projectile", pWeapon)) == 1 ? 0.f : 12.f, GetLaunchHeight() }, vPos, vAngle, bRedirect ? 2000.f : 0.f, 0.1f, bInterp, true, &m_tFireSetup);
 		
 		auto uType = FNV1A::Hash32Const("models/weapons/w_models/w_rocket.mdl");
-		float flSpeed = pPlayer->InCond(TF_COND_RUNE_PRECISION) ? 3000.f : SDK::AttribHookValue(1100.f, "mult_projectile_speed", pWeapon);
+		float flSpeed = SDK::AttribHookValue(1100.f, "mult_projectile_speed", pWeapon);
+		if (const int iSpecialist = SDK::AttribHookValue(0, "rocket_specialist", pPlayer); iSpecialist > 0)
+			flSpeed = std::min(flSpeed * Math::RemapVal(float(iSpecialist), 1.f, 4.f, 1.15f, 1.6f), 3000.f);
+		if (pPlayer->InCond(TF_COND_RUNE_PRECISION))
+			flSpeed = 3000.f;
 		tProjInfo.Set(pPlayer, pWeapon, uType, vPos, vAngle, { 0.f, 0.f, 0.f }, flSpeed, 0.f);
 		return true;
 	}
@@ -636,7 +329,7 @@ bool CProjectileSimulation::GetInfoMain(CTFPlayer* pPlayer, CTFWeaponBase* pWeap
 		{
 			auto uType = FNV1A::Hash32Const("models/weapons/w_models/w_drg_ball.mdl");
 			SDK::GetProjectileFireSetup(pPlayer, vAngles, { 40.f, 15.f, -10.f }, vPos, vAngle, 0.f, 0.f, bInterp, true, &m_tFireSetup);
-			tProjInfo.Set(pPlayer, pWeapon, uType, vPos, vAngle, Vec3(), 700.f, 0.f, 1.2f);
+			tProjInfo.Set(pPlayer, pWeapon, uType, vPos, vAngle, Vec3::Get(1.f), 700.f, 0.f, 1.2f);
 			return true;
 		}
 		break;
@@ -672,7 +365,7 @@ bool CProjectileSimulation::GetInfoMain(CTFPlayer* pPlayer, CTFWeaponBase* pWeap
 			? (flDetonateTime > 0.f ? flDetonateTime - I::GlobalVars->curtime : flMortar)
 			: SDK::AttribHookValue(2.f, "fuse_mult", pWeapon);
 		flLifeTime = ceilf(flLifeTime / GRENADE_CHECK_INTERVAL) * GRENADE_CHECK_INTERVAL + GetDesync();
-		tProjInfo.Set(pPlayer, pWeapon, uType, vPos, vAngle, Vec3::Get(bCannon ? 6.f : 5.f), flSpeed, DEFAULT_GRAVITY, flLifeTime);
+		tProjInfo.Set(pPlayer, pWeapon, uType, vPos, vAngle, Vec3::Get(bCannon ? 6.f : 5.f), flSpeed, SDK::GetGravity(), flLifeTime);
 		tProjInfo.CaptureGrenadeSpin();
 		if (!bCannon && tProjInfo.m_bGrenadeNoSpin)
 			tProjInfo.m_vHull = Vec3::Get(4.f);
@@ -697,7 +390,7 @@ bool CProjectileSimulation::GetInfoMain(CTFPlayer* pPlayer, CTFWeaponBase* pWeap
 				SDK::AttribHookValue(4.f, "stickybomb_charge_rate", pWeapon), 0.f, 1.f) : 0.f;
 		}
 		const float flSpeed = SDK::AttribHookValue(900.f + 1500.f * flCharge, "mult_projectile_range", pWeapon);
-		tProjInfo.Set(pPlayer, pWeapon, uType, vPos, vAngle, { 5.f, 5.f, 5.f }, flSpeed, DEFAULT_GRAVITY);
+		tProjInfo.Set(pPlayer, pWeapon, uType, vPos, vAngle, { 5.f, 5.f, 5.f }, flSpeed, SDK::GetGravity());
 		tProjInfo.CaptureGrenadeSpin();
 		if (bSampleSpread)
 			tProjInfo.m_tGrenadeSpread = m_tSpreadCache.m_tGrenadeSpread;
@@ -779,8 +472,9 @@ bool CProjectileSimulation::GetInfoMain(CTFPlayer* pPlayer, CTFWeaponBase* pWeap
 	{
 		SDK::GetProjectileFireSetup(pPlayer, vAngles, { 16.f, 8.f, -6.f }, vPos, vAngle, 0.f, 0.f, bInterp, true, &m_tFireSetup);
 		
-		auto uType = FNV1A::Hash32Const("models/workshop_partner/weapons/c_models/c_sd_cleaver/c_sd_cleaver.mdl");
-		tProjInfo.Set(pPlayer, pWeapon, uType, vPos, vAngle, { 1.f, 1.f, 10.f }, 3000.f, DEFAULT_GRAVITY, 2.2f);
+		const auto uType = SDK::AttribHookValue(0, "is_festivized", pWeapon) ? FNV1A::Hash32Const(PhysicsFlight::Model::DecoratedCleaver)
+			: FNV1A::Hash32Const("models/workshop_partner/weapons/c_models/c_sd_cleaver/c_sd_cleaver.mdl");
+		tProjInfo.Set(pPlayer, pWeapon, uType, vPos, vAngle, { 1.f, 1.f, 10.f }, 3000.f, SDK::GetGravity(), 2.2f);
 		return true;
 	}
 	case TF_WEAPON_BAT_WOOD:
@@ -797,7 +491,8 @@ bool CProjectileSimulation::GetInfoMain(CTFPlayer* pPlayer, CTFWeaponBase* pWeap
 		Vec3 vForward; Math::AngleVectors(vAngle, &vForward);
 		vPos = vOrigin + (Vec3(0, 0, 50) + vForward * 32.f) * flScale;
 		m_tFireSetup = { vOrigin + Vec3(0.f, 0.f, 50.f * flScale), { 32.f * flScale, 0.f, 0.f }, 0.f, 0.f, 0.f, true };
-		tProjInfo.Set(pPlayer, pWeapon, uType, vPos, vAngle, { 3.f, 3.f, 3.f }, tf_scout_stunball_base_speed->GetFloat(), DEFAULT_GRAVITY, bWrapAssassin ? 2.3f : 100.f);
+		tProjInfo.Set(pPlayer, pWeapon, uType, vPos, vAngle, { 3.f, 3.f, 3.f }, tf_scout_stunball_base_speed->GetFloat(), SDK::GetGravity(), bWrapAssassin ? 2.3f : 100.f);
+		tProjInfo.m_vBodyAng = Vec3(0.f, vAngles.y, 0.f);
 		return true;
 	}
 	case TF_WEAPON_JAR:
@@ -805,22 +500,31 @@ bool CProjectileSimulation::GetInfoMain(CTFPlayer* pPlayer, CTFWeaponBase* pWeap
 	{
 		SDK::GetProjectileFireSetup(pPlayer, vAngles, { 16.f, 8.f, -6.f }, vPos, vAngle, 0.f, 0.f, bInterp, true, &m_tFireSetup);
 		
-		auto uType = FNV1A::Hash32Const("models/weapons/c_models/urinejar.mdl");
-		switch (pWeapon->m_iItemDefinitionIndex())
+		const int iOverride = SDK::AttribHookValue(0, "override_projectile_type", pWeapon);
+		const bool bDecorated = SDK::AttribHookValue(0, "is_festivized", pWeapon);
+		const bool bBread = iOverride == TF_PROJECTILE_BREADMONSTER_JARATE || iOverride == TF_PROJECTILE_BREADMONSTER_MADMILK;
+		uint32_t uType = bDecorated ? FNV1A::Hash32Const(PhysicsFlight::Model::DecoratedJar) : FNV1A::Hash32Const("models/weapons/c_models/urinejar.mdl");
+		if (iWeaponID == TF_WEAPON_JAR_MILK)
 		{
-		case Scout_s_MadMilk: uType = FNV1A::Hash32Const("models/workshop/weapons/c_models/c_madmilk/c_madmilk.mdl"); break;
-		case Sniper_s_TheSelfAwareBeautyMark: uType = FNV1A::Hash32Const("models/weapons/c_models/c_breadmonster/c_breadmonster.mdl"); break;
-		case Scout_s_MutatedMilk: uType = FNV1A::Hash32Const("models/weapons/c_models/c_breadmonster/c_breadmonster_milk.mdl"); break;
+			if (bBread)
+				uType = bDecorated ? FNV1A::Hash32Const(PhysicsFlight::Model::DecoratedBreadMilk) : FNV1A::Hash32Const("models/weapons/c_models/c_breadmonster/c_breadmonster_milk.mdl");
+			else
+				uType = bDecorated ? FNV1A::Hash32Const(PhysicsFlight::Model::DecoratedMilk) : FNV1A::Hash32Const("models/workshop/weapons/c_models/c_madmilk/c_madmilk.mdl");
 		}
-		tProjInfo.Set(pPlayer, pWeapon, uType, vPos, vAngle, { 3.f, 3.f, 3.f }, 1000.f, DEFAULT_GRAVITY, 2.2f);
+		else if (iOverride == TF_PROJECTILE_FESTIVE_JAR)
+			uType = FNV1A::Hash32Const(PhysicsFlight::Model::FestiveJar);
+		else if (bBread)
+			uType = bDecorated ? FNV1A::Hash32Const(PhysicsFlight::Model::DecoratedBread) : FNV1A::Hash32Const("models/weapons/c_models/c_breadmonster/c_breadmonster.mdl");
+		tProjInfo.Set(pPlayer, pWeapon, uType, vPos, vAngle, { 3.f, 3.f, 3.f }, 1000.f, SDK::GetGravity(), 2.2f);
 		return true;
 	}
 	case TF_WEAPON_JAR_GAS:
 	{
 		SDK::GetProjectileFireSetup(pPlayer, vAngles, { 16.f, 8.f, -6.f }, vPos, vAngle, 0.f, 0.f, bInterp, true, &m_tFireSetup);
 		
-		auto uType = FNV1A::Hash32Const("models/weapons/c_models/c_gascan/c_gascan.mdl");
-		tProjInfo.Set(pPlayer, pWeapon, uType, vPos, vAngle, { 3.f, 3.f, 3.f }, 2000.f, DEFAULT_GRAVITY, 2.2f);
+		const auto uType = SDK::AttribHookValue(0, "is_festivized", pWeapon) ? FNV1A::Hash32Const(PhysicsFlight::Model::DecoratedGas)
+			: FNV1A::Hash32Const("models/weapons/c_models/c_gascan/c_gascan.mdl");
+		tProjInfo.Set(pPlayer, pWeapon, uType, vPos, vAngle, { 3.f, 3.f, 3.f }, 2000.f, SDK::GetGravity(), 2.2f);
 		return true;
 	}
 	case TF_WEAPON_GRAPPLINGHOOK:
@@ -962,25 +666,26 @@ void CProjectileSimulation::GetInfo(CBaseEntity* pProjectile, ProjectileInfo& tP
 	const auto uType = FNV1A::Hash32(I::ModelInfoClient->GetModelName(pProjectile->GetModel()));
 	tProjInfo.Set(paEntities.second, paEntities.first, uType, pProjectile->m_vecOrigin(), Math::VectorAngles(vVelocity),
 		pProjectile->m_vecMaxs(), vVelocity.Length(), GetGravity(pProjectile, paEntities.first));
-	if (pProjectile->GetClassID() == ETFClassID::CTFGrenadePipebombProjectile)
+	switch (pProjectile->GetClassID())
+	{
+	case ETFClassID::CTFGrenadePipebombProjectile:
 		tProjInfo.CaptureGrenadeSpin();
+		[[fallthrough]];
+	case ETFClassID::CTFStunBall:
+	case ETFClassID::CTFBall_Ornament:
+	case ETFClassID::CTFProjectile_Jar:
+	case ETFClassID::CTFProjectile_Cleaver:
+	case ETFClassID::CTFProjectile_JarGas:
+	case ETFClassID::CTFProjectile_JarMilk:
+		tProjInfo.m_vBodyAng = pProjectile->m_angRotation();
+	}
 }
 
-struct ProjectileLaunch_t
+static PhysicsFlight::Launch_t GetProjectileLaunch(const ProjectileInfo& tProjInfo, bool bWorld, bool bIsSpecial, bool bPreview, bool bSimulate = true)
 {
-	Vec3 vVelocity = {};
-	Vec3 vAngularVelocity = {};
-	float flDrag = 0.f;
-	Vec3 vDragBasis = {};
-	Vec3 vAngDragBasis = {};
-	float flMaxVelocity = 1000000.f;
-	float flMaxAngularVelocity = 1000000.f;
-};
+	using PhysicsFlight::Kind;
 
-static ProjectileLaunch_t GetProjectileLaunch(const ProjectileInfo& tProjInfo, bool bWorld, bool bIsSpecial, bool bPreview, bool bSimulate = true)
-{
-	ProjectileLaunch_t tLaunch;
-	auto& [vVelocity, vAngularVelocity, flDrag, vDragBasis, vAngDragBasis, flMaxVelocity, flMaxAngularVelocity] = tLaunch;
+	PhysicsFlight::Launch_t tLaunch;
 	const auto uType = tProjInfo.m_bCustom ? FNV1A::Hash32Const("custom") : tProjInfo.m_uType;
 	Vec3 vAngle = tProjInfo.m_vAng;
 	if (!bWorld && uType == FNV1A::Hash32Const("models/weapons/c_models/c_sandwich/c_sandwich.mdl"))
@@ -990,88 +695,26 @@ static ProjectileLaunch_t GetProjectileLaunch(const ProjectileInfo& tProjInfo, b
 		Math::AngleVectors(vAngle, &vForward);
 	else
 		Math::AngleVectors(vAngle, &vForward, &vRight, &vUp);
+	Vec3& vVelocity = tLaunch.m_vVelocity;
 	vVelocity = vForward * tProjInfo.m_flVelocity;
 
-	enum class LaunchKind { Straight, Grenade, Cleaver, Ball, Jar };
-	LaunchKind eKind = LaunchKind::Straight;
+	const auto tShape = PhysicsFlight::GetShape(uType);
+	const Kind eKind = tShape.m_eKind;
 	switch (uType)
 	{
 	case FNV1A::Hash32Const("custom"):
 		if (!bWorld)
 		{
 			vVelocity += vUp * Vars::Visuals::Trajectory::UpVelocity.Value;
-			vAngularVelocity = { Vars::Visuals::Trajectory::AngularVelocityX.Value, Vars::Visuals::Trajectory::AngularVelocityY.Value, Vars::Visuals::Trajectory::AngularVelocityZ.Value };
+			tLaunch.m_vAngularVelocity = { Vars::Visuals::Trajectory::AngularVelocityX.Value, Vars::Visuals::Trajectory::AngularVelocityY.Value, Vars::Visuals::Trajectory::AngularVelocityZ.Value };
 		}
 		if (Vars::Visuals::Trajectory::MaxVelocity.Value)
-			flMaxVelocity = Vars::Visuals::Trajectory::MaxVelocity.Value;
+			tLaunch.m_flMaxVelocity = Vars::Visuals::Trajectory::MaxVelocity.Value;
 		if (Vars::Visuals::Trajectory::MaxAngularVelocity.Value)
-			flMaxAngularVelocity = Vars::Visuals::Trajectory::MaxAngularVelocity.Value;
-		flDrag = Vars::Visuals::Trajectory::Drag.Value;
-		vDragBasis = { Vars::Visuals::Trajectory::DragX.Value, Vars::Visuals::Trajectory::DragY.Value, Vars::Visuals::Trajectory::DragZ.Value };
-		vAngDragBasis = { Vars::Visuals::Trajectory::AngularDragX.Value, Vars::Visuals::Trajectory::AngularDragY.Value, Vars::Visuals::Trajectory::AngularDragZ.Value };
-		break;
-	case FNV1A::Hash32Const("models/weapons/w_models/w_grenade_grenadelauncher.mdl"):
-	case FNV1A::Hash32Const("models/workshop/weapons/c_models/c_quadball/w_quadball_grenade.mdl"):
-		eKind = LaunchKind::Grenade;
-		vDragBasis = { 0.003902f, 0.009962f, 0.009962f };
-		vAngDragBasis = { 0.003618f, 0.001514f, 0.001514f };
-		break;
-	case FNV1A::Hash32Const("models/weapons/w_models/w_stickybomb.mdl"):
-	case FNV1A::Hash32Const("models/workshop/weapons/c_models/c_kingmaker_sticky/w_kingmaker_stickybomb.mdl"):
-	case FNV1A::Hash32Const("models/weapons/w_models/w_stickybomb_d.mdl"):
-		eKind = LaunchKind::Grenade;
-		vDragBasis = { 0.007491f, 0.007491f, 0.007306f };
-		vAngDragBasis = { 0.002777f, 0.002842f, 0.002812f };
-		break;
-	case FNV1A::Hash32Const("models/weapons/w_models/w_stickybomb2.mdl"):
-		eKind = LaunchKind::Grenade;
-		vDragBasis = { 0.007394f, 0.007394f, 0.007100f };
-		vAngDragBasis = { 0.002654f, 0.002717f, 0.002708f };
-		break;
-	case FNV1A::Hash32Const("models/weapons/w_models/w_cannonball.mdl"):
-		eKind = LaunchKind::Grenade;
-		vDragBasis = { 0.020971f, 0.019420f, 0.020971f };
-		vAngDragBasis = { 0.012997f, 0.013496f, 0.013714f };
-		break;
-	case FNV1A::Hash32Const("models/workshop_partner/weapons/c_models/c_sd_cleaver/c_sd_cleaver.mdl"):
-		eKind = LaunchKind::Cleaver;
-		vDragBasis = { 0.022287f, 0.005208f, 0.110697f };
-		vAngDragBasis = { 0.013982f, 0.043243f, 0.003465f };
-		break;
-	case FNV1A::Hash32Const("models/weapons/w_models/w_baseball.mdl"):
-		eKind = LaunchKind::Ball;
-		vDragBasis = { 0.009000f, 0.006581f, 0.006710f };
-		vAngDragBasis = { 0.002233f, 0.002246f, 0.002206f };
-		break;
-	case FNV1A::Hash32Const("models/weapons/c_models/c_xms_festive_ornament.mdl"):
-		eKind = LaunchKind::Ball;
-		vDragBasis = { 0.013500f, 0.0108727f, 0.010804f };
-		vAngDragBasis = { 0.002081f, 0.002162f, 0.002069f };
-		break;
-	case FNV1A::Hash32Const("models/weapons/c_models/urinejar.mdl"):
-		eKind = LaunchKind::Jar;
-		vDragBasis = { 0.005127f, 0.002925f, 0.004337f };
-		vAngDragBasis = { 0.000641f, 0.001350f, 0.000717f };
-		break;
-	case FNV1A::Hash32Const("models/workshop/weapons/c_models/c_madmilk/c_madmilk.mdl"):
-		eKind = LaunchKind::Jar;
-		vDragBasis = { 0.005514f, 0.002313f, 0.005558f };
-		vAngDragBasis = { 0.000684f, 0.001439f, 0.000680f };
-		break;
-	case FNV1A::Hash32Const("models/weapons/c_models/c_breadmonster/c_breadmonster.mdl"):
-		eKind = LaunchKind::Jar;
-		vDragBasis = { 0.002208f, 0.001640f, 0.002187f };
-		vAngDragBasis = { 0.000799f, 0.001515f, 0.000879f };
-		break;
-	case FNV1A::Hash32Const("models/weapons/c_models/c_breadmonster/c_breadmonster_milk.mdl"):
-		eKind = LaunchKind::Jar;
-		vDragBasis = { 0.002335f, 0.001960f, 0.001920f };
-		vAngDragBasis = { 0.000672f, 0.001064f, 0.000747f };
-		break;
-	case FNV1A::Hash32Const("models/weapons/c_models/c_gascan/c_gascan.mdl"):
-		eKind = LaunchKind::Jar;
-		vDragBasis = { 0.026360f, 0.021780f, 0.058978f };
-		vAngDragBasis = { 0.035050f, 0.031199f, 0.022922f };
+			tLaunch.m_flMaxAngularVelocity = Vars::Visuals::Trajectory::MaxAngularVelocity.Value;
+		tLaunch.m_flDrag = Vars::Visuals::Trajectory::Drag.Value;
+		tLaunch.m_vDragBasis = { Vars::Visuals::Trajectory::DragX.Value, Vars::Visuals::Trajectory::DragY.Value, Vars::Visuals::Trajectory::DragZ.Value };
+		tLaunch.m_vAngDragBasis = { Vars::Visuals::Trajectory::AngularDragX.Value, Vars::Visuals::Trajectory::AngularDragY.Value, Vars::Visuals::Trajectory::AngularDragZ.Value };
 		break;
 	case FNV1A::Hash32Const("particles/flamethrower.pcf"):
 		if (bSimulate && !bWorld && tProjInfo.m_pOwner)
@@ -1079,17 +722,20 @@ static ProjectileLaunch_t GetProjectileLaunch(const ProjectileInfo& tProjInfo, b
 		break;
 	}
 
-	if (eKind != LaunchKind::Straight)
-		flDrag = 1.f;
-	if (bIsSpecial || eKind != LaunchKind::Straight)
+	if (eKind != Kind::Straight)
 	{
-		flMaxVelocity = k_flMaxVelocity;
-		flMaxAngularVelocity = k_flMaxAngularVelocity;
+		tLaunch.SetShape(tShape);
+		tLaunch.m_flDrag = 1.f;
+	}
+	if (bIsSpecial || eKind != Kind::Straight)
+	{
+		tLaunch.m_flMaxVelocity = k_flMaxVelocity;
+		tLaunch.m_flMaxAngularVelocity = k_flMaxAngularVelocity;
 	}
 
 	switch (eKind)
 	{
-	case LaunchKind::Grenade:
+	case Kind::Grenade:
 	{
 		const auto& tSpread = tProjInfo.m_tGrenadeSpread;
 		const bool bRandom = !bWorld && !(tProjInfo.m_iFlags & ProjSimEnum::Interp) && tSpread.m_bValid;
@@ -1105,36 +751,47 @@ static ProjectileLaunch_t GetProjectileLaunch(const ProjectileInfo& tProjInfo, b
 		const bool bNoSpin = tProjInfo.m_bGrenadeSpinKnown ? tProjInfo.m_bGrenadeNoSpin
 			: tProjInfo.m_pWeapon && SDK::AttribHookValue(0, "grenade_no_spin", tProjInfo.m_pWeapon);
 		if (!bNoSpin)
-			vAngularVelocity = bWorld ? Vec3(600.f, -1200.f, 0.f)
-				: Vec3(1200.f, bRandom ? float(tSpread.m_iAngYawRand) * 2.f : -2400.f, 0.f);
+		{
+			const float flFallback = tLaunch.m_flSpinCoupling ? PhysicsFlight::DefaultPipeYawSpin : PhysicsFlight::DefaultStickyYawSpin;
+			tLaunch.m_vAngularVelocity = bWorld ? Vec3(600.f, -1200.f, 0.f)
+				: Vec3(1200.f, bRandom ? float(tSpread.m_iAngYawRand) * 2.f : flFallback, 0.f);
+		}
 		break;
 	}
-	case LaunchKind::Cleaver:
-	case LaunchKind::Ball:
+	case Kind::Cleaver:
+	case Kind::Ball:
 		if (!bWorld)
 			vVelocity = (vForward * 10.f + vUp).Normalized() * tProjInfo.m_flVelocity;
-		vAngularVelocity.y = eKind == LaunchKind::Ball ? 100.f : (bWorld ? 500.f : 1000.f);
+		tLaunch.m_vAngularVelocity.y = eKind == Kind::Ball ? PhysicsFlight::DefaultBallSpin : (bWorld ? 500.f : 1000.f);
 		break;
-	case LaunchKind::Jar:
+	case Kind::Jar:
 		if (!bWorld)
 			vVelocity += vUp * 200.f;
-		vAngularVelocity.x = bWorld ? 300.f : 600.f;
+		tLaunch.m_vAngularVelocity.x = bWorld ? 300.f : 600.f;
 		break;
-	case LaunchKind::Straight:
+	case Kind::Straight:
 		break;
 	}
 	if (!bWorld)
 		vVelocity += tProjInfo.m_vVelocityAdd;
-	if ((bIsSpecial || (flDrag && vDragBasis)) && flMaxVelocity > 0.f && vVelocity.LengthSqr() > flMaxVelocity * flMaxVelocity)
+	const float flMaxVelocity = tLaunch.m_flMaxVelocity;
+	if ((bIsSpecial || (tLaunch.m_flDrag && tLaunch.m_vDragBasis)) && flMaxVelocity > 0.f && vVelocity.LengthSqr() > flMaxVelocity * flMaxVelocity)
 		vVelocity = vVelocity.Normalized() * flMaxVelocity;
 	return tLaunch;
+}
+
+static void InitFlight(PhysicsObject_t& tObj, const ProjectileInfo& tProjInfo, const PhysicsFlight::Launch_t& tLaunch)
+{
+	Vec3 vForward, vRight, vUp; Math::AngleVectors(tProjInfo.m_vBodyAng.value_or(tProjInfo.m_vAng), &vForward, &vRight, &vUp);
+	PhysicsFlight::Init(tObj, tLaunch, tProjInfo.m_vPos, vForward, vRight, vUp, tProjInfo.m_flGravity);
 }
 
 bool CProjectileSimulation::Initialize(ProjectileInfo& tProjInfo, bool bSimulate, bool bWorld)
 {
 	PROJ_ZONE(ProjInit);
 	const bool bIsSpecial = m_pSpecial && tProjInfo.m_uType == m_pSpecial->m_uType;
-	auto [vVelocity, vAngularVelocity, flDrag, vDragBasis, vAngDragBasis, flMaxVelocity, flMaxAngularVelocity] = GetProjectileLaunch(tProjInfo, bWorld, bIsSpecial, false, bSimulate);
+	auto tLaunch = GetProjectileLaunch(tProjInfo, bWorld, bIsSpecial, false, bSimulate);
+	auto& [vVelocity, vAngularVelocity, flDrag, vDragBasis, vAngDragBasis, vMassOffset, flSpinCoupling, flAngularDamping, flMaxVelocity, flMaxAngularVelocity] = tLaunch;
 
 	if (bSimulate && !bIsSpecial)
 	{
@@ -1143,7 +800,7 @@ bool CProjectileSimulation::Initialize(ProjectileInfo& tProjInfo, bool bSimulate
 		m_bAngDrag = flDrag && vAngDragBasis;
 		m_bVPhysics = false;
 		if (m_bPhysics)
-			InitPhysicsState(m_tObj, tProjInfo.m_vPos, tProjInfo.m_vAng, vVelocity, vAngularVelocity, tProjInfo.m_flGravity, flDrag, vDragBasis, vAngDragBasis, flMaxVelocity, flMaxAngularVelocity);
+			InitFlight(m_tObj, tProjInfo, tLaunch);
 		else
 		{
 			vVelocity.z += tProjInfo.m_flGravity * TICK_INTERVAL / 2;
@@ -1225,7 +882,7 @@ bool CProjectileSimulation::Initialize(ProjectileInfo& tProjInfo, bool bSimulate
 	}
 	m_tObj.m_vOrigin = tProjInfo.m_vPos;
 	if (m_bPhysics && !bSpecialObject)
-		InitPhysicsState(m_tObj, tProjInfo.m_vPos, tProjInfo.m_vAng, vVelocity, vAngularVelocity, tProjInfo.m_flGravity, flDrag, vDragBasis, vAngDragBasis, flMaxVelocity, flMaxAngularVelocity);
+		InitFlight(m_tObj, tProjInfo, tLaunch);
 	if (!m_bPhysics)
 	{
 		m_tObj.m_vVelocity = vVelocity;
@@ -1263,10 +920,10 @@ Vec3 CProjectileSimulation::GetLaunchVelocity(ProjectileInfo& tProjInfo, bool bW
 	const bool bIsSpecial = m_pSpecial && tProjInfo.m_uType == m_pSpecial->m_uType;
 	const auto tLaunch = GetProjectileLaunch(tProjInfo, bWorld, bIsSpecial, true);
 	m_pCurrent = &tProjInfo;
-	m_bPhysics = bIsSpecial || (tLaunch.flDrag && tLaunch.vDragBasis);
-	m_bAngDrag = tLaunch.flDrag && tLaunch.vAngDragBasis;
+	m_bPhysics = bIsSpecial || (tLaunch.m_flDrag && tLaunch.m_vDragBasis);
+	m_bAngDrag = tLaunch.m_flDrag && tLaunch.m_vAngDragBasis;
 	m_bVPhysics = bIsSpecial;
-	return tLaunch.vVelocity;
+	return tLaunch.m_vVelocity;
 }
 
 void CProjectileSimulation::RunTick(ProjectileInfo& tProjInfo, bool bPath)
@@ -1288,7 +945,7 @@ void CProjectileSimulation::RunTick(ProjectileInfo& tProjInfo, bool bPath)
 			m_pObj->GetPosition(&m_tObj.m_vOrigin, nullptr);
 		}
 		else
-			SimulatePhysicsTick(m_tObj, TICK_INTERVAL);
+			PhysicsFlight::Step(m_tObj, TICK_INTERVAL);
 	}
 	else
 	{

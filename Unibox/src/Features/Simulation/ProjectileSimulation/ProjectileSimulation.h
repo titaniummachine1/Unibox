@@ -1,5 +1,6 @@
 #pragma once
 #include "../../../SDK/SDK.h"
+#include "PhysicsFlight.h"
 
 Enum(ProjSim,
 	None = 0,
@@ -12,7 +13,6 @@ Enum(ProjSim,
 	CorrectRandomAngles = 1 << 6 // or do, position matters
 )
 
-#define DEFAULT_GRAVITY 800.f
 #define GRENADE_CHECK_INTERVAL 0.195f
 
 struct GrenadeSpread_t
@@ -43,6 +43,7 @@ struct ProjectileInfo
 
 	Vec3 m_vVelocityAdd = {};
 	GrenadeSpread_t m_tGrenadeSpread = {};
+	std::optional<Vec3> m_vBodyAng = std::nullopt;
 	bool m_bCustom = false;
 	bool m_bGrenadeSpinKnown = false;
 	bool m_bGrenadeNoSpin = false;
@@ -68,6 +69,7 @@ struct ProjectileInfo
 		m_iFlags = 0;
 		m_vVelocityAdd = {};
 		m_tGrenadeSpread = {};
+		m_vBodyAng.reset();
 		m_bCustom = false;
 		m_bGrenadeSpinKnown = m_bGrenadeNoSpin = false;
 	}
@@ -87,6 +89,7 @@ struct ProjectileInfo
 		m_iFlags = iFlags;
 		m_vVelocityAdd = vVelocityAdd;
 		m_tGrenadeSpread = {};
+		m_vBodyAng.reset();
 		m_bCustom = uType == FNV1A::Hash32Const("custom");
 		m_bGrenadeSpinKnown = m_bGrenadeNoSpin = false;
 	}
@@ -108,27 +111,6 @@ struct SpecialProjectile_t
 	float m_flSplashRadius;
 	float m_flBuildingRadius;
 	float m_flLaunchDelay;
-};
-
-struct PhysicsObject_t
-{
-	Vec3 m_vOrigin = {};
-	Vec3 m_vVelocity = {};
-
-	double m_adPosLastPsi[3] = {};
-	float m_afVelLastPsi[3] = {};
-	float m_afSpeed[3] = {};
-	float m_afRotSpeed[3] = {};
-	double m_adQuatNextPsi[4] = { 0.0, 0.0, 0.0, 1.0 };
-	double m_dCurrentTime = 0.0;
-	double m_dLastPsiTime = 0.0;
-	double m_dNextPsiTime = 0.0;
-	float m_flGravityIVP = 0.f;
-	float m_flDragCoeff = 0.f;
-	Vec3 m_vDragBasis = {};
-	Vec3 m_vAngDragBasis = {};
-	float m_flMaxVelIVP = 0.f;
-	float m_flMaxAngVelIVP = 0.f;
 };
 
 class CProjectileSimulation
@@ -312,7 +294,7 @@ public:
 		case ETFClassID::CTFProjectile_ThrowableBreadMonster:
 		case ETFClassID::CTFProjectile_ThrowableBrick:
 		case ETFClassID::CTFProjectile_ThrowableRepel:
-			flReturn = DEFAULT_GRAVITY;
+			flReturn = SDK::GetGravity();
 			break;
 		case ETFClassID::CTFProjectile_HealingBolt:
 			flReturn = 0.2f * SDK::GetGravity();

@@ -1,6 +1,5 @@
 #include "AimbotProjectile.h"
 #include "SplashCandidateSelection.h"
-#include "ProjectileFlight.h"
 
 #include "../Aimbot.h"
 #include "../../Ticks/Ticks.h"
@@ -44,21 +43,95 @@ static inline float GetLatency()
 	return pNetChan->GetLatency(FLOW_OUTGOING) + pNetChan->GetTimeSinceLastReceived() + TICKS_TO_TIME(F::Backtrack.GetAnticipatedChoke());
 }
 
-static inline int GetTargetServerChoke(CBaseEntity* pEntity)
+static bool UsesDelayedThrowAngles(int iWeaponID)
 {
-	if (!pEntity || !pEntity->IsPlayer() || pEntity->IsDormant() || !I::ClientState)
+	switch (iWeaponID)
+	{
+	case TF_WEAPON_CLEAVER:
+	case TF_WEAPON_JAR:
+	case TF_WEAPON_JAR_MILK:
+	case TF_WEAPON_JAR_GAS:
+	case TF_WEAPON_BAT_WOOD:
+	case TF_WEAPON_BAT_GIFTWRAP:
+		return true;
+	default:
+		return false;
+	}
+}
+
+static float TeammateDelay(int iWeaponID)
+{
+	switch (iWeaponID)
+	{
+	case TF_WEAPON_CROSSBOW:
+		return 0.f;
+	case TF_WEAPON_ROCKETLAUNCHER:
+	case TF_WEAPON_ROCKETLAUNCHER_DIRECTHIT:
+	case TF_WEAPON_PARTICLE_CANNON:
+	case TF_WEAPON_LASER_POINTER:
+	case TF_WEAPON_FLAREGUN:
+	case TF_WEAPON_FLAREGUN_REVENGE:
+	case TF_WEAPON_COMPOUND_BOW:
+	case TF_WEAPON_SHOTGUN_BUILDING_RESCUE:
+		return 0.25f;
+	default:
+		return -1.f;
+	}
+}
+
+static bool InSight(const Target_t& tTarget)
+{
+	auto pEntity = tTarget.m_pEntity;
+	if (pEntity->IsDormant())
+		return false;
+
+	const Vec3 vEye = F::Ticks.GetShootPos(), vOrigin = pEntity->m_vecOrigin();
+	const float flBottom = pEntity->m_vecMins().z, flTop = pEntity->m_vecMaxs().z;
+	CTraceFilterWorldAndPropsOnly filter = {};
+	for (float flHeight : { flTop - 4.f, (flBottom + flTop) * 0.5f, flBottom + 4.f })
+	{
+		CGameTrace trace = {};
+		SDK::Trace(vEye, vOrigin + Vec3(0.f, 0.f, flHeight), MASK_SOLID, &filter, &trace);
+		if (!trace.DidHit())
+			return true;
+	}
+	return false;
+}
+
+int CAimbotProjectile::GetPreRoll(CBaseEntity* pTarget, int iMaxTime) const
+{
+	if (!Vars::Aimbot::Projectile::AccountPing.Value)
 		return 0;
 
-	const int iServerTick = I::ClientState->m_ClockDriftMgr.m_nServerTick;
-	const float flSimTime = pEntity->m_flSimulationTime();
-	if (iServerTick <= 0 || flSimTime <= 0.f)
-		return 0;
+	const bool bThrown = UsesDelayedThrowAngles(m_iWeaponID) && G::Throwing;
+	const auto flExecution = F::Ticks.GetExecutionTick(std::max(F::Backtrack.GetAnticipatedChoke(bThrown ? Vars::Aimbot::General::AimTypeEnum::Off : m_iMethod), 0));
+	const float flLead = flExecution ? std::max(*flExecution - float(I::ClientState->m_ClockDriftMgr.m_nServerTick), 0.f) : float(TIME_TO_TICKS(GetLatency()));
+	const float flBacklog = pTarget->IsPlayer() ? F::MoveSim.GetPendingTicks(pTarget) : 0.f;
+	return std::clamp(int(lroundf(flBacklog + flLead)), 0, std::max(iMaxTime, 0));
+}
 
-	const int iDiff = iServerTick - TIME_TO_TICKS(flSimTime);
-	if (iDiff <= 0 || iDiff > 24)
-		return 0;
+bool CAimbotProjectile::TeammateBlocks() const
+{
+	const float flDelay = TeammateDelay(m_iWeaponID);
+	if (flDelay < 0.f || m_tInfo.m_pSpecial)
+		return false;
 
-	return iDiff;
+	const Vec3 vHull = m_tProjInfo.m_vHull;
+	const int iFirstTick = int(ceilf(flDelay / TICK_INTERVAL)) + 1;
+	for (auto pEntity : H::Entities.GetGroup(EntityEnum::PlayerTeam))
+	{
+		auto pPlayer = pEntity->As<CTFPlayer>();
+		if (pPlayer == m_tInfo.m_pLocal || pPlayer == m_tInfo.m_pTarget->m_pEntity || !pPlayer->IsAlive() || pPlayer->IsAGhost() || pPlayer->IsDormant())
+			continue;
+
+		Vec3 vVelocity = pPlayer->GetAbsVelocity();
+		if (pPlayer->IsOnGround())
+			vVelocity.z = 0.f;
+		if (ProjectileFlight::PathHitsMover(m_tProjInfo.m_vPath, iFirstTick, float(m_tInfo.m_iPreRoll + m_tInfo.m_iLaunchDelay), pPlayer->m_vecOrigin(), vVelocity,
+			pPlayer->m_vecMins() - vHull, pPlayer->m_vecMaxs() + vHull, TICK_INTERVAL))
+			return true;
+	}
+	return false;
 }
 
 static inline std::vector<Target_t> GetTargets(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
@@ -1699,7 +1772,7 @@ static float SplashRadiusSqr(const Info_t& tInfo, uint8_t iType, int iSimTime)
 	return flRadius * flRadius;
 }
 
-static bool ValidateSplashImpact(const Info_t& tInfo, const Vec3& vPosition, const Vec3& vNormal, const Vec3& vTargetOrigin, uint8_t iType, int iSimTime)
+static bool ValidateSplashImpact(Info_t& tInfo, const Vec3& vPosition, const Vec3& vNormal, const Vec3& vTargetOrigin, uint8_t iType, int iSimTime)
 {
 	const Vec3 vExplosion = iType == PointTypeEnum::Air ? vPosition : vPosition + vNormal * tInfo.m_flNormalOffset;
 	const auto& tTarget = *tInfo.m_pTarget;
@@ -1707,7 +1780,8 @@ static bool ValidateSplashImpact(const Info_t& tInfo, const Vec3& vPosition, con
 	const Vec3 vShifted = vExplosion + pEntity->GetAbsOrigin() - vTargetOrigin;
 	Vec3 vNearest;
 	pEntity->m_Collision()->CalcNearestPoint(vShifted, &vNearest);
-	if (vShifted.DistToSqr(vNearest) > SplashRadiusSqr(tInfo, iType, iSimTime))
+	const float flRadius = sqrtf(SplashRadiusSqr(tInfo, iType, iSimTime)), flDistance = vShifted.DistTo(vNearest);
+	if (flDistance > flRadius)
 		return false;
 
 	const bool bJar = IsSplashJar(tInfo);
@@ -1725,7 +1799,12 @@ static bool ValidateSplashImpact(const Info_t& tInfo, const Vec3& vPosition, con
 		filter.SetPassEntity(trace.m_pEnt);
 		SDK::Trace(vExplosion, vSpot, nMask, &filter, &trace);
 	}
-	return trace.fraction == 1.f || trace.m_pEnt == pEntity || (bJar && trace.m_pEnt && trace.m_pEnt->entindex() != 0);
+	if (trace.fraction < 1.f && trace.m_pEnt != pEntity && !(bJar && trace.m_pEnt && trace.m_pEnt->entindex() != 0))
+		return false;
+
+	tInfo.m_flImpactRadius = flRadius;
+	tInfo.m_flImpactDistance = flDistance;
+	return true;
 }
 
 static bool ValidSplashSurface(const Info_t& tInfo, const CGameTrace& trace)
@@ -1999,72 +2078,30 @@ bool ProjectileFlightTable_t::Prepare(const ProjectileInfo& tShot, const Info_t&
 	CProjectileSimulation tSim;
 	ProjectileInfo tSample = tShot;
 	tSample.m_vPos = {};
+	if (tSample.m_vBodyAng)
+		tSample.m_vBodyAng = Vec3();
 	tSample.m_vPath.clear();
 	for (int i = 0; i < Rows; ++i)
 	{
-		const float flPitch = (i - Rows / 2) * PitchStep;
-		tSample.m_vAng = { -flPitch - tKey.m_flPitchFix, 0.f, 0.f };
+		tSample.m_vAng = { -RowPitch(i) - tKey.m_flPitchFix, 0.f, 0.f };
 		if (!tSim.Initialize(tSample) || !tSim.m_bPhysics || tSim.m_bVPhysics)
 			return false;
 
-		const float flInvCos = 1.f / cosf(Math::Deg2Rad(flPitch));
-		const float flSlope = tanf(Math::Deg2Rad(flPitch));
 		for (int n = 1; n <= MaxTicks; ++n)
 		{
 			tSim.RunTick(tSample, false);
-			const Vec3 vPos = tSim.GetOrigin();
-			m_aSamples[i][n] = { vPos.x * flInvCos, vPos.x * flSlope - vPos.z };
+			Store(i, n, tSim.GetOrigin());
 		}
 	}
 
+	speed = tKey.m_flSpeed;
+	gravity = tKey.m_flGravity;
+	pitch_fix = tKey.m_flPitchFix;
+	interval = tKey.m_flInterval;
+	level_body = tShot.m_vBodyAng.has_value();
 	m_tKey = tKey;
 	m_bValid = true;
 	return true;
-}
-
-bool ProjectileFlightTable_t::Solve(float flDist, float flHeight, bool bLob, float& flPitch, float& flTime) const
-{
-	if (!m_bValid || !(flDist > 0.f) || !std::isfinite(flDist) || !std::isfinite(flHeight) || !std::isfinite(flTime))
-		return false;
-
-	float flTick = std::min(flTime / TICK_INTERVAL, float(MaxTicks));
-	float flAngle = flPitch;
-	for (int j = 0; j < 5; ++j)
-	{
-		if (!(flTick > 0.f && flTick <= MaxTicks) || !std::isfinite(flAngle))
-			return false;
-		const float flRow = std::clamp(Math::Rad2Deg(flAngle) / PitchStep + Rows / 2, 0.f, float(Rows - 1));
-		const int i = std::min(int(flRow), Rows - 2), n = std::min(int(flTick), MaxTicks - 1);
-		auto fSample = [&](int k) -> Sample_t
-		{
-			const auto& a = m_aSamples[i][k];
-			const auto& b = m_aSamples[i + 1][k];
-			return { Math::Lerp(a.m_flReach, b.m_flReach, flRow - i), Math::Lerp(a.m_flDrop, b.m_flDrop, flRow - i) };
-		};
-		const auto a = fSample(n), b = fSample(n + 1);
-		const float flReachStep = b.m_flReach - a.m_flReach, flDropStep = b.m_flDrop - a.m_flDrop;
-		const float flZ = flHeight + a.m_flDrop + (flTick - n) * flDropStep;
-		const float flReach = a.m_flReach + (flTick - n) * flReachStep;
-		const float flLength = sqrtf(flDist * flDist + flZ * flZ);
-		if (!(flLength > 0.f))
-			return false;
-		const float flRate = flReachStep - flDropStep * flZ / flLength;
-		if (!std::isfinite(flRate) || (bLob ? flRate >= 0.f : flRate <= 0.f) || fabsf(flRate) < 1e-5f)
-			return false;
-
-		const float flStep = (flLength - flReach) / flRate;
-		if (!std::isfinite(flStep))
-			return false;
-		flTick += flStep;
-		flAngle = atan2f(flZ + flStep * flDropStep, flDist);
-		if (fabsf(flStep) < 0.05f && flTick > 0.f && flTick <= MaxTicks)
-		{
-			flPitch = flAngle;
-			flTime = flTick * TICK_INTERVAL;
-			return true;
-		}
-	}
-	return false;
 }
 
 static inline bool GetAngle(const Vec3& vLocalPos, const Vec3& vTargetPos, int iFlags, Info_t& tInfo, float& flPitch, float& flYaw, float& flTime, const ProjectileFlightTable_t* pFlightTable = nullptr)
@@ -2126,6 +2163,45 @@ void CAimbotProjectile::CalculateAngle(const Vec3& vLocalPos, const Vec3& vTarge
 	const bool bUseFlightTable = m_tInfo.m_flGravity && (m_tInfo.m_flDrag > 0.f || m_tInfo.m_flLobDrag > 0.f) && !m_tInfo.m_pSpecial
 		&& m_tFlightTable.Prepare(m_tProjInfo, m_tInfo);
 
+	const auto fClassify = [&]
+	{
+		const int iTimeTo = ceilf(tOut.m_flTime / TICK_INTERVAL);
+		const bool bGood = iTolerance != -1 ? abs(iTimeTo - iSimTime) <= iTolerance : iTimeTo <= iSimTime;
+		tOut.m_iCalculated = bGood ? CalculateResultEnum::Good : CalculateResultEnum::Time;
+	};
+	const bool bTable = bUseFlightTable && iFlags & CalculateFlagsEnum::AccountDrag;
+	if (iFlags & CalculateFlagsEnum::TwoPass && !m_tInfo.m_pSpecial && (bTable || !m_tInfo.m_flDrag))
+	{
+		if (const auto& tFireSetup = GetFireSetup(iFlags); tFireSetup.m_bValid)
+		{
+			const bool bLob = iFlags & CalculateFlagsEnum::LobAngle;
+			const Vec3 vDelta = vTargetPos - tFireSetup.m_vShootPos - Vec3(0.f, 0.f, tFireSetup.m_flHeight);
+			const auto fSolve = [&](float flForward)
+			{
+				return bTable ? m_tFlightTable.Muzzle(vDelta, tFireSetup.m_vOffset, bLob, tOut.m_flPitch, tOut.m_flYaw, tOut.m_flTime)
+					: ProjectileFlight::Muzzle(vDelta, tFireSetup.m_vOffset, flForward, m_tInfo.m_vAngFix.x, m_tInfo.m_flVelocity, m_tInfo.m_flGravity, bLob, tOut.m_flPitch, tOut.m_flYaw, tOut.m_flTime);
+			};
+			if (fSolve(tFireSetup.m_flForward))
+			{
+				const float flScale = Vars::Aimbot::Projectile::TimeOverride.Value ? Vars::Aimbot::Projectile::TimeOverride.Value : 1.f;
+				if (tFireSetup.m_flForward && tFireSetup.m_flCutoff < 1.f && (iTolerance >= 0 || tOut.m_flTime * flScale <= TICKS_TO_TIME(iSimTime + 1)))
+				{
+					Vec3 vForward; Math::AngleVectors({ tOut.m_flPitch, tOut.m_flYaw, 0.f }, &vForward);
+					const float flForward = SDK::GetRedirectDistance(m_tInfo.m_pLocal, tFireSetup, vForward);
+					if (flForward != tFireSetup.m_flForward && !fSolve(flForward))
+					{
+						tOut.m_iCalculated = CalculateResultEnum::Bad;
+						return;
+					}
+				}
+				tOut.m_flTime *= flScale;
+				PROJ_COUNT(CalcAnglesTwoPass);
+				fClassify();
+				return;
+			}
+		}
+	}
+
 	float flPitch, flYaw;
 	{
 		if (!GetAngle(vLocalPos, vTargetPos, iFlags, m_tInfo, flPitch, flYaw, tOut.m_flTime, bUseFlightTable ? &m_tFlightTable : nullptr))
@@ -2139,18 +2215,9 @@ void CAimbotProjectile::CalculateAngle(const Vec3& vLocalPos, const Vec3& vTarge
 		tOut.m_flYaw = flYaw -= m_tInfo.m_vAngFix.y;
 	}
 
-	int iTimeTo = ceilf(tOut.m_flTime / TICK_INTERVAL);
-	bool bGood = iTolerance != -1 ? abs(iTimeTo - iSimTime) <= iTolerance : iTimeTo <= iSimTime;
-	if (!(iFlags & CalculateFlagsEnum::TwoPass) || m_tInfo.m_vOffset.IsZero())
-	{
-		tOut.m_iCalculated = bGood ? CalculateResultEnum::Good : CalculateResultEnum::Time;
+	fClassify();
+	if (!(iFlags & CalculateFlagsEnum::TwoPass) || m_tInfo.m_vOffset.IsZero() || tOut.m_iCalculated != CalculateResultEnum::Good)
 		return;
-	}
-	else if (!bGood)
-	{
-		tOut.m_iCalculated = CalculateResultEnum::Time;
-		return;
-	}
 
 	int iSimFlags = (iFlags & CalculateFlagsEnum::SetupClip ? ProjSimEnum::Redirect : ProjSimEnum::None) | ProjSimEnum::NoRandomAngles | ProjSimEnum::PredictCmdNum;
 #ifdef SPLASH_DEBUG5
@@ -2240,10 +2307,8 @@ void CAimbotProjectile::CalculateAngle(const Vec3& vLocalPos, const Vec3& vTarge
 		}
 	}
 
-	iTimeTo = ceilf(tOut.m_flTime / TICK_INTERVAL);
-	bGood = iTolerance != -1 ? abs(iTimeTo - iSimTime) <= iTolerance : iTimeTo <= iSimTime;
 	PROJ_COUNT(CalcAnglesTwoPass);
-	tOut.m_iCalculated = bGood ? CalculateResultEnum::Good : CalculateResultEnum::Time;
+	fClassify();
 }
 
 
@@ -2350,8 +2415,8 @@ bool CAimbotProjectile::TestAngle(const Vec3& vPoint, const Vec3& vAngles, int i
 	{
 		tRestoreGuard.m_pEntity = tTarget.m_pEntity;
 		tRestoreGuard.m_tOriginal = { tTarget.m_pEntity->GetAbsOrigin(), tTarget.m_pEntity->m_vecMins(), tTarget.m_pEntity->m_vecMaxs() };
-		if (bTargetPath)
-			vTargetPos = m_vTargetPath[0];
+		if (const int iStartTick = std::max(m_tInfo.m_iLaunchDelay, 0); bTargetPath && iStartTick < int(m_vTargetPath.size()))
+			vTargetPos = m_vTargetPath[iStartTick];
 		tTarget.m_pEntity->SetAbsOrigin(vTargetPos);
 		tTarget.m_pEntity->m_vecMins() = { std::clamp(tTarget.m_pEntity->m_vecMins().x, -24.f, 0.f), std::clamp(tTarget.m_pEntity->m_vecMins().y, -24.f, 0.f), tTarget.m_pEntity->m_vecMins().z };
 		tTarget.m_pEntity->m_vecMaxs() = { std::clamp(tTarget.m_pEntity->m_vecMaxs().x, 0.f, 24.f), std::clamp(tTarget.m_pEntity->m_vecMaxs().y, 0.f, 24.f), tTarget.m_pEntity->m_vecMaxs().z };
@@ -2834,31 +2899,39 @@ bool CAimbotProjectile::HandlePoint(const Vec3& vOrigin, int iSimTime, float flP
 		iSimTime = std::ceil(flTime / I::GlobalVars->interval_per_tick);
 	}
 
-#ifdef _DEBUG
-	if (Vars::Aimbot::Projectile::HitChance.Value > 0.f && m_tInfo.m_pTarget && m_tInfo.m_pTarget->m_iTargetType == TargetEnum::Player
-		&& (m_tMoveStorage.m_bNeuralGround || m_tMoveStorage.m_bNeuralAir))
-	{
-		const int iHorizon = std::max(iOriginalSimTime + m_tInfo.m_iLaunchDelay + m_tInfo.m_iPreRoll, 1);
-		const auto [flSigmaXY, flSigmaZ] = F::MoveSim.GetUncertaintyAtTick(m_tMoveStorage, iHorizon);
-		const float flTargetR = (iType == PointTypeEnum::Direct)
-			? (m_tInfo.m_pTarget->m_nAimedHitbox == HITBOX_HEAD ? 8.f : 24.f)
-			: std::max(m_tInfo.m_flRadius, 24.f);
-		const float flProb = 100.f * (1.f - expf(-0.5f * (flTargetR * flTargetR) / std::max(flSigmaXY * flSigmaXY, 1.f)));
-		if (flProb < Vars::Aimbot::Projectile::HitChance.Value)
-			return false;
-	}
-#endif
-
+	m_tInfo.m_flImpactRadius = 0.f;
 	if (!m_tInfo.m_pProjectile
 		? TestAngle(vPoint, vAngles, iSimTime, iType, iFlags, false, pCache)
 		: TestAngle(m_tInfo.m_pProjectile, m_tInfo.m_vLocalEye, vPoint, vAngles, iSimTime, iType, iFlags, pCache && pCache->m_bSeam))
 	{
+		const bool bDelayed = m_tInfo.m_iArmTime && iType != PointTypeEnum::Air;
+		const int iHitTick = (bDelayed || m_tProjInfo.m_vPath.empty() ? iOriginalSimTime : int(m_tProjInfo.m_vPath.size()) - 1) + m_tInfo.m_iLaunchDelay;
+		if (TeammateBlocks())
+			return false;
+		const bool bSplash = m_tInfo.m_flImpactRadius > 0.f;
+		const int iTicks = m_tInfo.m_pTarget->m_iTargetType == TargetEnum::Player ? iHitTick + m_tInfo.m_iPreRoll : 0;
+		if (Vars::Aimbot::Projectile::HitChance.Value > 0.f)
+		{
+			const float flChance = bSplash
+				? F::MoveSim.GetSplashChance(m_tMoveStorage, iTicks, m_tInfo.m_flImpactRadius, m_tInfo.m_flImpactDistance)
+				: F::MoveSim.GetDirectChance(m_tMoveStorage, iTicks, m_tInfo.m_flHalfWidth);
+			if (flChance * 100.f < Vars::Aimbot::Projectile::HitChance.Value)
+				return false;
+		}
+		if (Vars::Aimbot::Projectile::SplashPrediction.Value == Vars::Aimbot::Projectile::SplashPredictionEnum::Auto)
+		{
+			const float flValue = bSplash
+				? F::MoveSim.GetSplashValue(m_tMoveStorage, iTicks, m_tInfo.m_flImpactRadius, m_tInfo.m_flImpactDistance)
+				: F::MoveSim.GetDirectChance(m_tMoveStorage, iTicks, m_tInfo.m_flHalfWidth);
+			if (m_iResult == 1 && flValue <= m_flHitValue)
+				return false;
+			m_flHitValue = flValue;
+		}
+
 		bReturn = bTested = true;
 		m_iResult = 1;
 		m_flTimeTo = flTime;
-		const bool bDelayed = m_tInfo.m_iArmTime && iType != PointTypeEnum::Air;
-		const int iHitTick = bDelayed || m_tProjInfo.m_vPath.empty() ? iOriginalSimTime : int(m_tProjInfo.m_vPath.size()) - 1;
-		m_iHitSimTime = iHitTick + m_tInfo.m_iLaunchDelay;
+		m_iHitSimTime = iHitTick;
 	}
 	else if (!bTested && !m_iResult && !m_tInfo.m_pProjectile && vAngles != vPlainAngles)
 	{
@@ -2926,6 +2999,7 @@ void CAimbotProjectile::ResetSolution()
 {
 	m_iResult = false;
 	m_iHitSimTime = -1;
+	m_flHitValue = 0.f;
 	m_vAngleTo = {};
 	m_vTarget = {};
 	m_vPredicted = {};
@@ -2934,6 +3008,29 @@ void CAimbotProjectile::ResetSolution()
 	m_vPlayerPath.clear();
 	m_vProjectilePath.clear();
 	m_vBoxes.clear();
+}
+
+void CAimbotProjectile::SearchPoints(DirectHistory_t& mDirectHistory, SplashHistory_t& mSplashHistory)
+{
+	const int iMode = Vars::Aimbot::Projectile::SplashPrediction.Value;
+	const bool bAuto = iMode == Vars::Aimbot::Projectile::SplashPredictionEnum::Auto;
+	bool bDirect = !m_tInfo.m_flRadius || iMode < Vars::Aimbot::Projectile::SplashPredictionEnum::Prefer || bAuto && !m_tInfo.m_iArmTime;
+	while (!mDirectHistory.empty() || !mSplashHistory.empty())
+	{
+		if (!bDirect)
+		{
+			if (HandleSplash(mSplashHistory))
+				return;
+		}
+		else if (HandleDirect(mDirectHistory))
+		{
+			if (bAuto && !m_tInfo.m_iArmTime && m_tInfo.m_pTarget->m_iTargetType == TargetEnum::Player && !mSplashHistory.empty() && m_flHitValue < 0.999f
+				&& F::MoveSim.GetSplashValue(m_tMoveStorage, m_iHitSimTime + m_tInfo.m_iPreRoll, m_tInfo.m_flRadius, 0.f) > m_flHitValue)
+				HandleSplash(mSplashHistory);
+			return;
+		}
+		bDirect = !bDirect;
+	}
 }
 
 bool CAimbotProjectile::HandleDirect(DirectHistory_t& mDirectHistory)
@@ -3117,7 +3214,7 @@ int CAimbotProjectile::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBas
 	const bool bPlayerTarget = tTarget.m_pEntity->IsPlayer();
 	const Vec3 vTargetOrigin = bAccountPing && bPlayerTarget ? GetLastNetworkedOrigin(tTarget.m_pEntity) : tTarget.m_pEntity->m_vecOrigin();
 
-	if (!F::MoveSim.Initialize(tTarget.m_pEntity, m_tMoveStorage, true, true, false, bAccountPing && bPlayerTarget ? &vTargetOrigin : nullptr)
+	if (!F::MoveSim.Initialize(tTarget.m_pEntity, m_tMoveStorage, true, false, bAccountPing && bPlayerTarget ? &vTargetOrigin : nullptr)
 		&& tTarget.m_iTargetType == TargetEnum::Player)
 		return false;
 
@@ -3143,7 +3240,6 @@ int CAimbotProjectile::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBas
 	m_tInfo.m_vLocalEye = m_iWeaponID == TF_WEAPON_LASER_POINTER ? m_tProjInfo.m_vPos : m_vShootPos;
 	m_tInfo.m_vTargetEye = tTarget.m_iTargetType == TargetEnum::Player
 		? tTarget.m_pEntity->As<CTFPlayer>()->GetViewOffset() : tTarget.m_pEntity->GetOffset() / 2;
-	m_tInfo.m_flLatency = bAccountPing ? GetLatency() : 0.f;
 	tTarget.m_vPos = vTargetOrigin;
 
 	Vec3 vVelocity = F::ProjSim.GetLaunchVelocity(m_tProjInfo);
@@ -3171,6 +3267,13 @@ int CAimbotProjectile::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBas
 		m_tInfo.m_flDrag = m_flSpecialDrag;
 		m_tInfo.m_iLaunchDelay = m_iLaunchDelay;
 	}
+	else
+	{
+		if (UsesDelayedThrowAngles(m_iWeaponID))
+			m_tInfo.m_iLaunchDelay = G::ThrowDelay;
+		if (F::ProjSim.m_bPhysics)
+			m_tInfo.m_iLaunchDelay -= PhysicsFlight::LaunchLead;
+	}
 
 	m_tInfo.m_flGravity = m_tProjInfo.m_flGravity;
 	m_tInfo.m_flLifetime = m_tProjInfo.m_flLifetime;
@@ -3181,6 +3284,8 @@ int CAimbotProjectile::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBas
 	m_tInfo.m_flBoundsTime = tTarget.m_pEntity->GetSize().Length() / m_tInfo.m_flVelocity;
 	m_tInfo.m_flRadiusTime = m_tInfo.m_flBoundsTime + m_tInfo.m_flRadius / m_tInfo.m_flVelocity;
 	m_tInfo.m_iArmTime = ArmTicks(pLocal, pWeapon);
+	if (m_tInfo.m_iArmTime && F::ProjSim.m_bPhysics)
+		m_tInfo.m_iArmTime += PhysicsFlight::LaunchLead;
 	m_tInfo.m_bStickyRadiusRamp = pWeapon->GetWeaponID() == TF_WEAPON_PIPEBOMBLAUNCHER
 		&& m_tProjInfo.m_uType != FNV1A::Hash32Const("models/weapons/w_models/w_stickybomb2.mdl");
 	m_tInfo.m_bAirOnly = pWeapon->GetWeaponID() == TF_WEAPON_FLAREGUN && AirSplash(pWeapon, m_tInfo);
@@ -3214,15 +3319,16 @@ int CAimbotProjectile::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBas
 	int iMaxTime = TIME_TO_TICKS(std::min(m_tProjInfo.m_flLifetime, flMaxSimTime)) + m_tInfo.m_iLaunchDelay;
 	const int iDirectOffsets = int(mDirects.size()), iSplashModes = int(vSplashes.size());
 	int iLastTick = 0;
-	const int iTargetServerChoke = bPlayerTarget ? GetTargetServerChoke(tTarget.m_pEntity) : 0;
-	const int iPreRoll = bAccountPing ? std::clamp(iTargetServerChoke + TIME_TO_TICKS(m_tInfo.m_flLatency), 0, iMaxTime) : 0;
+	const int iPreRoll = GetPreRoll(tTarget.m_pEntity, iMaxTime);
 	m_tInfo.m_iPreRoll = iPreRoll;
 	m_vTargetPath.clear();
 	if (!iPreRoll)
 		m_vTargetPath.push_back(tTarget.m_vPos);
 	int iStationaryMinNextTick = -1;
 	int aHeadGoodCount[2] = {};
-	const float flTargetSizeLen = m_tInfo.m_pTarget->m_pEntity->GetSize().Length();
+	const Vec3 vTargetSize = m_tInfo.m_pTarget->m_pEntity->GetSize();
+	m_tInfo.m_flHalfWidth = (vTargetSize.x + vTargetSize.y) * 0.25f + m_tInfo.m_vProjectileHull.x;
+	const float flTargetSizeLen = vTargetSize.Length();
 	const float flReachMargin = m_tInfo.m_flRadius + flTargetSizeLen + m_tInfo.m_vOffset.Length() + 16.f;
 	const float flMaxProjDist = m_tInfo.m_flVelocity * (TICKS_TO_TIME(iMaxTime - m_tInfo.m_iLaunchDelay) + m_tInfo.m_flOffsetTime + m_tInfo.m_flRadiusTime);
 	const float flV2 = m_tInfo.m_flVelocity * m_tInfo.m_flVelocity;
@@ -3244,7 +3350,7 @@ int CAimbotProjectile::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBas
 			if (i < iStationaryMinNextTick)
 				continue;
 		}
-		else if (!m_tInfo.m_pSpecial && !Vars::Aimbot::Projectile::TimeOverride.Value && (i == m_tInfo.m_iLaunchDelay || ((i - m_tInfo.m_iLaunchDelay) & 7) == 0))
+		else if (!m_tInfo.m_pSpecial && !Vars::Aimbot::Projectile::TimeOverride.Value && ((i - std::max(m_tInfo.m_iLaunchDelay, 0)) & 7) == 0)
 		{
 			const int iRemTicks = iMaxTime - i;
 			const float flRem = TICKS_TO_TIME(iRemTicks);
@@ -3444,15 +3550,7 @@ int CAimbotProjectile::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBas
 	if (bUpdate)
 		ResetSolution();
 	m_bUpdate = bUpdate;
-	if (!m_tInfo.m_flRadius || Vars::Aimbot::Projectile::SplashPrediction.Value < Vars::Aimbot::Projectile::SplashPredictionEnum::Prefer)
-		goto direct;
-	else
-		goto splash;
-	while (!mDirectHistory.empty() || !mSplashHistory.empty())
-	{
-direct: if (HandleDirect(mDirectHistory)) break;
-splash: if (HandleSplash(mSplashHistory)) break;
-	}
+	SearchPoints(mDirectHistory, mSplashHistory);
 	if (!m_bBestPlayerPathSet) 
 	{
 		if (tTarget.m_pEntity && !tTarget.m_pEntity->GetAbsVelocity().IsZero(10.f))
@@ -3513,22 +3611,6 @@ bool CAimbotProjectile::Aim(const Vec3& vCurAngle, const Vec3& vToAngle, Vec3& v
 
 	return F::AimbotGlobal.CalculateAimAngle(vCurAngle, vToAngle, vOut, m_iMethod,
 		m_iMethod != Vars::Aimbot::General::AimTypeEnum::Silent || F::AntiCheatCompatibility.Active());
-}
-
-static bool UsesDelayedThrowAngles(int iWeaponID)
-{
-	switch (iWeaponID)
-	{
-	case TF_WEAPON_CLEAVER:
-	case TF_WEAPON_JAR:
-	case TF_WEAPON_JAR_MILK:
-	case TF_WEAPON_JAR_GAS:
-	case TF_WEAPON_BAT_WOOD:
-	case TF_WEAPON_BAT_GIFTWRAP:
-		return true;
-	default:
-		return false;
-	}
 }
 
 // assume angle calculated outside with other overload
@@ -3676,7 +3758,6 @@ void CAimbotProjectile::LogShot(const Target_t& tTarget, const CUserCmd* pCmd)
 	auto pTarget = tTarget.m_pEntity->As<CTFPlayer>();
 	const bool bAccountPing = Vars::Aimbot::Projectile::AccountPing.Value;
 	const int iChoke = H::Entities.GetChoke(pTarget->entindex());
-	const int iLatencyTicks = TIME_TO_TICKS(m_tInfo.m_flLatency);
 	const int iHorizon = m_iHitSimTime + m_tInfo.m_iPreRoll;
 	const int iStartTick = TIME_TO_TICKS(pTarget->m_flSimulationTime());
 	const int iServerTick = I::ClientState->m_ClockDriftMgr.m_nServerTick;
@@ -3696,12 +3777,12 @@ void CAimbotProjectile::LogShot(const Target_t& tTarget, const CUserCmd* pCmd)
 
 		SDK::Output("Projectile prediction", std::format(
 			"shot cmd={} weapon={} item={} target={} server_tick={} target_tick={} expected_tick={} "
-			"hit_ticks={} launch_ticks={} latency_ticks={} account_ping={} out_ms={:.1f} packet_age_ms={:.1f} choke={} cmd_choke={} anticipated_choke={} throwing={} "
+			"hit_ticks={} launch_ticks={} pre_roll={} account_ping={} out_ms={:.1f} packet_age_ms={:.1f} choke={} cmd_choke={} anticipated_choke={} throwing={} "
 			"ground={} air_model={} air_turn={:.2f} air_conf={:.2f} ground_model={} ground_turn={:.2f} ground_conf={:.2f} "
 			"start=({:.1f},{:.1f},{:.1f}) velocity=({:.1f},{:.1f},{:.1f}) predicted=({:.1f},{:.1f},{:.1f}) "
 			"aim=({:.1f},{:.1f},{:.1f}) angles=({:.2f},{:.2f}) projectile_end=({:.1f},{:.1f},{:.1f}) projectile_samples={} raw_sample={}",
 			pCmd->command_number, m_iWeaponID, m_tInfo.m_pWeapon->m_iItemDefinitionIndex(), pTarget->entindex(), iServerTick, iStartTick, iStartTick + iHorizon,
-			m_iHitSimTime, m_tInfo.m_iLaunchDelay, iLatencyTicks, bAccountPing,
+			m_iHitSimTime, m_tInfo.m_iLaunchDelay, m_tInfo.m_iPreRoll, bAccountPing,
 			pNetChan ? pNetChan->GetLatency(FLOW_OUTGOING) * 1000.f : 0.f, pNetChan ? pNetChan->GetTimeSinceLastReceived() * 1000.f : 0.f,
 			iChoke, I::ClientState->chokedcommands, F::Backtrack.GetAnticipatedChoke(), G::Throwing,
 			pTarget->IsOnGround(), tAir.m_iModel, tAir.m_flTurn, tAir.m_flConfidence, tGround.m_iModel, tGround.m_flTurn, tGround.m_flConfidence,
@@ -3889,7 +3970,7 @@ bool CAimbotProjectile::RunMain(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUser
 			return false;
 	}
 
-	auto vTargets = F::AimbotGlobal.ManageTargets(GetTargets, pLocal, pWeapon, Vars::Aimbot::General::TargetSelectionProjectile.Value);
+	auto vTargets = F::AimbotGlobal.ManageTargets(GetTargets, pLocal, pWeapon, Vars::Aimbot::General::TargetSelectionProjectile.Value, Vars::Aimbot::General::MaxTargets.Value, InSight);
 	if (vTargets.empty())
 	{
 		m_bMainSearchComplete = true;
@@ -4459,7 +4540,7 @@ void CAimbotProjectile::RunPreview(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 	m_bBestPlayerPathSet = false;
 	m_bBlockAimAnglesDraw = false;
 
-	auto vTargets = F::AimbotGlobal.ManageTargets(GetTargets, pLocal, pWeapon, Vars::Aimbot::General::TargetSelectionProjectile.Value);
+	auto vTargets = F::AimbotGlobal.ManageTargets(GetTargets, pLocal, pWeapon, Vars::Aimbot::General::TargetSelectionProjectile.Value, Vars::Aimbot::General::MaxTargets.Value, InSight);
 	for (auto& tTarget : vTargets)
 	{
 		m_flTimeTo = std::numeric_limits<float>::max();
@@ -4780,7 +4861,7 @@ bool CAimbotProjectile::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBa
 	const bool bPlayerTarget = tTarget.m_pEntity->IsPlayer();
 	const Vec3 vTargetOrigin = bAccountPing && bPlayerTarget ? GetLastNetworkedOrigin(tTarget.m_pEntity) : tTarget.m_pEntity->m_vecOrigin();
 
-	if (!F::MoveSim.Initialize(tTarget.m_pEntity, m_tMoveStorage, true, true, false, bAccountPing && bPlayerTarget ? &vTargetOrigin : nullptr)
+	if (!F::MoveSim.Initialize(tTarget.m_pEntity, m_tMoveStorage, true, false, bAccountPing && bPlayerTarget ? &vTargetOrigin : nullptr)
 		&& tTarget.m_iTargetType == TargetEnum::Player)
 		return false;
 
@@ -4804,7 +4885,6 @@ bool CAimbotProjectile::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBa
 		m_pFireSetupProjectile = m_tInfo.m_pProjectile;
 		m_aFireSetupPrimed[0] = m_aFireSetupPrimed[1] = false;
 	}
-	m_tInfo.m_flLatency = bAccountPing ? GetLatency() : 0.f;
 	m_tInfo.m_vHull = pProjectile->m_vecMaxs().Min(3);
 	m_tInfo.m_vProjectileHull = pProjectile->m_vecMaxs();
 	{
@@ -4853,12 +4933,13 @@ bool CAimbotProjectile::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBa
 	SplashHistory_t mSplashHistory = {};
 
 	int iMaxTime = TIME_TO_TICKS(Vars::Aimbot::Projectile::MaxSimulationTime.Value);
-	const int iTargetServerChoke = bPlayerTarget ? GetTargetServerChoke(tTarget.m_pEntity) : 0;
-	const int iPreRoll = bAccountPing ? std::clamp(iTargetServerChoke + TIME_TO_TICKS(m_tInfo.m_flLatency), 0, iMaxTime) : 0;
+	const int iPreRoll = GetPreRoll(tTarget.m_pEntity, iMaxTime);
 	m_tInfo.m_iPreRoll = iPreRoll;
 	m_vTargetPath.clear();
 	int iStationaryMinNextTick = -1;
-	const float flTargetSizeLen = m_tInfo.m_pTarget->m_pEntity->GetSize().Length();
+	const Vec3 vTargetSize = m_tInfo.m_pTarget->m_pEntity->GetSize();
+	m_tInfo.m_flHalfWidth = (vTargetSize.x + vTargetSize.y) * 0.25f + m_tInfo.m_vProjectileHull.x;
+	const float flTargetSizeLen = vTargetSize.Length();
 	const float flReachMargin = m_tInfo.m_flRadius + flTargetSizeLen + m_tInfo.m_vOffset.Length() + 16.f;
 	const float flMaxProjDist = m_tInfo.m_flVelocity * (TICKS_TO_TIME(iMaxTime - m_tInfo.m_iLaunchDelay) + m_tInfo.m_flOffsetTime + m_tInfo.m_flRadiusTime);
 	const float flV2 = m_tInfo.m_flVelocity * m_tInfo.m_flVelocity;
@@ -4877,7 +4958,7 @@ bool CAimbotProjectile::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBa
 			if (i < iStationaryMinNextTick)
 				continue;
 		}
-		else if (!m_tInfo.m_pSpecial && !Vars::Aimbot::Projectile::TimeOverride.Value && (i == m_tInfo.m_iLaunchDelay || ((i - m_tInfo.m_iLaunchDelay) & 7) == 0))
+		else if (!m_tInfo.m_pSpecial && !Vars::Aimbot::Projectile::TimeOverride.Value && ((i - std::max(m_tInfo.m_iLaunchDelay, 0)) & 7) == 0)
 		{
 			const int iRemTicks = iMaxTime - i;
 			const float flRem = TICKS_TO_TIME(iRemTicks);
@@ -5042,15 +5123,7 @@ bool CAimbotProjectile::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBa
 
 	ResetSolution();
 	m_bUpdate = true;
-	if (!m_tInfo.m_flRadius || Vars::Aimbot::Projectile::SplashPrediction.Value < Vars::Aimbot::Projectile::SplashPredictionEnum::Prefer)
-		goto direct;
-	else
-		goto splash;
-	while (!mDirectHistory.empty() || !mSplashHistory.empty())
-	{
-direct: if (HandleDirect(mDirectHistory)) break;
-splash: if (HandleSplash(mSplashHistory)) break;
-	}
+	SearchPoints(mDirectHistory, mSplashHistory);
 	if (!m_bBestPlayerPathSet)
 	{
 		if (tTarget.m_pEntity && !tTarget.m_pEntity->GetAbsVelocity().IsZero(10.f))
@@ -5099,7 +5172,7 @@ splash: if (HandleSplash(mSplashHistory)) break;
 
 bool CAimbotProjectile::AutoAirblast(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd, CBaseEntity* pProjectile)
 {
-	auto vTargets = F::AimbotGlobal.ManageTargets(GetTargets, pLocal, pWeapon, Vars::Aimbot::General::TargetSelectionProjectile.Value);
+	auto vTargets = F::AimbotGlobal.ManageTargets(GetTargets, pLocal, pWeapon, Vars::Aimbot::General::TargetSelectionProjectile.Value, Vars::Aimbot::General::MaxTargets.Value, InSight);
 	if (vTargets.empty())
 		return false;
 
@@ -5149,7 +5222,7 @@ bool CAimbotProjectile::AimPasstimePass(CTFPlayer* pLocal, CTFWeaponBase* pWeapo
 
 std::vector<Target_t> CAimbotProjectile::GetAbilityTargets(CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 {
-	return F::AimbotGlobal.ManageTargets(GetTargets, pLocal, pWeapon, Vars::Aimbot::General::TargetSelectionProjectile.Value);
+	return F::AimbotGlobal.ManageTargets(GetTargets, pLocal, pWeapon, Vars::Aimbot::General::TargetSelectionProjectile.Value, Vars::Aimbot::General::MaxTargets.Value, InSight);
 }
 
 void CAimbotProjectile::ShowTarget(int iResult, Target_t& tTarget)

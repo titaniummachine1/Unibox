@@ -1526,7 +1526,7 @@ static void ScanAutoTargets(const std::vector<std::pair<CBaseEntity*, float>>& v
 		Vector vPredicted;
 		if (bMoveSim)
 		{
-			if (!F::MoveSim.Initialize(pPlayer, tStorage, false) || tStorage.m_bFailed)
+			if (!F::MoveSim.Initialize(pPlayer, tStorage) || tStorage.m_bFailed)
 				continue;
 			for (int i = 0; i < iMaxTicks; i++)
 				F::MoveSim.RunTick(tStorage);

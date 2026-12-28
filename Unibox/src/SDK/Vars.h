@@ -408,9 +408,9 @@ NAMESPACE_BEGIN(Vars)
 			CVarEnum(Hitboxes, VA_LIST("Hitboxes", "Projectile hitboxes"), 0b001111, DROPDOWN_MULTI, nullptr,
 				VA_LIST("Auto", "##Divider", "Head", "Body", "Feet", "##Divider", "Bodyaim if lethal", "Prioritize feet"),
 				Auto = 1 << 0, Head = 1 << 1, Body = 1 << 2, Feet = 1 << 3, BodyaimIfLethal = 1 << 4, PrioritizeFeet = 1 << 5);
-			CVarEnum(SplashPrediction, "Splash prediction", 2, NONE, nullptr,
-				VA_LIST("Off", "Include", "Prefer", "Only"),
-				Off, Include, Prefer, Only);
+			CVarEnum(SplashPrediction, "Splash prediction", 4, NONE, nullptr,
+				VA_LIST("Off", "Include", "Prefer", "Only", "Auto"),
+				Off, Include, Prefer, Only, Auto);
 			CVarEnum(SplashMode, "Splash mode", 1, NONE, nullptr,
 				VA_LIST("Trace", "Face"),
 				Trace, Face);
@@ -513,12 +513,8 @@ NAMESPACE_BEGIN(Vars)
 			CVar(SwingPrediction, "Swing prediction", true);
 			CVar(WhipTeam, "Whip team", false);
 
-			CVar(SwingTicks, "Swing ticks", 13, NOSAVE | DEBUGVAR | SLIDER_MIN, 0, 14);
 			CVar(SwingPredictLag, "Swing predict lag", true, NOSAVE | DEBUGVAR);
 			CVar(SwingAccountPing, "Swing account for ping", true, DEBUGVAR);
-			CVarEnum(SwingValidateMode, "Swing validate mode", 0, NOSAVE | DEBUGVAR, nullptr,
-				VA_LIST("Both", "Swing", "Simulated"),
-				Both, Swing, Simulated);
 			CVarEnum(BackstabFlags, "Backstab flags", 0b11, NOSAVE | DEBUGVAR | DROPDOWN_MULTI, nullptr,
 				VA_LIST("Account ping", "Double test"),
 				AccountPing = 1 << 0, DoubleTest = 1 << 1);
@@ -941,6 +937,8 @@ NAMESPACE_BEGIN(Vars)
 
 			NAMESPACE_BEGIN(NavEngine)
 				CVar(Enabled, VA_LIST("Enabled", "Nav engine enabled"), false);
+				CVar(Generate, "Generate missing navmesh", true);
+				CVar(PreferGenerated, "Prefer generated navmesh", false);
 				CVar(PathInSetup, "Path in setup time", false);
 				CVarEnum(Draw, "Draw", 0b011, VISUAL | DROPDOWN_MULTI, nullptr,
 					VA_LIST("Path", "Areas", "Blacklisted zones"),
@@ -1290,6 +1288,7 @@ NAMESPACE_BEGIN(Vars)
 			CVar(AutoVoteMap, "Auto vote map", true);
 			CVar(AutoVoteMapOption, "", 2, SLIDER_CLAMP, 0, 2, 1, "%i");
 			CVar(AutoReport, "Auto report players", false);
+			CVar(AutoReportBypassCooldown, "Bypass report cooldown", false);
 
 			NAMESPACE_BEGIN(ChatSpam)
 				CVar(Enable, "Chat spam", false);
@@ -1353,6 +1352,25 @@ NAMESPACE_BEGIN(Vars)
 				VA_LIST("Off", "Lite", "Balanced", "Aggressive"),
 				Off = 0, Lite = 1, Balanced = 2, Aggressive = 3);
 		NAMESPACE_END(TelemetryBlocker)
+
+		NAMESPACE_BEGIN(AutoParty)
+			CVar(Enabled, "Auto party", false);
+			CVar(Hosts, "Party host account IDs", std::string(""));
+			CVar(MaxSize, "Maximum party size", 6, SLIDER_CLAMP, 1, 6, 1, "%i");
+			CVar(Interval, "Party routine interval", 60, SLIDER_CLAMP, 5, 3600, 5, "%is");
+			CVar(KickRage, "Kick RAGE-tagged party members", true);
+			CVar(AutoLeave, "Leave party with offline members", false);
+			CVar(AutoLock, "Auto lock party", true);
+			CVar(AutoUnlock, "Auto unlock party", true);
+			CVar(AllowKnownPeers, "Allow known party peers", false);
+			CVar(AllowPipePeers, "Allow pipe party peers", false);
+			CVar(AutoFriendIpc, "Steam friend local bots", false);
+			CVar(IpcParty, "Party with local bots", false);
+			CVar(FriendLinkDirectory, "Friend link directory", std::string(""));
+			CVar(Log, "Log party actions", true);
+			CVar(MessageKicks, "Announce party kicks", true);
+			CVar(Debug, "Log party lock changes", false);
+		NAMESPACE_END(AutoParty)
 
 		NAMESPACE_BEGIN(Queueing)
 			CVarEnum(ForceRegions, "Force regions", 0b0, DROPDOWN_MULTI, nullptr,

@@ -156,6 +156,19 @@ public:
 	SIGNATURE_ARGS(RequestQueueForMatch, void, CTFPartyClient, (int eMatchGroup), this, eMatchGroup);
 	SIGNATURE_ARGS(CancelMatchQueueRequest, void, CTFPartyClient, (int eMatchGroup), this, eMatchGroup);
 	SIGNATURE_ARGS(PromoteToLeader, bool, CTFPartyClient, (uint64 uNewLeaderSteamID), this, uNewLeaderSteamID);
+	SIGNATURE_ARGS(KickPlayer, bool, CTFPartyClient, (uint64 uSteamID), this, uSteamID);
+	SIGNATURE_ARGS(BRequestJoinPlayer, bool, CTFPartyClient, (uint64 uSteamID, bool bExpectInvite), this, uSteamID, bExpectInvite);
+
+	bool ReadMemberOnline(int iSlot, bool& bOnline)
+	{
+		if (!S::CTFPartyClient_MemberStatus() || iSlot < 0 || iSlot >= 6) return false;
+		// Windows ABI: RCX=this, RDX=two-byte status output, R8D=slot; return buffer in RAX.
+		// Dashboard's Offline label tests the low byte, not Steam persona presence.
+		uint8_t aStatus[2]{};
+		S::CTFPartyClient_MemberStatus.Call<void>(this, aStatus, iSlot);
+		bOnline = aStatus[0] != 0;
+		return true;
+	}
 
 	CTFGroupMatchCriteria* m_localGroupCriteria()
 	{

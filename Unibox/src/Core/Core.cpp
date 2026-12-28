@@ -22,6 +22,8 @@
 #include "../Features/Visuals/Visuals.h"
 #include "../Features/Spectate/Spectate.h"
 #include "../Features/NavBot/NavEngine.h"
+#include "../Features/Misc/AutoParty/AutoParty.h"
+#include "../Features/Commands/Commands.h"
 #ifndef TEXTMODE
 #include "../Features/ImGui/Overlay/CaptureOverlay.h"
 #include "../Features/ImGui/Render.h"
@@ -369,6 +371,8 @@ CCore::UnloadResult_t CCore::Unload()
 #endif
 	U::BytePatches.Unload();
 	F::NavEngine.Shutdown();
+	F::AutoParty.Shutdown();
+	F::Commands.ShutdownSteamFriendAdd();
 #ifdef _DEBUG
 	F::NeuralPred.Shutdown();
 #endif

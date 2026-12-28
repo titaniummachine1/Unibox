@@ -182,6 +182,7 @@ private:
 	std::string m_sNavLevel = "";
 	std::string m_sNavInstallPath = "";
 	bool m_bNavLoadAttempted = false;
+	bool m_bManualNavGeneration = false;
 	bool m_bWasEnabled = false;
 
 	std::array<Vector, 2> m_aPayloadPos = {};
@@ -277,6 +278,10 @@ public:
 	bool IsUnstucking() const { return m_bUnstucking; }
 	bool IsControllingJumpInput() const { return m_bUnstucking || m_bHoldingCrouch || m_iNavJumpTick != 0 || (!m_vCrumbs.empty() && m_tCurrentCrumb.IsTransition()); }
 	bool IsNavMeshLoaded() const;
+	bool IsGeneratingNavMesh() const;
+	void ServiceNavGeneration();
+	bool GenerateNavMesh();
+	void CancelNavGeneration();
 	std::string GetNavFilePath() const { return m_pMap ? m_pMap->m_sMapName : ""; }
 	std::string GetNavInstallPath();
 

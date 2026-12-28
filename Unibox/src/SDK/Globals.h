@@ -222,6 +222,7 @@ namespace G
 	inline bool CanSecondaryAttack = false;
 	inline bool CanHeadshot = false;
 	inline int Throwing = false;
+	inline int ThrowDelay = 0;
 	inline float Lerp = 0.015f;
 	inline float FOV = 90.f;
 	inline float WranglerSecondFireTime = 0.f;

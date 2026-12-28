@@ -46,7 +46,7 @@ MAKE_HOOK(Cbuf_ExecuteCommand, S::Cbuf_ExecuteCommand(), void,
 		}
 
         const char* sCommand = args[0];
-		if (source != src_command && !_stricmp(sCommand, "cat_profiler_export"))
+		if (source != src_command && (!_stricmp(sCommand, "cat_profiler_export") || !_stricmp(sCommand, "cat_steam_friend_add")))
 			return;
 		std::deque<const char*> vArgs;
 		for (int i = 1; i < args.ArgC(); i++)

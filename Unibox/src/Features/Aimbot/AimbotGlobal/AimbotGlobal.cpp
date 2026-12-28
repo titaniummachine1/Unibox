@@ -8,6 +8,7 @@
 #include "../../NavBot/Jobs/NavBotJobs.h"
 #include "../../Followbot/Followbot.h"
 #include "../AutoHeal/AutoHeal.h"
+#include "../AimbotProjectile/ProjectileFlight.h"
 #include "../AimbotProjectile/ProjProfiler.h"
 
 inline int GetPriorityIdx(CTFWeaponBase* pWeapon)
@@ -64,7 +65,7 @@ CrosshairRecord_t CAimbotGlobal::GetCrosshairRecord(CTFPlayer* pLocal, CBaseEnti
 }
 
 std::vector<Target_t> CAimbotGlobal::ManageTargets(std::vector<Target_t>(*GetTargets)(CTFPlayer* pLocal, CTFWeaponBase* pWeapon), CTFPlayer* pLocal, CTFWeaponBase* pWeapon,
-	int iMethod, int iMaxTargets)
+	int iMethod, int iMaxTargets, bool(*fReachable)(const Target_t& tTarget))
 {
 	PROJ_ZONE(TargetSelect);
 
@@ -79,7 +80,15 @@ std::vector<Target_t> CAimbotGlobal::ManageTargets(std::vector<Target_t>(*GetTar
 				return tTarget.m_pEntity && tTarget.m_pEntity->entindex() == iPriorityIdx;
 			});
 	}
-	vTargets.resize(std::min(size_t(iMaxTargets), vTargets.size()));
+	if (fReachable)
+	{
+		ProjectileFlight::KeepReachable(vTargets, size_t(std::max(iMaxTargets, 1)), [&](const Target_t& tTarget)
+		{
+			return iPriorityIdx > 0 && tTarget.m_pEntity->entindex() == iPriorityIdx || fReachable(tTarget);
+		});
+	}
+	else
+		vTargets.resize(std::min(size_t(iMaxTargets), vTargets.size()));
 	if (iPriorityIdx <= 0)
 		SortTargetsPost(vTargets, iMethod);
 	return vTargets;

@@ -184,7 +184,8 @@ MAKE_SIGNATURE(TFItemSystem_GetItemSchema, "client.dll", "48 83 EC 28 E8 ?? ?? ?
 MAKE_SIGNATURE(UTIL_ParticleTracer, "client.dll", "48 89 5C 24 ? 48 89 74 24 ? 48 89 7C 24 ? 4C 89 74 24 ? 55 48 8D 6C 24 ? 48 81 EC ? ? ? ? 49 63 F1", 0x0);
 
 MAKE_SIGNATURE(CProxyModelGlowColor_OnBind_IsCritBoosted_Call, "client.dll", "48 8B CF 84 C0 74 ? BA", 0x0);
-MAKE_SIGNATURE(CStorePage_DoPreviewItem, "client.dll", "40 53 48 81 EC ? ? ? ? 0F B7 DA", 0x0);
+MAKE_SIGNATURE(CGCItemPreviewRequestResponse_Run, "client.dll", "40 53 48 83 EC 30 48 8B 02 48 8B CA 48 8B DA FF 50 28 48 8B 03 48 8B CB FF 50 20 48 8B D8 E8 ? ? ? ? 48 8B C8 48 8B 10 FF 52 ? 48 85 C0 74 ? 83 7B 22 00 75", 0x0);
+MAKE_SIGNATURE(CGCItemPreviewStatusResponse_Run, "client.dll", "48 89 5C 24 ? 48 89 7C 24 ? 41 56 48 81 EC ? ? ? ? 48 8B 02 48 8B CA 48 8B DA FF 50 28 48 8B 03 48 8B CB FF 50 20 48 8B F8 E8 ? ? ? ? 48 8B C8 48 8B 10 FF 52 ? 4C 8B F0 48 85 C0 0F 84 ? ? ? ? 83 7F 22 00", 0x0);
 MAKE_SIGNATURE(CTE_DispatchEffect, "client.dll", "48 89 5C 24 ? 57 48 83 EC ? 48 8B D9 48 8B FA 48 8D 4C 24", 0x0);
 MAKE_SIGNATURE(CTFBadgePanel_SetupBadge, "client.dll", "48 85 D2 0F 84 ? ? ? ? 48 89 5C 24 ? 48 89 7C 24 ? 4C 89 74 24", 0x0);
 MAKE_SIGNATURE(CTFBat_Wood_LaunchBall, "client.dll", "40 53 48 83 EC ? 48 8B D9 E8 ? ? ? ? 48 85 C0 74 ? 48 8B CB 48 83 C4 ? 5B E9 ? ? ? ? 48 83 C4 ? 5B C3 CC CC CC CC CC CC CC CC CC CC 48 89 5C 24", 0x0);
@@ -209,6 +210,12 @@ MAKE_SIGNATURE(CTFInput_ApplyMouse_InCond_Call, "client.dll", "84 C0 0F 84 ? ? ?
 MAKE_SIGNATURE(CTFInput_CAM_CapYaw, "client.dll", "40 53 48 83 EC ? 0F 29 74 24 ? 0F 28 F1", 0x0);
 MAKE_SIGNATURE(CTFMatchSummary_UpdatePlayerAvatar, "client.dll", "40 55 41 57 48 83 EC ? 48 8B E9 4D 8B F8", 0x0);
 MAKE_SIGNATURE(CTFPartyClient_BInQueueForMatchGroup, "client.dll", "48 89 5C 24 ? 57 48 83 EC ? 48 8B F9 8B DA 8B CA E8 ? ? ? ? 84 C0", 0x0);
+// Steam build 27630387, client.dll: see docs/automation-port.md for static evidence.
+MAKE_SIGNATURE(CTFPartyClient_CanInvite, "client.dll", "48 89 5C 24 20 57 48 83 EC 20 48 8B F9 48 8B DA 48 8B 49 30 48 85 C9 74 0A 80 7F 40 00", 0x0);
+MAKE_SIGNATURE(CTFPartyClient_AllowedToPartyWith, "client.dll", "48 89 5C 24 10 48 89 6C 24 18 48 89 74 24 20 57 41 56 41 57 48 83 EC 20 48 8B E9 48 89 54 24 40 48 8B 49 30 48 8B DA", 0x0);
+MAKE_SIGNATURE(CTFPartyClient_BRequestJoinPlayer, "client.dll", "48 89 5C 24 08 48 89 54 24 10 57 48 83 EC 50 41 0F B6 F8 48 8B D9 E8 ?? ?? ?? ?? 48 8D 4C 24 68", 0x0);
+MAKE_SIGNATURE(CTFPartyClient_KickPlayer, "client.dll", "48 89 54 24 10 53 48 83 EC 50 48 8B D9 48 8B 49 30 48 85 C9 0F 84 ?? ?? ?? ?? 80 7B 40 00 0F 84 ?? ?? ?? ?? 48 81 C1 B8 00 00 00 48 8D 54 24 68 48 8B 01 FF 50 20 83 F8 FF 0F 84 ?? ?? ?? ?? BA B0 19 00 00", 0x0);
+MAKE_SIGNATURE(CTFPartyClient_MemberStatus, "client.dll", "48 89 6C 24 18 48 89 74 24 20 57 48 83 EC 20 48 8B 71 30 41 8B E8 48 8B FA 48 85 F6 75 13", 0x0);
 MAKE_SIGNATURE(CTFPartyClient_CancelMatchQueueRequest, "client.dll", "40 55 56 48 83 EC ? 48 63 F2", 0x0);
 MAKE_SIGNATURE(CTFPartyClient_LoadSavedCasualCriteria, "client.dll", "48 83 79 ? ? C6 81 ? ? ? ? ? 74 ? 80 79 ? ? 74 ? C6 81 ? ? ? ? ? 48 8B 15 ? ? ? ? 48 81 C1 ? ? ? ?", 0x0);
 MAKE_SIGNATURE(CTFPartyClient_PromoteToLeader, "client.dll", "48 89 54 24 10 53 48 83 EC 50 48 8B D9 48 8B 49 ? 48 85 C9 0F 84 ?? ?? ?? ?? 80 7B ? 00 0F 84 ?? ?? ?? ?? 48 81 C1 ? ? ? ? 48 8D 54 24 68 48 8B 01 FF 50 20 83 F8 FF 0F 84 ?? ?? ?? ?? BA AF 19 00 00 48 8D 4C 24 20 E8 ?? ?? ?? ?? 48 8B 4C 24 40 48 8B 43 38", 0x0);

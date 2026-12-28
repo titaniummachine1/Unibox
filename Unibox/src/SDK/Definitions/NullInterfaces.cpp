@@ -68,5 +68,7 @@ bool CNullInterfaces::Initialize()
 	I::SteamMatchmakingServers = I::SteamClient->GetISteamMatchmakingServers(hUser, hPipe, STEAMMATCHMAKINGSERVERS_INTERFACE_VERSION);
 	ValidateSteam(I::SteamMatchmakingServers);
 
+	I::SteamGameCoordinator = static_cast<ISteamGameCoordinator*>(I::SteamClient->GetISteamGenericInterface(hUser, hPipe, STEAMGAMECOORDINATOR_INTERFACE_VERSION));
+
 	return !m_bFailed;
 }

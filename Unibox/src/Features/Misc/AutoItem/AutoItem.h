@@ -1,5 +1,6 @@
 #pragma once
 #include "../../../SDK/SDK.h"
+#include "RentQueue.h"
 #include <chrono>
 #include <map>
 #include <tuple>
@@ -15,6 +16,8 @@ class CAutoItem
 private:
 	bool Craft(CTFPlayerInventory* pLocalInventory, std::vector<item_definition_index_t> vItemDefs);
 	bool UnlockAchievementItem(int iAchievementId);
+	bool SendRentMessage(uint32_t uType, uint16_t uItemDef);
+	void SendNextRent();
 
 	AchivementItem_t* IsAchievementItem(item_definition_index_t iItemDef);
 
@@ -25,6 +28,7 @@ private:
 	item_definition_index_t SelectNoisemaker(CTFPlayerInventory* pLocalInventory);
 
 	std::map<std::tuple<int, int, std::string>, int> m_mWeaponRetryAttempts;
+	ItemRental::CQueue m_tRentQueue;
 	std::array<std::vector<std::string>, 3> aCraftGroups{ {{"-1"}, {"-1"}, {"-1"}} };
 	std::unordered_map<item_definition_index_t, AchivementItem_t> m_mAchievementItems{
 		{45,  {1036, "TF_SCOUT_ACHIEVE_PROGRESS1"}},	// Force-A-Nature - Scout Milestone 1
@@ -100,6 +104,8 @@ public:
 	}
 
 	void Rent(item_definition_index_t iItemDef);
+	bool OnRentStatus(void* pPacket);
+	bool OnRentRequest(void* pPacket);
 	void MvmRent();
 	void Run(CTFPlayer* pLocal);
 	void EquipWeapon(CTFInventoryManager* pInventoryManager, CTFPlayerInventory* pLocalInventory, int iClass, int iSlot, item_definition_index_t iItemDef);

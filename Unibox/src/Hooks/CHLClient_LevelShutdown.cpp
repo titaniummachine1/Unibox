@@ -29,6 +29,7 @@ MAKE_HOOK(CHLClient_LevelShutdown, U::Memory.GetVirtual(I::Client, 7), void,
 	DEBUG_RETURN(CHLClient_LevelShutdown, rcx);
 	PERF_SCOPE("Hook.LevelShutdown");
 	Log::Info("level", "LevelShutdown");
+	F::NavEngine.Shutdown();
 
 	F::AimbotProjectile.ResetShotDiagnostics();
 	F::Backtrack.Reset();

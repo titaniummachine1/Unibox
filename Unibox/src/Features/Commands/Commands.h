@@ -10,6 +10,8 @@ class CCommands
 public:
     bool Run(const char* sCmd, std::deque<const char*>& vArgs);
     void RunChat(const std::string& sMsg, uint32_t uAccountID, bool bPartyChat);
+    void ServiceSteamFriendAdd();
+    void ShutdownSteamFriendAdd();
 };
 
 ADD_FEATURE(CCommands, Commands);

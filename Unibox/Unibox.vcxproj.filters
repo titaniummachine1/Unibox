@@ -46,6 +46,8 @@
     <ClCompile Include="src\Features\Aimbot\AutoRocketJump\AutoRocketJump.cpp" />
     <ClCompile Include="src\Features\Aimbot\AutoHeal\AutoHeal.cpp" />
     <ClCompile Include="src\Features\Misc\AutoQueue\AutoQueue.cpp" />
+    <ClCompile Include="src\Features\Misc\AutoParty\AutoParty.cpp" />
+    <ClCompile Include="src\Features\Misc\AutoParty\SteamFriendLinks.cpp" />
     <ClCompile Include="src\Features\Misc\AutoQueue\MvmQueue.cpp" />
     <ClCompile Include="src\Features\Backtrack\Backtrack.cpp" />
     <ClCompile Include="src\Features\BoneReconst\BoneReconst.cpp" />
@@ -138,6 +140,7 @@
     <ClCompile Include="src\Hooks\CTFClientScoreBoardDialog_UpdatePlayerAvatar.cpp" />
     <ClCompile Include="src\Hooks\CTFInput_ApplyMouse.cpp" />
     <ClCompile Include="src\Hooks\CTFInventoryManager_ShowItemsPickedUp.cpp" />
+    <ClCompile Include="src\Hooks\CGCItemPreview_Responses.cpp" />
     <ClCompile Include="src\Hooks\CQuestMapNode_GetObjectivePoints.cpp" />
     <ClCompile Include="src\Hooks\CTFPlayer_AvoidPlayers.cpp" />
     <ClCompile Include="src\Hooks\CTFPlayer_BRenderAsZombie.cpp" />
@@ -150,6 +153,8 @@
     <ClCompile Include="src\Hooks\CTFPlayerInventory_ClientInventories.cpp" />
     <ClCompile Include="src\Hooks\CTFPlayerPanel_GetTeam.cpp" />
     <ClCompile Include="src\Hooks\CTFPlayerShared_InCond.cpp" />
+    <ClCompile Include="src\Hooks\CTFPartyClient_CanInvite.cpp" />
+    <ClCompile Include="src\Hooks\CTFPartyClient_AllowedToPartyWith.cpp" />
     <ClCompile Include="src\Hooks\CTFPlayerShared_IsPlayerDominated.cpp" />
     <ClCompile Include="src\Hooks\CTFRagdoll_CreateTFRagdoll.cpp" />
     <ClCompile Include="src\Hooks\CTFWeaponBase_CalcIsAttackCritical.cpp" />
@@ -191,6 +196,11 @@
     <ClCompile Include="src\Features\Misc\AutoItem\AutoItem.cpp" />
     <ClCompile Include="src\Features\NavBot\NavHull.cpp" />
     <ClCompile Include="src\Features\NavBot\NavEngine.cpp" />
+    <ClCompile Include="src\Features\NavBot\Generator\BspFile.cpp" />
+    <ClCompile Include="src\Features\NavBot\Generator\ModelCollision.cpp" />
+    <ClCompile Include="src\Features\NavBot\Generator\NavScene.cpp" />
+    <ClCompile Include="src\Features\NavBot\Generator\NavGenerator.cpp" />
+    <ClCompile Include="src\Features\NavBot\Generator\NavAutogen.cpp" />
     <ClCompile Include="src\Features\NavBot\Objectives.cpp" />
     <ClCompile Include="src\Features\NavBot\WorldTracker.cpp" />
     <ClCompile Include="src\Features\NavBot\ObjectivesMvM.cpp" />
@@ -411,6 +421,9 @@
     <ClInclude Include="src\Features\Aimbot\AutoRocketJump\AutoRocketJump.h" />
     <ClInclude Include="src\Features\Aimbot\AutoHeal\AutoHeal.h" />
     <ClInclude Include="src\Features\Misc\AutoQueue\AutoQueue.h" />
+    <ClInclude Include="src\Features\Misc\AutoParty\AutoParty.h" />
+    <ClInclude Include="src\Features\Misc\AutoParty\PartyRules.h" />
+    <ClInclude Include="src\Features\Misc\AutoParty\SteamFriendLinks.h" />
     <ClInclude Include="src\Features\Misc\AutoQueue\MvmQueue.h" />
     <ClInclude Include="src\Features\Backtrack\Backtrack.h" />
     <ClInclude Include="src\Features\BoneReconst\BoneReconst.h" />
@@ -471,8 +484,16 @@
     <ClInclude Include="src\Features\AutoJoin\AutoJoin.h" />
     <ClInclude Include="src\Features\Killstreak\Killstreak.h" />
     <ClInclude Include="src\Features\Misc\AutoItem\AutoItem.h" />
+    <ClInclude Include="src\Features\Misc\AutoItem\RentQueue.h" />
     <ClInclude Include="src\Features\NavBot\NavHull.h" />
     <ClInclude Include="src\Features\NavBot\NavEngine.h" />
+    <ClInclude Include="src\Features\NavBot\Generator\BspFile.h" />
+    <ClInclude Include="src\Features\NavBot\Generator\ModelCollision.h" />
+    <ClInclude Include="src\Features\NavBot\Generator\NavScene.h" />
+    <ClInclude Include="src\Features\NavBot\Generator\NavGenerator.h" />
+    <ClInclude Include="src\Features\NavBot\Generator\NavAutogen.h" />
+    <ClInclude Include="src\Features\NavBot\Generator\BrushFaces.h" />
+    <ClInclude Include="src\Features\NavBot\Generator\DisplacementTriangles.h" />
     <ClInclude Include="src\Features\NavBot\Objectives.h" />
     <ClInclude Include="src\Features\NavBot\WorldTracker.h" />
     <ClInclude Include="src\SDK\Definitions\Entities\CTeamTrainWatcher.h" />

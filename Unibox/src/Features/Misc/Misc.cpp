@@ -7,6 +7,7 @@
 #include <array>
 
 #include "../Backtrack/Backtrack.h"
+#include "../Binds/Binds.h"
 #include "../Ticks/Ticks.h"
 #include "../Players/PlayerUtils.h"
 #include "../Players/SteamProfileCache.h"
@@ -42,6 +43,7 @@ void CMisc::RunPre(CTFPlayer* pLocal, CUserCmd* pCmd)
 #endif
 	{ PERF_SCOPE("Misc.AntiAFK"); AntiAFK(pLocal, pCmd); }
 	{ PERF_SCOPE("Misc.InstantRespawnMVM"); InstantRespawnMVM(pLocal); }
+	{ PERF_SCOPE("Misc.AutoMvmReadyUp"); AutoMvmReadyUp(); }
 	{ PERF_SCOPE("Misc.BuyBot"); ExecBuyBot(pLocal, pCmd); }
 
 	if (!pLocal->IsAlive() || pLocal->IsAGhost() || pLocal->m_MoveType() != MOVETYPE_WALK || pLocal->IsSwimming()
@@ -981,7 +983,15 @@ void CMisc::AntiAFK(CTFPlayer* pLocal, CUserCmd* pCmd)
 
 void CMisc::InstantRespawnMVM(CTFPlayer* pLocal)
 {
-	if (!Vars::Misc::MannVsMachine::InstantRespawn.Value || pLocal->IsAlive())
+	if (!pLocal || pLocal->IsAlive())
+		return;
+
+	auto pGameRules = I::TFGameRules();
+	if (!pGameRules || !pGameRules->m_bPlayingMannVsMachine())
+		return;
+	static Timer tReviveRetry;
+	if (!Vars::Misc::MannVsMachine::InstantRespawn.Value
+		&& (!Vars::Misc::MannVsMachine::InstantRevive.Value || !tReviveRetry.Run(1.f)))
 		return;
 
 	KeyValues* kv = new KeyValues("MVM_Revive_Response");
@@ -1381,6 +1391,7 @@ void CMisc::Event(IGameEvent* pEvent, uint32_t uHash)
 		m_iCurrentChatSpamIndex = 0;
 		m_bAutoBalanceTeamChangePending = false;
 		ResetBuyBot();
+		ResetAutoReport();
 		F::NavBotMVMSniper.Reset();
 		F::AntiAim.OnLevelInit();
 
@@ -1858,32 +1869,79 @@ void CMisc::VoiceCommandSpam(CTFPlayer* pLocal)
 
 void CMisc::AutoReport()
 {
-	if (!Vars::Misc::Automation::AutoReport.Value)
-		return;
-
-	static Timer tReportTimer{};
-	if (!tReportTimer.Run(5.0f))
-		return;
-
-	int iLocalIdx = I::EngineClient->GetLocalPlayer();
-	for (int i = 1; i <= I::EngineClient->GetMaxClients(); i++)
+	if (!Vars::Misc::Automation::AutoReport.Value || !I::EngineClient->IsInGame() || I::EngineClient->IsPlayingDemo())
 	{
-		if (i == iLocalIdx)
-			continue;
+		m_vReportTargets.clear();
+		return;
+	}
 
-		if (auto uSteamId = F::PlayerUtils.GetAccountID(i))
+	const bool bBypassCooldown = Vars::Misc::Automation::AutoReportBypassCooldown.Value;
+	const int iLocalIndex = I::EngineClient->GetLocalPlayer();
+	if (m_tReportScan.Run(60.f))
+	{
+		m_vReportTargets.clear();
+		for (int i = 1; i <= I::EngineClient->GetMaxClients(); i++)
 		{
-			if (H::Entities.IsFriend(i) ||
-				H::Entities.InParty(i) ||
-				F::PlayerUtils.IsIgnored(i) ||
-				F::PlayerUtils.HasTag(i, F::PlayerUtils.TagToIndex(IGNORED_TAG)) ||
-				F::PlayerUtils.HasTag(i, F::PlayerUtils.TagToIndex(FRIEND_TAG)))
+			if (i == iLocalIndex || IsPlayerTrusted(i))
 				continue;
-
-			uint64_t uSteamID64 = ((uint64_t)1 << 56) | ((uint64_t)1 << 52) | ((uint64_t)1 << 32) | uSteamId;
-			S::ReportPlayerAccount.Call<bool>(uSteamID64, 1);
+			const uint32_t uAccountID = F::PlayerUtils.GetAccountID(i);
+			if (uAccountID && (bBypassCooldown || !m_setReportedAccounts.contains(uAccountID)))
+				m_vReportTargets.push_back(uAccountID);
 		}
 	}
+
+	if (m_vReportTargets.empty() || !m_tReportSend.Run(0.4f))
+		return;
+
+	const uint32_t uAccountID = m_vReportTargets.back();
+	m_vReportTargets.pop_back();
+	const int iIndex = F::PlayerUtils.GetIndex(uAccountID);
+	if (iIndex <= 0 || iIndex == iLocalIndex || IsPlayerTrusted(iIndex)
+		|| (!bBypassCooldown && m_setReportedAccounts.contains(uAccountID)))
+		return;
+
+	if (SendReport(uAccountID, bBypassCooldown))
+		m_setReportedAccounts.insert(uAccountID);
+}
+
+void CMisc::ResetAutoReport()
+{
+	m_vReportTargets.clear();
+	m_setReportedAccounts.clear();
+	m_tReportScan.Update();
+	m_tReportSend.Update();
+}
+
+bool CMisc::SendReport(uint32_t uAccountID, bool bBypassCooldown)
+{
+	estra::byte_patch tPatch;
+	if (bBypassCooldown)
+	{
+		static const auto dwRecentCheck = U::Memory.FindOptionalSignature("client.dll", "44 8B 05 ? ? ? ? 33 C9 45 85 C0 7E 29 4C 8B 0D ? ? ? ? 0F 1F 40 00");
+		if (dwRecentCheck && *reinterpret_cast<const byte*>(dwRecentCheck + 0xC) == 0x7E)
+		{
+			constexpr byte uJump = 0xEB;
+			tPatch = estra::byte_patch::create(reinterpret_cast<void*>(dwRecentCheck + 0xC), &uJump, sizeof(uJump));
+		}
+
+		if (!tPatch.valid() || !tPatch.enable())
+		{
+			auto& tAutoReport = Vars::Misc::Automation::AutoReport;
+			tAutoReport[F::Binds.GetAppliedBind(&tAutoReport)] = tAutoReport.Value = false;
+			SDK::Output("AutoReport", "Disabled: report cooldown bypass is unavailable for this client.", WARNING_COLOR, OUTPUT_CONSOLE | OUTPUT_DEBUG);
+			return false;
+		}
+	}
+
+	const CSteamID tSteamID(uAccountID, k_EUniversePublic, k_EAccountTypeIndividual);
+	const bool bSent = S::ReportPlayerAccount.Call<bool>(tSteamID.ConvertToUint64(), 1);
+	if (tPatch.enabled() && !tPatch.disable())
+	{
+		auto& tAutoReport = Vars::Misc::Automation::AutoReport;
+		tAutoReport[F::Binds.GetAppliedBind(&tAutoReport)] = tAutoReport.Value = false;
+		SDK::Output("AutoReport", "Disabled: could not restore the report cooldown check.", WARNING_COLOR, OUTPUT_CONSOLE | OUTPUT_DEBUG);
+	}
+	return bSent;
 }
 
 void CMisc::AutoRetry(CTFPlayer* pLocal)
@@ -2186,7 +2244,8 @@ void CMisc::AutoMvmReadyUp()
 	if (iLocalIndex < 0 || iLocalIndex >= 100)
 		return;
 
-	if (!pGameRules->IsPlayerReady(iLocalIndex))
+	static Timer tReadyRetry;
+	if (!pGameRules->IsPlayerReady(iLocalIndex) && tReadyRetry.Run(1.f))
 		I::EngineClient->ClientCmd_Unrestricted("tournament_player_readystate 1");
 }
 

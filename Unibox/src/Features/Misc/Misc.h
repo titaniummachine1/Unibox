@@ -1,6 +1,8 @@
 #pragma once
 #include "../../SDK/SDK.h"
 #include <filesystem>
+#include <unordered_set>
+#include <vector>
 
 Enum(EBStage, Normal = 0, NormalInverted, Random, RandomInverted);
 
@@ -32,6 +34,12 @@ private:
 	void ProcessAchievements(bool bItems, bool bAward);
 
 	void AutoReport();
+	void ResetAutoReport();
+	bool SendReport(uint32_t uAccountID, bool bBypassCooldown);
+	Timer m_tReportScan;
+	Timer m_tReportSend;
+	std::vector<uint32_t> m_vReportTargets;
+	std::unordered_set<uint32_t> m_setReportedAccounts;
 	void AutoRetry(CTFPlayer* pLocal);
 	void AntiGameBanTrigger(const std::string& sAnnounce, const std::string& sLog);
 	bool IsPlayerTrusted(int iIndex);

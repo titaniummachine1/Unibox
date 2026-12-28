@@ -5,6 +5,7 @@
 #include "../../Simulation/MovementSimulation/MovementSimulation.h"
 #include "../../Simulation/ProjectileSimulation/ProjectileSimulation.h"
 #include "ProjProfiler.h"
+#include "ProjectileFlight.h"
 
 struct PasstimeGoalInfo;
 
@@ -27,9 +28,11 @@ struct Info_t
 	Vec3 m_vLocalEye = {};
 	Vec3 m_vTargetEye = {};
 
-	float m_flLatency = 0.f;
 	Vec3 m_vHull = {};
 	Vec3 m_vProjectileHull = {};
+	float m_flHalfWidth = 0.f;
+	float m_flImpactRadius = 0.f;
+	float m_flImpactDistance = 0.f;
 	Vec3 m_vOffset = {};
 	Vec3 m_vAngFix = {};
 	float m_flVelocity = 0.f;
@@ -56,17 +59,8 @@ struct Info_t
 	int m_iPreRoll = 0;
 };
 
-struct ProjectileFlightTable_t
+struct ProjectileFlightTable_t : ProjectileFlight::FlightTable
 {
-	struct Sample_t
-	{
-		float m_flReach = 0.f;
-		float m_flDrop = 0.f;
-	};
-	static constexpr int MaxTicks = 192;
-	static constexpr int Rows = 7;
-	static constexpr float PitchStep = 25.f;
-	Sample_t m_aSamples[Rows][MaxTicks + 1] = {};
 	struct Key_t
 	{
 		uint32_t m_uType = 0;
@@ -84,7 +78,6 @@ struct ProjectileFlightTable_t
 	bool m_bValid = false;
 
 	bool Prepare(const ProjectileInfo& tShot, const Info_t& tInfo);
-	bool Solve(float flDist, float flHeight, bool bLob, float& flPitch, float& flTime) const;
 };
 
 #pragma pack(1)
@@ -238,6 +231,7 @@ private:
 	bool HandlePoint(const Vec3& vOrigin, int iSimTime, float flPitch, float flYaw, float flTime, const Vec3& vPoint, uint8_t iType = PointTypeEnum::Direct, uint8_t iFlags = PointFlagsEnum::Regular, Point_t* pCache = nullptr);
 	bool HandleDirect(DirectHistory_t& vDirectHistory);
 	bool HandleSplash(SplashHistory_t& vSplashHistory);
+	void SearchPoints(DirectHistory_t& mDirectHistory, SplashHistory_t& mSplashHistory);
 
 	int CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pWeapon, bool bUpdate = true);
 	bool RunMain(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd);
@@ -252,6 +246,9 @@ private:
 
 	bool Aim(const Vec3& vCurAngle, const Vec3& vToAngle, Vec3& vOut);
 	void Aim(CUserCmd* pCmd, Vec3& vAngles);
+
+	int GetPreRoll(CBaseEntity* pTarget, int iMaxTime) const;
+	bool TeammateBlocks() const;
 
 	Info_t m_tInfo = {};
 	MoveStorage m_tMoveStorage = {};
@@ -368,6 +365,7 @@ private:
 	int m_iMethod = -1;
 	int m_iResult = false;
 	int m_iHitSimTime = -1;
+	float m_flHitValue = 0.f;
 	bool m_bUpdate = true;
 	bool m_bBestPlayerPathSet = false;
 	bool m_bBlockAimAnglesDraw = false;

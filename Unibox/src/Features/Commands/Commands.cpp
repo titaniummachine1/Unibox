@@ -8,7 +8,10 @@
 #include "../Players/PlayerUtils.h"
 #include "../Misc/AutoItem/AutoItem.h"
 #include "../Misc/Misc.h"
+#include "../Misc/AutoParty/SteamFriendLinks.h"
 #include "../Visuals/Visuals.h"
+#include <future>
+#include <chrono>
 #include <utility>
 #include <boost/algorithm/string/replace.hpp>
 
@@ -20,8 +23,35 @@
 },
 
 static uint32_t s_uChatCommander = 0;
+// Explicit one-shot action, independent of AutoParty and IPC membership.
+static std::future<SteamFriendLinks::Result> s_tFriendAddJob;
+static std::string s_sFriendAddUrl;
 
 static std::unordered_map<uint32_t, CommandCallback> s_mCommands = {
+	AddCommand("cat_steam_friend_add",
+	{
+		if (G::Unload) return;
+		if (vArgs.size() != 1)
+		{
+			SDK::Output("Steam friends", "Usage: cat_steam_friend_add \"https://s.team/p/CODE/TOKEN\"; F2P accounts need a friend-invite link, not a Steam ID");
+			return;
+		}
+		const std::string sUrl = vArgs[0];
+		const uint32_t uAccount = SteamFriendLinks::LinkAccount(sUrl);
+		if (!uAccount) { SDK::Output("Steam friends", "Invalid friend-invite link; use https://s.team/p/CODE/TOKEN"); return; }
+		if (!I::SteamUser || !I::SteamUser->BLoggedOn()) { SDK::Output("Steam friends", "Log in to Steam first"); return; }
+		const uint32_t uSelf = I::SteamUser->GetSteamID().GetAccountID();
+		if (!uSelf || uAccount == uSelf) { SDK::Output("Steam friends", "Cannot add this account to itself"); return; }
+		F::Commands.ServiceSteamFriendAdd();
+		if (s_tFriendAddJob.valid()) { SDK::Output("Steam friends", "A manual friend-add operation is already pending"); return; }
+		try
+		{
+			s_sFriendAddUrl = sUrl;
+			s_tFriendAddJob = std::async(std::launch::async, SteamFriendLinks::Exchange, uSelf, false, SteamFriendLinks::Link{ uAccount, sUrl });
+			SDK::Output("Steam friends", "Friend-add queued");
+		}
+		catch (...) { s_sFriendAddUrl.clear(); SDK::Output("Steam friends", "Could not start friend-add worker", WARNING_COLOR, OUTPUT_CONSOLE); }
+	})
 	AddCommand("cat_kill",
 	{
 		I::EngineClient->ClientCmd_Unrestricted(SDK::RandomInt(0, 1) ? "kill" : "explode");
@@ -184,6 +214,15 @@ static std::unordered_map<uint32_t, CommandCallback> s_mCommands = {
 	AddCommand("cat_cancel_path",
 	{
 		F::NavEngine.CancelPath();
+	})
+	AddCommand("cat_nav_generate",
+	{
+		if (!F::NavEngine.GenerateNavMesh())
+			SDK::Output("NavEngine", "Cannot start nav generation; join a map first");
+	})
+	AddCommand("cat_nav_cancel",
+	{
+		F::NavEngine.CancelNavGeneration();
 	})
 	AddCommand("cat_save_nav_mesh", 
 	{
@@ -442,6 +481,39 @@ static std::unordered_map<uint32_t, CommandCallback> s_mCommands = {
 		SDK::Output("Profiler", "Profiler counters cleared", INFO_COLOR, OUTPUT_CONSOLE | OUTPUT_DEBUG);
 	})
 };
+
+void CCommands::ServiceSteamFriendAdd()
+{
+	if (!s_tFriendAddJob.valid() || s_tFriendAddJob.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+	const auto tResult = s_tFriendAddJob.get();
+	const std::string sUrl = std::move(s_sFriendAddUrl);
+	s_sFriendAddUrl.clear();
+	if (!I::SteamUser || !I::SteamUser->BLoggedOn() || I::SteamUser->GetSteamID().GetAccountID() != tResult.self)
+		SDK::Output("Steam friends", "Operation finished for a previous Steam account", WARNING_COLOR, OUTPUT_CONSOLE);
+	else if (tResult.daemonUnavailable)
+	{
+		if (!I::SteamFriends || !SteamFriendLinks::LinkAccount(sUrl))
+		{
+			SDK::Output("Steam friends", "Steam overlay unavailable; open your invite link manually in a browser signed into the correct Steam account", WARNING_COLOR, OUTPUT_CONSOLE);
+			return;
+		}
+		I::SteamFriends->ActivateGameOverlayToWebPage(sUrl.c_str());
+		// The API returns void: requesting a browser is not proof of friendship.
+		SDK::Output("Steam friends", "Steam overlay requested; complete the invitation there. If it does not open (overlay disabled/headless), open your link manually in a browser signed into the correct Steam account", INFO_COLOR, OUTPUT_CONSOLE);
+	}
+	else if (!tResult.error.empty())
+		SDK::Output("Steam friends", tResult.error.c_str(), WARNING_COLOR, OUTPUT_CONSOLE);
+	else if (tResult.added)
+		SDK::Output("Steam friends", std::format("Added or already friends with account {}", tResult.added).c_str(), SUCCESS_COLOR, OUTPUT_CONSOLE);
+	else
+		SDK::Output("Steam friends", "Skipped blocked/ignored account", WARNING_COLOR, OUTPUT_CONSOLE);
+}
+
+void CCommands::ShutdownSteamFriendAdd()
+{
+	if (s_tFriendAddJob.valid()) { s_tFriendAddJob.wait(); s_tFriendAddJob = {}; }
+	s_sFriendAddUrl.clear();
+}
 
 bool CCommands::Run(const char* sCmd, std::deque<const char*>& vArgs)
 {

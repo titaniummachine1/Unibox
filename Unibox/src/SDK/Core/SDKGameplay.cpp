@@ -177,8 +177,10 @@ static int UpdateThrowTick(CTFWeaponBase* pWeapon, const CUserCmd* pCmd, bool bS
 	hWeapon = pWeapon->GetRefEHandle();
 	iLastCommand = iCommand;
 
+	const int iWindup = std::max(TIME_TO_TICKS(flDelay), 1);
 	if (bStart && iThrowTick == -5)
-		iThrowTick = std::max(TIME_TO_TICKS(flDelay), 1) + 1;
+		iThrowTick = iWindup + 1;
+	G::ThrowDelay = iThrowTick == -5 ? iWindup : std::max(iThrowTick - 1, 0);
 	return iThrowTick;
 }
 
@@ -432,6 +434,18 @@ void SDK::GetProjectileFireSetup(CTFPlayer* pPlayer, const Vec3& vAngIn, Vec3 vO
 		*pSetup = tSetup;
 }
 
+float SDK::GetRedirectDistance(CTFPlayer* pPlayer, const FireSetup_t& tSetup, const Vec3& vForward)
+{
+	if (!tSetup.m_flForward || tSetup.m_flCutoff >= 1.f)
+		return tSetup.m_flForward;
+
+	CGameTrace trace = {};
+	CTraceFilterCollideable filter(pPlayer);
+	filter.m_iType = SKIP_CHECK;
+	Trace(tSetup.m_vShootPos, tSetup.m_vShootPos + vForward * tSetup.m_flForward, MASK_SOLID, &filter, &trace);
+	return trace.DidHit() && trace.fraction > tSetup.m_flCutoff ? tSetup.m_flForward * trace.fraction : tSetup.m_flForward;
+}
+
 void SDK::ApplyProjectileFireSetup(CTFPlayer* pPlayer, const FireSetup_t& tSetup, const Vec3& vAngIn, Vec3& vPosOut, Vec3& vAngOut)
 {
 	const Vec3& vShootPos = tSetup.m_vShootPos;
@@ -441,18 +455,7 @@ void SDK::ApplyProjectileFireSetup(CTFPlayer* pPlayer, const FireSetup_t& tSetup
 
 	if (tSetup.m_flForward)
 	{
-		Vec3 vEndPos = vShootPos + vForward * tSetup.m_flForward;
-
-		if (tSetup.m_flCutoff < 1.f)
-		{
-			CGameTrace trace = {};
-			CTraceFilterCollideable filter(pPlayer);
-			filter.m_iType = SKIP_CHECK;
-			Trace(vShootPos, vEndPos, MASK_SOLID, &filter, &trace);
-			if (trace.DidHit() && trace.fraction > tSetup.m_flCutoff)
-				vEndPos = trace.endpos;
-		}
-
+		const Vec3 vEndPos = vShootPos + vForward * GetRedirectDistance(pPlayer, tSetup, vForward);
 		vAngOut = Math::VectorAngles(vEndPos - vPosOut);
 	}
 	else

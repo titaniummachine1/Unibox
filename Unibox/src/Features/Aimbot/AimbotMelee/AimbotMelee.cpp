@@ -174,30 +174,9 @@ static inline Vec3 GetLastNetworkedOrigin(CBaseEntity* pEntity)
 	return pEntity->m_vecOrigin();
 }
 
-std::vector<int> CAimbotMelee::GetTimeMods()
+static inline int GetSwingTime(CTFWeaponBase* pWeapon)
 {
-	std::vector<int> vTimeMods = {};
-	switch (Vars::Aimbot::Melee::SwingValidateMode.Value)
-	{
-	case Vars::Aimbot::Melee::SwingValidateModeEnum::Both:
-		if (m_iSimulatedTicks != m_iSwingTicks)
-			vTimeMods.push_back(m_iSimulatedTicks);
-		[[fallthrough]];
-	case Vars::Aimbot::Melee::SwingValidateModeEnum::Swing:
-		vTimeMods.push_back(m_iSwingTicks);
-		break;
-	case Vars::Aimbot::Melee::SwingValidateModeEnum::Simulated:
-		vTimeMods.push_back(m_iSimulatedTicks);
-		break;
-	}
-	return vTimeMods;
-}
-
-static inline int GetSwingTime(CTFWeaponBase* pWeapon, bool bVar = true)
-{
-	return pWeapon->GetWeaponID() == TF_WEAPON_KNIFE ? 0
-		: bVar ? Vars::Aimbot::Melee::SwingTicks.Value
-		: ceilf(pWeapon->GetSmackDelay() / TICK_INTERVAL);
+	return pWeapon->GetWeaponID() == TF_WEAPON_KNIFE ? 0 : int(ceilf(pWeapon->GetSmackDelay() / TICK_INTERVAL));
 }
 
 void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd, const std::vector<Target_t>& vTargets)
@@ -205,14 +184,14 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	m_mRecordMap.clear(); m_mPaths.clear();
 	m_vEyePos = pLocal->GetShootPos();
 	m_flRange = pWeapon->GetSwingRange();
-	m_iSimulatedTicks = GetSwingTime(pWeapon), m_iSwingTicks = GetSwingTime(pWeapon, false);
+	m_iSwingTicks = GetSwingTime(pWeapon);
 	m_iDoubletapTicks = F::Ticks.GetTicks(pWeapon);
 	m_bShouldSwing = m_iDoubletapTicks <= m_iSwingTicks || Vars::Doubletap::AntiWarp.Value && pLocal->m_hGroundEntity();
 	m_bSimulatedLocal = false;
 
-	if ((!Vars::Aimbot::Melee::SwingPrediction.Value || !m_iSimulatedTicks) && !m_iDoubletapTicks || !G::CanPrimaryAttack || pWeapon->m_flSmackTime() > 0.f)
+	if ((!Vars::Aimbot::Melee::SwingPrediction.Value || !m_iSwingTicks) && !m_iDoubletapTicks || !G::CanPrimaryAttack || pWeapon->m_flSmackTime() > 0.f)
 	{
-		m_iSimulatedTicks = m_iSwingTicks = 0;
+		m_iSwingTicks = 0;
 		return;
 	}
 
@@ -220,13 +199,13 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	std::unordered_map<int, MoveStorage> mMoveStorage;
 	std::unordered_map<int, int> mTargetTicks;
 
-	F::MoveSim.Initialize(pLocal, mMoveStorage[pLocal->entindex()], false, !m_iDoubletapTicks, false);
+	F::MoveSim.Initialize(pLocal, mMoveStorage[pLocal->entindex()], !m_iDoubletapTicks, false);
 	for (auto& tTarget : vTargets)
 	{
 		const bool bNetworked = bAccountPing && tTarget.m_pEntity->IsPlayer();
 		const Vec3 vTargetOrigin = bNetworked ? GetLastNetworkedOrigin(tTarget.m_pEntity) : tTarget.m_pEntity->m_vecOrigin();
 		const bool bPredict = !tTarget.m_pEntity->IsPlayer() || bAccountPing;
-		F::MoveSim.Initialize(tTarget.m_pEntity, mMoveStorage[tTarget.m_pEntity->entindex()], false, true, bPredict, bNetworked ? &vTargetOrigin : nullptr);
+		F::MoveSim.Initialize(tTarget.m_pEntity, mMoveStorage[tTarget.m_pEntity->entindex()], true, bPredict, bNetworked ? &vTargetOrigin : nullptr);
 	}
 
 	auto fStepTarget = [&](const Target_t& tTarget)
@@ -248,7 +227,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		tRecord.m_flModelScale = tTarget.m_pEntity->As<CBaseAnimating>()->m_flModelScale();
 	};
 
-	int iMax = std::max(m_iSimulatedTicks, m_iDoubletapTicks), iTicks = iMax; bool bSwung = false;
+	int iMax = std::max(m_iSwingTicks, m_iDoubletapTicks), iTicks = iMax; bool bSwung = false;
 	Vec3 vLocalOrigin = mMoveStorage[pLocal->entindex()].m_MoveData.m_vecAbsOrigin;
 	for (int i = 0; i < iTicks; i++)
 	{
@@ -276,7 +255,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			m_bSimulatedLocal = true;
 		}
 
-		if (i < m_iSimulatedTicks - m_iDoubletapTicks)
+		if (i < m_iSwingTicks - m_iDoubletapTicks)
 		{
 			for (auto& tTarget : vTargets)
 				fStepTarget(tTarget);
@@ -285,7 +264,7 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 
 	if (bAccountPing)
 	{
-		const auto vTimeMods = GetTimeMods();
+		const int iRewind = F::Backtrack.GetRewindTick(-TICKS_TO_TIME(m_iSwingTicks));
 		const int iMaxExtra = TIME_TO_TICKS(0.2f);
 		for (auto& tTarget : vTargets)
 		{
@@ -293,11 +272,8 @@ void CAimbotMelee::UpdateInfo(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 				continue;
 
 			const int iRewound = TIME_TO_TICKS(tTarget.m_pEntity->m_flSimulationTime()) + mTargetTicks[tTarget.m_pEntity->entindex()];
-			int iExtra = 0;
-			for (int iTimeMod : vTimeMods)
-				iExtra = std::max(iExtra, F::Backtrack.GetRewindTick(-TICKS_TO_TIME(iTimeMod)) - iRewound);
-
-			for (int i = 0; i < std::min(iExtra, iMaxExtra); i++)
+			const int iExtra = std::min(iRewind - iRewound, iMaxExtra);
+			for (int i = 0; i < iExtra; i++)
 				fStepTarget(tTarget);
 		}
 	}
@@ -460,16 +436,9 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 	vRecords.clear();
 	if (F::Backtrack.GetRecords(tTarget.m_pEntity, vRawRecords))
 	{
-		const auto vTimeMods = GetTimeMods();
-
 		for (auto& tRecord : vSimRecords)
 			vRawRecords.push_back(&tRecord);
-		for (auto iTimeMod : vTimeMods)
-		{
-			F::Backtrack.GetValidRecords(vRawRecords, vRecords, pLocal, true, -TICKS_TO_TIME(iTimeMod));
-			vRawRecords.swap(vRecords);
-		}
-		vRecords.swap(vRawRecords);
+		F::Backtrack.GetValidRecords(vRawRecords, vRecords, pLocal, true, -TICKS_TO_TIME(m_iSwingTicks));
 		if (vRecords.empty())
 			return false;
 	}
@@ -536,7 +505,7 @@ int CAimbotMelee::CanHit(Target_t& tTarget, CTFPlayer* pLocal, CTFWeaponBase* pW
 
 			SDK::TraceHull(m_vEyePos, vTraceEnd, {}, {}, MASK_SOLID, &filter, &trace);
 			bReturn = trace.m_pEnt == tTarget.m_pEntity;
-			if (!bReturn)
+			if (trace.fraction >= 1.f)
 			{
 				SDK::TraceHull(m_vEyePos, vTraceEnd, vSwingMins, vSwingMaxs, MASK_SOLID, &filter, &trace);
 				bReturn = trace.m_pEnt == tTarget.m_pEntity;
@@ -667,7 +636,7 @@ static inline void DrawVisuals(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserC
 					G::PathStorage.emplace_back(mPaths[tTarget.m_pEntity->entindex()], !flDuration ? -int(mPaths[tTarget.m_pEntity->entindex()].size()) : I::GlobalVars->curtime + flDuration, Vars::Colors::PlayerPath.Value, Vars::Visuals::Prediction::PlayerPath.Value, true);
 				}
 			}
-			if (int iSwingTime = GetSwingTime(pWeapon, false); bRealPath && iSwingTime)
+			if (int iSwingTime = GetSwingTime(pWeapon); bRealPath && iSwingTime)
 			{
 				F::Aimbot.Store(pLocal, iSwingTime);
 				F::Aimbot.Store(tTarget.m_pEntity, iSwingTime);

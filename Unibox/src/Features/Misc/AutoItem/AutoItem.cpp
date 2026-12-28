@@ -28,6 +28,20 @@ namespace
 			return std::nullopt;
 		}
 	}
+
+	bool ReadRentReply(void* pPacket, ItemRental::Reply_t& tReply)
+	{
+		constexpr size_t PACKET_DATA = 4;
+		constexpr size_t PACKET_SIZE = 5;
+		const auto uSize = U::Memory.CallVirtual<PACKET_SIZE, uint32_t>(pPacket);
+		const auto pData = U::Memory.CallVirtual<PACKET_DATA, const void*>(pPacket);
+		return ItemRental::ParseReply(pData, uSize, tReply);
+	}
+
+	void RentOutput(const std::string& sMessage, Color_t tColor)
+	{
+		SDK::Output("CAutoItem", sMessage.c_str(), tColor, OUTPUT_CONSOLE | OUTPUT_DEBUG);
+	}
 }
 
 bool CAutoItem::Craft(CTFPlayerInventory* pLocalInventory, std::vector<item_definition_index_t> vItemDefs)
@@ -82,7 +96,67 @@ bool CAutoItem::Craft(CTFPlayerInventory* pLocalInventory, std::vector<item_defi
 
 void CAutoItem::Rent(item_definition_index_t iItemDef)
 {
-	S::CStorePage_DoPreviewItem.Call<void>(nullptr, iItemDef);
+	if (m_tRentQueue.Add(iItemDef, SDK::PlatFloatTime()))
+		SendNextRent();
+	else
+		RentOutput(std::format("Cannot rent item {} right now", iItemDef), { 255, 131, 131 });
+}
+
+bool CAutoItem::SendRentMessage(uint32_t uType, uint16_t uItemDef)
+{
+	const auto aPayload = ItemRental::MakePayload(uItemDef);
+	if (I::SteamGameCoordinator && U::Memory.CallVirtual<0, EGCResults>(I::SteamGameCoordinator, uType, static_cast<const void*>(aPayload.data()), uint32_t(aPayload.size())) == k_EGCResultOK)
+		return true;
+
+	m_tRentQueue.Reset();
+	RentOutput(std::format("Failed to send the rent request for item {}", uItemDef), { 255, 131, 131 });
+	return false;
+}
+
+void CAutoItem::SendNextRent()
+{
+	if (const auto uItemDef = m_tRentQueue.Next(SDK::PlatFloatTime()))
+		SendRentMessage(ItemRental::STATUS_MESSAGE, uItemDef);
+}
+
+bool CAutoItem::OnRentStatus(void* pPacket)
+{
+	ItemRental::Reply_t tReply;
+	if (!ReadRentReply(pPacket, tReply))
+		return false;
+
+	switch (m_tRentQueue.OnStatus(tReply, SDK::PlatFloatTime()))
+	{
+	case ItemRental::EResult::Accepted:
+		SendRentMessage(ItemRental::REQUEST_MESSAGE, m_tRentQueue.GetActive());
+		return true;
+	case ItemRental::EResult::Denied:
+		RentOutput(std::format("Item {} cannot be rented yet ({}), next try in an hour", tReply.m_uItemDef, tReply.m_uStatus), { 255, 131, 131 });
+		return true;
+	default:
+		return false;
+	}
+}
+
+bool CAutoItem::OnRentRequest(void* pPacket)
+{
+	ItemRental::Reply_t tReply;
+	if (!ReadRentReply(pPacket, tReply))
+		return false;
+
+	const auto uItemDef = m_tRentQueue.GetActive();
+	switch (m_tRentQueue.OnRequest(tReply, SDK::PlatFloatTime()))
+	{
+	case ItemRental::EResult::Accepted:
+		RentOutput(std::format("Rented item {}", uItemDef), { 255, 223, 0 });
+		SendNextRent();
+		return true;
+	case ItemRental::EResult::Denied:
+		RentOutput(std::format("Renting item {} was refused ({}), next try in an hour", uItemDef, tReply.m_uStatus), { 255, 131, 131 });
+		return true;
+	default:
+		return false;
+	}
 }
 
 void CAutoItem::EquipWeapon(CTFInventoryManager* pInventoryManager, CTFPlayerInventory* pLocalInventory, int iClass, int iSlot, item_definition_index_t iItemDef)

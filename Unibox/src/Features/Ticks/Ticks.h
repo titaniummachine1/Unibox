@@ -1,6 +1,7 @@
 #pragma once
 #include "../../SDK/SDK.h"
 #include "../ImGui/IndicatorCache.h"
+#include "CommandClock.h"
 
 struct TickbaseFix_t
 {
@@ -75,6 +76,7 @@ private:
 	double m_dOffsetLow = 0.0;
 	double m_dOffsetHigh = 0.0;
 	bool m_bOffsetKnown = false;
+	command_clock::Clock m_tCommandClock = {};
 
 public:
 	void Move(float accumulated_extra_samples, bool bFinalTick);
@@ -104,6 +106,7 @@ public:
 
 	static double PacketTime(bool bLoopback);
 	void ObserveServerTick();
+	std::optional<float> GetExecutionTick(int iHeldTicks) const;
 	bool AdjustTickbase(CTFPlayer* pPlayer, int iCommand);
 	int CommandFrame(int iCommand) const;
 

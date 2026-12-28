@@ -1,5 +1,7 @@
 #pragma once
 #include "MovementHistory.h"
+#include "MotionModel.h"
+#include "../../Ticks/CommandClock.h"
 #include "../../../SDK/SDK.h"
 #ifdef _DEBUG
 #include "../NeuralPrediction/NeuralPrediction.h"
@@ -31,6 +33,7 @@ struct MoveData
 	bool m_bDucked = false;
 	bool m_bWall = false;
 	bool m_bWallChecked = false;
+	Vec3 m_vWallNormal = {};
 };
 
 struct MoveController_t
@@ -40,20 +43,20 @@ struct MoveController_t
 	float m_flScale = 1.f;
 	float m_flTurn = 0.f;
 	float m_flConfidence = 0.f;
+	bool m_bSteady = false;
 };
 
 struct MoveFit_t
 {
 	float m_flSimTime = -1.f;
 	MovementHistory::FitSettings m_tSettings = {};
+	motion_model::Plan m_tInputPlan = {};
 	MoveController_t m_tGround = {};
 	MoveController_t m_tAir = {};
 	bool m_bGroundCurrent = false;
 	bool m_bAirCurrent = false;
 	std::optional<Vec3> m_vEndVelocity;
-	int m_iHopTicks = -1;
-	int m_iGroundTicks = 0;
-	int m_iMaxHops = 0;
+	target_input::Hop m_tHop = {};
 };
 
 struct MovePhysics_t
@@ -84,6 +87,8 @@ struct MoveStorage
 	CMoveData m_MoveData = {};
 
 	MovePhysics_t m_tPhysics = {};
+	motion_model::Plan m_tPlan = {};
+	bool m_bPlanActive = false;
 	MoveController_t m_tGround = {};
 	MoveController_t m_tAir = {};
 	float m_flViewYaw = 0.f;
@@ -115,6 +120,7 @@ struct MoveStorage
 	int m_iMaxHops = 0;
 	int m_iPredictedHops = 0;
 	int m_iSimTicks = 0;
+	int m_iDecayStart = 0;
 
 	float m_flSimTime = 0.f;
 	float m_flPredictedDelta = 0.f;
@@ -162,6 +168,8 @@ private:
 		int m_iGroundTicks = 0;
 		int m_iPredictedHops = 0;
 		int m_iSimTicks = 0;
+		int m_iDecayStart = 0;
+		bool m_bPlanActive = false;
 		bool m_bOnGround = false;
 		bool m_bLostFooting = false;
 		bool m_bAirCurrent = false;
@@ -185,8 +193,6 @@ private:
 		MovementHistory::PredictionSettings m_tSettings = {};
 		int m_iChoke = 0;
 		bool m_bStuckFailed = false;
-		bool m_bFitted = false;
-		float m_flConfidence = 0.f;
 		MoveStorage m_tInitState = {};
 		MoveStorage m_tFrontier = {};
 		std::vector<MoveCacheStep_t> m_vSteps = {};
@@ -201,15 +207,32 @@ private:
 		std::deque<MoveData> m_vRecords;
 		MovementHistory::DeltaWindow m_tDeltas = {};
 		MoveFit_t m_tFit = {};
+		command_clock::Backlog m_tBacklog = {};
+		motion_model::SampleHistory m_tMotion = {};
+		motion_model::Scoreboard m_tGroundScores = {};
+		motion_model::Scoreboard m_tAirScores = {};
+		motion_model::HitRecord m_tHits = {};
+
+		void ClearMotion()
+		{
+			m_tMotion.Clear();
+			m_tGroundScores.Clear();
+			m_tAirScores.Clear();
+		}
 	};
 
 	PlayerHistory_t& GetHistory(CTFPlayer* pPlayer, bool bLocal, float flSimTime);
 	void StoreRecord(CTFPlayer* pPlayer, std::deque<MoveData>& vRecords, MoveData tRecord);
 	const MoveFit_t& GetFit(CTFPlayer* pPlayer, const MovePhysics_t& tPhysics, const MovementHistory::FitSettings& tSettings);
+	void ObserveMotion(PlayerHistory_t& tHistory);
+	void ForecastMotion(CTFPlayer* pPlayer, PlayerHistory_t& tHistory, const MovePhysics_t& tPhysics, const MovementHistory::FitSettings& tSettings);
+	void SetupPlan(MoveStorage& tMoveStorage, const PlayerHistory_t& tHistory);
+	template <typename TPrior, typename TWorth>
+	float Expectation(const MoveStorage& tMoveStorage, int iTicks, TPrior fPrior, TWorth fWorth) const;
 
 	void SetupPhysics(MoveStorage& tMoveStorage);
 	void SetupMoveData(MoveStorage& tMoveStorage, const Vec3* pvOrigin);
-	bool SetupController(MoveStorage& tMoveStorage, const MovementHistory::FitSettings& tSettings);
+	void SetupController(MoveStorage& tMoveStorage, const MovementHistory::FitSettings& tSettings);
 	void StepTick(MoveStorage& tMoveStorage, bool bPath, RunTickCallback* pCallback);
 	static MoveCacheStep_t MakeCacheStep(const MoveStorage& tMoveStorage);
 	static void ApplyCacheStep(MoveStorage& tMoveStorage, const MoveCacheStep_t& tStep, bool bPath);
@@ -224,13 +247,16 @@ public:
 	void Store();
 	void StorePlayer(CTFPlayer* pPlayer, CMoveData& tMoveData, float flTime);
 
-	bool Initialize(CBaseEntity* pEntity, MoveStorage& tMoveStorage, bool bHitchance = true, bool bStrafe = true, bool bPredict = true, const Vec3* pvOrigin = nullptr);
+	bool Initialize(CBaseEntity* pEntity, MoveStorage& tMoveStorage, bool bStrafe = true, bool bPredict = true, const Vec3* pvOrigin = nullptr);
 	void RunTick(MoveStorage& tMoveStorage, bool bPath = true, RunTickCallback* pCallback = nullptr);
 	void RunTick(MoveStorage& tMoveStorage, bool bPath, RunTickCallback fCallback);
 
 	float GetPredictedDelta(CBaseEntity* pEntity);
 	float GetMaxSimulationTime(float flDesiredMaxTime) const { return flDesiredMaxTime; }
-	std::pair<float, float> GetUncertaintyAtTick(const MoveStorage& tMoveStorage, int iTick) const;
+	float GetPendingTicks(CBaseEntity* pEntity) const;
+	float GetDirectChance(const MoveStorage& tMoveStorage, int iTicks, float flHalfWidth) const;
+	float GetSplashChance(const MoveStorage& tMoveStorage, int iTicks, float flRadius, float flDistance) const;
+	float GetSplashValue(const MoveStorage& tMoveStorage, int iTicks, float flRadius, float flDistance) const;
 };
 
 ADD_FEATURE(CMovementSimulation, MoveSim);

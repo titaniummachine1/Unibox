@@ -8,6 +8,7 @@
 #include "../../Binds/Binds.h"
 #include "../../Players/PlayerUtils.h"
 #include "../../Misc/AutoQueue/MvmQueue.h"
+#include "../../NavBot/NavEngine.h"
 #include "../../Misc/Radio/Radio.h"
 #include "../../Visuals/Zelensky/ZelenskyMode.h"
 #include "../../Simulation/ProjectileSimulation/ProjectileSimulation.h"
@@ -342,10 +343,8 @@ static void AimbotWeapons()
 			}
 			if (DebugRow("Melee"))
 			{
-				FSlider(Vars::Aimbot::Melee::SwingTicks);
 				FToggle(Vars::Aimbot::Melee::SwingPredictLag);
 				FToggle(Vars::Aimbot::Melee::SwingAccountPing);
-				FDropdown(Vars::Aimbot::Melee::SwingValidateMode);
 				FDropdown(Vars::Aimbot::Melee::BackstabFlags);
 
 				EndPopup();
@@ -1253,6 +1252,13 @@ static void MiscAutomation()
 		FToggleSlider(AutoRetry, AutoRetryHealth);
 		FToggle(KartControl);
 		FToggle(AutoReport);
+		FTooltip("Reports each eligible player once per map. Scans every minute and sends one report every 0.4 seconds.\nSkips yourself, bots, Steam friends, party members, ignored players and friendly tags.");
+		PushTransparent(!AutoReport.Value);
+		{
+			FToggle(AutoReportBypassCooldown);
+			FTooltip("Allows Auto report to report the same players again each minute by skipping the client-side cooldown.\nDoes not bypass server-side limits.");
+		}
+		PopTransparent();
 		FDropdown(AutoDisguise);
 		PushTransparent(AutoDisguise.Value != AutoDisguiseEnum::Random);
 		{
@@ -1376,6 +1382,16 @@ static void MiscBots()
 	{
 		using namespace Vars::Misc::Movement;
 		FToggle(NavEngine::Enabled);
+		FToggle(NavEngine::Generate);
+		FTooltip("Generates missing meshes from map collision geometry into unibox/Nav/generated; leaves installed nav files untouched");
+		FToggle(NavEngine::PreferGenerated);
+		if (F::NavEngine.IsGeneratingNavMesh())
+		{
+			FLabel("Generating navmesh...");
+			if (FButton("Cancel generation")) F::NavEngine.CancelNavGeneration();
+		}
+		else if (FButton("Generate navmesh"))
+			F::NavEngine.GenerateNavMesh();
 		FToggle(NavEngine::PathInSetup);
 		FToggle(NavBot::SmartJump);
 		PushTransparent(!NavEngine::Enabled.Value);
@@ -1635,6 +1651,39 @@ static void MiscQueueing()
 			FToggle(RQnoAbandon);
 			FToggle(RQIgnoreFriends);
 			FToggle(RQLTM);
+		}
+		PopTransparent();
+	} EndSection();
+	if (Section("Auto party"))
+	{
+		using namespace Vars::Misc::AutoParty;
+		FToggle(Enabled);
+		PushTransparent(!Enabled.Value);
+		{
+			FSDropdown(Hosts);
+			FTooltip("Comma-separated Steam account IDs (Steam32). Include this account to designate it as a host");
+			FSlider(MaxSize);
+			FSlider(Interval);
+			FToggle(AutoFriendIpc);
+			FTooltip("Opt-in: redeem local bots' Steam friend-invite links through your GOsteam daemon (GOSTEAM_CTL). Works with limited accounts; never sends add-by-ID requests");
+			FToggle(IpcParty);
+			FTooltip("Discover bots that enable this option. Explicit hosts take precedence; otherwise sorted account IDs form groups of Maximum party size, with the first account as host");
+			FSDropdown(FriendLinkDirectory);
+			FTooltip("Shared private directory accessible to all participating bots. Empty uses your temporary directory/unibox-autoparty. No panel required; do not expose the invite links publicly");
+			FToggle(KickRage);
+			FTooltip("Uses the existing player tag named RAGE, if present; never kicks this account");
+			FToggle(AutoLeave);
+			FToggle(AutoLock);
+			FToggle(AutoUnlock);
+			FToggle(AllowKnownPeers);
+			FTooltip("Overrides client-side party eligibility for configured hosts only; does not change server-side checks");
+#ifdef TEXTMODE
+			FToggle(AllowPipePeers);
+			FTooltip("Also allows known bot-pipe accounts; requires Allow known party peers");
+#endif
+			FToggle(Vars::Misc::AutoParty::Log);
+			FToggle(MessageKicks);
+			FToggle(Debug);
 		}
 		PopTransparent();
 	} EndSection();

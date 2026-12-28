@@ -98,7 +98,9 @@ void CAutoQueue::Run()
 				F::NavEngine.Reset(true);
 			}
 
-			if ((flCurrentTime - m_flNavmeshAbandonStartTime) >= 10.0f)
+			if (F::NavEngine.IsGeneratingNavMesh())
+				m_flNavmeshAbandonStartTime = flCurrentTime;
+			else if ((flCurrentTime - m_flNavmeshAbandonStartTime) >= 10.0f)
 			{
 				m_bNavmeshAbandonTriggered = true;
 				SDK::Output("AutoQueue", "No navmesh available for current map after 10 seconds, abandoning match", WARNING_COLOR, OUTPUT_CONSOLE | OUTPUT_TOAST, ICON_MD_WARNING);

@@ -5,10 +5,12 @@
 #include "Hazards.h"
 #include "Jobs/NavBotJobs.h"
 #include "Objectives.h"
+#include "NavBotCore.h"
 #include "../Configs/Configs.h"
 #include "../Ticks/Ticks.h"
 #include "../Misc/Misc.h"
 #include "BotUtils.h"
+#include "Generator/NavAutogen.h"
 #include "../FollowBot/FollowBot.h"
 #include <numeric>
 
@@ -1274,21 +1276,6 @@ void CNavEngine::Reset(bool bForced)
 
 	if (m_pMap) m_pMap->Reset();
 	EnsureMapLoaded(bForced);
-
-	m_bMapHasBlueSetupGate = false;
-	m_bMapHasRedSetupGate = false;
-	if (m_pMap && m_pMap->m_eState == NavStateEnum::Active)
-	{
-		for (const auto& tArea : m_pMap->m_navfile.m_vAreas)
-		{
-			if (tArea.m_iTFAttributeFlags & TF_NAV_BLUE_SETUP_GATE)
-				m_bMapHasBlueSetupGate = true;
-			if (tArea.m_iTFAttributeFlags & TF_NAV_RED_SETUP_GATE)
-				m_bMapHasRedSetupGate = true;
-			if (m_bMapHasBlueSetupGate && m_bMapHasRedSetupGate)
-				break;
-		}
-	}
 }
 
 bool CNavEngine::EnsureMapLoaded(bool bForced)
@@ -1299,6 +1286,20 @@ bool CNavEngine::EnsureMapLoaded(bool bForced)
 		return false;
 
 	const bool bLevelChanged = sLevelName != m_sNavLevel;
+	if (bLevelChanged)
+	{
+		NavAutogen::Cancel();
+		m_bManualNavGeneration = false;
+	}
+	if (!Vars::Misc::Movement::NavEngine::Generate.Value && !m_bManualNavGeneration && NavAutogen::IsPending())
+		NavAutogen::Cancel(false);
+	const bool bGenerated = NavAutogen::TakeResult();
+	if (NavAutogen::IsPending())
+	{
+		m_sLastFailureReason = "Generating navmesh";
+		return false;
+	}
+	m_bManualNavGeneration = false;
 	if (!bLevelChanged)
 	{
 		if (m_pMap && m_pMap->m_eState == NavStateEnum::Active)
@@ -1318,7 +1319,7 @@ bool CNavEngine::EnsureMapLoaded(bool bForced)
 			m_tNavRetry.Update();
 			return false;
 		}
-		if (!bForced && m_bNavLoadAttempted && !m_tNavRetry.Check(1.f))
+		if (!bGenerated && !bForced && m_bNavLoadAttempted && !m_tNavRetry.Check(1.f))
 			return false;
 	}
 
@@ -1419,10 +1420,24 @@ bool CNavEngine::EnsureMapLoaded(bool bForced)
 	m_pMap.reset();
 	m_vRespawnRoomExitAreas.clear();
 	m_bUpdatedRespawnRooms = false;
+	m_bMapHasBlueSetupGate = false;
+	m_bMapHasRedSetupGate = false;
 	bool bTriedAnyFile = false;
+	const unsigned uBspSize = NavAutogen::MapSize(std::string(sLevelName));
+	auto LoadGenerated = [&]()
+	{
+		const std::string sPath = NavAutogen::FilePath(std::string(sLevelName));
+		if (!std::filesystem::is_regular_file(sPath, tError)) return;
+		auto pGenerated = std::make_unique<CMap>(sPath.c_str());
+		if (NavAutogen::IsCurrent(pGenerated->m_navfile, uBspSize))
+			m_pMap = std::move(pGenerated);
+	};
+	if (bGenerated || Vars::Misc::Movement::NavEngine::PreferGenerated.Value)
+		LoadGenerated();
 
 	for (const auto& tCandidate : vCandidates)
 	{
+		if (m_pMap) break;
 		if (!std::filesystem::is_regular_file(tCandidate, tError))
 			continue;
 
@@ -1504,8 +1519,20 @@ bool CNavEngine::EnsureMapLoaded(bool bForced)
 		}
 	}
 
+	if (!m_pMap && !bGenerated && !Vars::Misc::Movement::NavEngine::PreferGenerated.Value)
+		LoadGenerated();
+	if (!m_pMap && Vars::Misc::Movement::NavEngine::Generate.Value
+		&& (Vars::Misc::Movement::NavEngine::Enabled.Value || Vars::Misc::Movement::FollowBot::UseNav.Value))
+		NavAutogen::Start(std::string(sLevelName));
+
 	if (m_pMap && m_pMap->m_eState == NavStateEnum::Active)
 	{
+		for (const auto& tArea : m_pMap->m_navfile.m_vAreas)
+		{
+			m_bMapHasBlueSetupGate |= (tArea.m_iTFAttributeFlags & TF_NAV_BLUE_SETUP_GATE) != 0;
+			m_bMapHasRedSetupGate |= (tArea.m_iTFAttributeFlags & TF_NAV_RED_SETUP_GATE) != 0;
+			if (m_bMapHasBlueSetupGate && m_bMapHasRedSetupGate) break;
+		}
 		if (!m_pPathWorker || !m_pPathWorker->Start(m_pMap.get()))
 		{
 			m_sLastFailureReason = "Path worker failed to start";
@@ -1516,7 +1543,8 @@ bool CNavEngine::EnsureMapLoaded(bool bForced)
 	}
 	else
 	{
-		m_sLastFailureReason = bTriedAnyFile ? "Invalid or unsupported navmesh file" : "Navmesh file not found";
+		m_sLastFailureReason = NavAutogen::IsPending() ? "Generating navmesh"
+			: bTriedAnyFile ? "Invalid or unsupported navmesh file" : "Navmesh file not found";
 	}
 
 	m_sNavLevel = sLevelName;
@@ -1542,7 +1570,61 @@ std::string CNavEngine::GetNavInstallPath()
 
 void CNavEngine::Shutdown()
 {
+	NavAutogen::Cancel();
+	CancelPath();
 	if (m_pPathWorker) m_pPathWorker->Stop();
+	++m_uWorldGeneration;
+	F::NavBotDanger.ResetSpawn();
+	F::Hazards.Reset();
+	m_pMap.reset();
+	m_sNavLevel.clear();
+	m_sNavInstallPath.clear();
+	m_bNavLoadAttempted = false;
+	m_bManualNavGeneration = false;
+	m_bWasEnabled = false;
+	m_pLocalArea = nullptr;
+	m_pStartAreaCache = nullptr;
+	m_bStartAreaCacheValid = false;
+	m_vRespawnRoomExitAreas.clear();
+	m_bUpdatedRespawnRooms = false;
+	m_vBlockedDoors.clear();
+	m_pHazardAbandonArea = nullptr;
+	m_pAcceptedHazardArea = nullptr;
+	m_mHullWalkCache.clear();
+	m_bMapHasBlueSetupGate = false;
+	m_bMapHasRedSetupGate = false;
+}
+
+bool CNavEngine::IsGeneratingNavMesh() const
+{
+	return NavAutogen::IsPending();
+}
+
+void CNavEngine::ServiceNavGeneration()
+{
+	if (NavAutogen::IsPending() && I::EngineClient && I::EngineClient->IsInGame())
+		EnsureMapLoaded();
+}
+
+bool CNavEngine::GenerateNavMesh()
+{
+	if (!I::EngineClient || !I::EngineClient->IsInGame()) return false;
+	const char* szLevel = I::EngineClient->GetLevelName();
+	if (!szLevel || !*szLevel) return false;
+	const std::string sLevel = szLevel;
+	// Manual regeneration invalidates area pointers without a level-init event.
+	F::NavBotCore.Reset();
+	F::GameObjectiveController.Reset();
+	Shutdown();
+	m_sNavLevel = sLevel;
+	m_bManualNavGeneration = NavAutogen::Start(sLevel);
+	return m_bManualNavGeneration;
+}
+
+void CNavEngine::CancelNavGeneration()
+{
+	NavAutogen::Cancel(false);
+	m_bManualNavGeneration = false;
 }
 
 bool CNavEngine::IsNavMeshLoaded() const
@@ -2292,6 +2374,7 @@ void CNavEngine::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 			CancelPath();
 		return;
 	}
+	if (I::EngineClient->IsInGame()) EnsureMapLoaded();
 	NavPolicy::Update();
 	if (const uint32_t uEpoch = NavPolicy::GetEpoch(); uEpoch != m_uPolicyEpoch)
 	{
@@ -2332,8 +2415,6 @@ void CNavEngine::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 		CancelPath();
 		return;
 	}
-
-	EnsureMapLoaded();
 
 	if (NavRuntime::IsMovementLocked(pLocal))
 	{

@@ -404,7 +404,7 @@ TickRecord* CAimbotHitscan::BuildForwardRecord(CTFPlayer* pTarget, const TickRec
 		return nullptr;
 
 	MoveStorage tMoveStorage;
-	if (!F::MoveSim.Initialize(pTarget, tMoveStorage, false, true, false, &pBaseRecord->m_vOrigin) || tMoveStorage.m_bFailed)
+	if (!F::MoveSim.Initialize(pTarget, tMoveStorage, true, false, &pBaseRecord->m_vOrigin) || tMoveStorage.m_bFailed)
 		return nullptr;
 
 	const auto& tMoveData = tMoveStorage.m_MoveData;

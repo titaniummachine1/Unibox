@@ -29,6 +29,7 @@ void CTicks::Reset()
 	m_iServerTick = m_iServerAck = -1;
 	m_dOffsetLow = m_dOffsetHigh = 0.0;
 	m_bOffsetKnown = false;
+	m_tCommandClock.Reset();
 }
 
 int TickbaseFix_t::AdjustedTick(int iTickBase) const
@@ -129,7 +130,14 @@ void CTicks::ObserveServerTick()
 
 	m_iServerTick = iTick;
 	m_iServerAck = iAck;
+	m_tCommandClock.Acknowledged(iTick, iAck);
 	LocateOffset();
+}
+
+std::optional<float> CTicks::GetExecutionTick(int iHeldTicks) const
+{
+	const int iQueued = I::ClientState->chokedcommands;
+	return m_tCommandClock.ExecutionTick(I::ClientState->lastoutgoingcommand + iQueued + 1, iQueued, G::SendPacket, iHeldTicks);
 }
 
 bool CTicks::RecordFix(int iCommand, int iCommands)
@@ -248,6 +256,7 @@ int CTicks::CommandFrame(int iCommand) const
 
 void CTicks::OnMoveSent(int iCommand, int iCommands)
 {
+	m_tCommandClock.Sent(iCommand);
 	if (iCommands <= 0 || iCommand < iCommands)
 		return;
 

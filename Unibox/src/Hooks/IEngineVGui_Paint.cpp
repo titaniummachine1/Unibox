@@ -10,7 +10,10 @@
 #include "../Features/Aimbot/Aimbot.h"
 #include "../Features/PacketManip/AntiAim/AntiAim.h"
 #include "../Features/NavBot/NavRender.h"
+#include "../Features/NavBot/NavEngine.h"
 #include "../Features/Misc/AutoQueue/AutoQueue.h"
+#include "../Features/Misc/AutoParty/AutoParty.h"
+#include "../Features/Commands/Commands.h"
 #include "../Features/Misc/AutoTranslate/AutoTranslate.h"
 #include "../Features/Visuals/Materials/Materials.h"
 #include "../Features/Debug/Debug.h"
@@ -28,7 +31,10 @@ MAKE_HOOK(IEngineVGui_Paint, U::Memory.GetVirtual(I::EngineVGui, 14), void,
 	if (G::Unload)
 		return CALL_ORIGINAL(rcx, iMode);
 
+	F::NavEngine.ServiceNavGeneration();
+	F::Commands.ServiceSteamFriendAdd();
 	{ PERF_SCOPE("AutoQueue.Run"); F::AutoQueue.Run(); }
+	{ PERF_SCOPE("AutoParty.Run"); F::AutoParty.Run(); }
 	{ PERF_SCOPE("AutoTranslate.Run"); F::AutoTranslate.Run(); }
 
 #ifndef TEXTMODE
