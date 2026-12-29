@@ -53,6 +53,10 @@ bld/
 !/tools/nav_moving_fixture.py
 !/tools/nav_moving_check.py
 !/tools/nav_moving_follow.py
+!/tools/nav_degroot_scenario_test.py
+!/tools/nav_routing_extras_test.py
+!/tools/nav_reach_preempt_test.py
+!/tools/nav_path_bench.py
 !/tools/nav_partial_edge_test.py
 !/tools/nav_partial_audit.py
 !/tools/nav_partial_fixture.py
