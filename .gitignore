@@ -57,6 +57,8 @@ bld/
 !/tools/nav_routing_extras_test.py
 !/tools/nav_reach_preempt_test.py
 !/tools/nav_path_bench.py
+!/tools/run_nav_tests.py
+!/tools/vscript/
 !/tools/nav_partial_edge_test.py
 !/tools/nav_partial_audit.py
 !/tools/nav_partial_fixture.py
