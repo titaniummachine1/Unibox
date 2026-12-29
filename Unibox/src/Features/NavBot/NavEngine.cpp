@@ -3434,10 +3434,13 @@ void CNavEngine::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 	const Vector vLocalOrigin = pLocal->GetAbsOrigin();
 	CNavArea* pArea = GetLocalNavArea(vLocalOrigin);
 	const float flAreaSurface = pArea ? pArea->GetNearestPoint(Vector2D(vLocalOrigin.x, vLocalOrigin.y)).z : 0.f;
-	const bool bOnNavMesh = pArea
+	const bool bOnLegacyMesh = pArea
 		&& pArea->IsOverlapping(vLocalOrigin)
 		&& flAreaSurface <= vLocalOrigin.z + PLAYER_STEP_HEIGHT
 		&& (!pLocal->OnSolid() || flAreaSurface >= vLocalOrigin.z - PLAYER_STEP_HEIGHT * 2.f);
+	const bool bOnNavMesh = (v2 && F::NavEngineV2.IsReady())
+		? F::NavEngineV2.HasNavmeshNear(vLocalOrigin)
+		: bOnLegacyMesh;
 
 	if (bOnNavMesh || IsPathing())
 		m_tOffMeshTimer.Update();

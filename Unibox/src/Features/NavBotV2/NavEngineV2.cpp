@@ -6532,7 +6532,7 @@ void CNavEngineV2::BuildSpatialGrid()
 
 bool CNavEngineV2::QueryNearestSurface(float flX, float flY, float flMinZ, float flMaxZ, float flRadiusXY,
 	uint32_t uIgnoreNode, uint32_t& uOutNode, Vector& vOutPoint, float& flOutDistXY,
-	std::span<const NavV2Floor_t> floors) const
+	std::span<const NavV2Floor_t> floors, bool bOnlyKept) const
 {
 	const auto* pAttached = m_pAttachedRuntime.get();
 	const bool bHasAttached = pAttached && !pAttached->m_vPads.empty();
@@ -6556,7 +6556,7 @@ bool CNavEngineV2::QueryNearestSurface(float flX, float flY, float flMinZ, float
 	{
 		if (uNode == uIgnoreNode || uNode >= m_vNodeTile.size())
 			return;
-		if (fIsAttachedNode(uNode) && (uNode >= m_vNodeKeep.size() || !m_vNodeKeep[uNode]))
+		if ((bOnlyKept || fIsAttachedNode(uNode)) && (uNode >= m_vNodeKeep.size() || !m_vNodeKeep[uNode]))
 			return;
 		const uint32_t uTile = m_vNodeTile[uNode];
 		const uint32_t uTri = m_vNodeTri[uNode];
@@ -6569,7 +6569,7 @@ bool CNavEngineV2::QueryNearestSurface(float flX, float flY, float flMinZ, float
 		if (!floors.empty()) point.z = NavV2FloorHeight(point, floors);
 		if (point.z < flMinZ || point.z > flMaxZ)
 			return;
-		const float flDz = std::fabs(cp.m_flZ - flIdealZ);
+		const float flDz = std::fabs(point.z - flIdealZ);
 		const float flEps = 1e-3f;
 		const bool bBetter = cp.m_flDist2 < flBest2 - flEps
 			|| (std::fabs(cp.m_flDist2 - flBest2) <= flEps && flDz < flBestDz - flEps);

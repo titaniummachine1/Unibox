@@ -561,7 +561,7 @@ bool CNavEngineV2::ValidateCorridor(const Vector& vStart, std::span<const NavV2W
 		Vector vSnap{};
 		float flDist = 0.f;
 		if (!graph.QueryNearestSurface(wp.pos.x, wp.pos.y, wp.pos.z - 72.f, wp.pos.z + graph.m_flStepHeight + 8.f,
-			36.f, kNavV2NoNode, uNode, vSnap, flDist, m_floors))
+			36.f, kNavV2NoNode, uNode, vSnap, flDist, m_floors, true))
 			return false;
 		if (uNode >= graph.m_vNodeKeep.size() || !graph.m_vNodeKeep[uNode])
 			return false;
@@ -771,13 +771,13 @@ bool CNavEngineV2::HasNavmeshNear(const Vector& vPos, float flXYTolerance, float
 	Vector vPoint{};
 	float flDist = 0.f;
 	if (!graph.QueryNearestSurface(vPos.x, vPos.y, vPos.z - flZTolerance, vPos.z + flZTolerance, flXYTolerance,
-		kNavV2NoNode, uNode, vPoint, flDist, m_floors))
+		kNavV2NoNode, uNode, vPoint, flDist, m_floors, true))
 		return false;
-	return uNode < graph.m_vNodeKeep.size() && graph.m_vNodeKeep[uNode];
+	return true;
 }
 
 bool CNavEngineV2::SnapToRoutingSurface(const Vector& p, uint32_t& node, Vector& point, float flDrop,
-	uint32_t uOnlyComp, int iAllowPad, bool bDestination) const
+	uint32_t uOnlyComp, int iAllowPad, bool bDestination, float flRadiusXY) const
 {
 	if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return false;
 	const auto* pAttached = m_pAttachedRuntime.get();
@@ -785,7 +785,6 @@ bool CNavEngineV2::SnapToRoutingSurface(const Vector& p, uint32_t& node, Vector&
 	if ((m_iSpatialW <= 0 || m_iSpatialH <= 0 || m_vSpatialOffsets.empty()) && !bHasAttached) return false;
 	const float flMinZ = p.z - flDrop;
 	const float flMaxZ = p.z + m_flStepHeight + 4.f;
-	const float flRadiusXY = 48.f;
 	float flBest2 = flRadiusXY * flRadiusXY + 1.f;
 	float flBestDz = FLT_MAX;
 	bool bFound = false;
@@ -865,19 +864,20 @@ bool CNavEngineV2::FindPathImpl(const Vector& start, const Vector& goal, std::ve
 		return NavV2AttachedPadOwner(m_pAttachedRuntime.get(), uNode);
 	};
 	auto snap = [&](const Vector& p, uint32_t& node, Vector& point, float flDrop = 72.f, uint32_t uOnlyComp = UINT32_MAX,
-		int iAllowPad = -1, bool bDestination = false) -> bool
+		int iAllowPad = -1, bool bDestination = false, float flRadiusXY = 48.f) -> bool
 	{
-		return SnapToRoutingSurface(p, node, point, flDrop, uOnlyComp, iAllowPad, bDestination);
+		return SnapToRoutingSurface(p, node, point, flDrop, uOnlyComp, iAllowPad, bDestination, flRadiusXY);
 	};
 	uint32_t src, dst;
 	Vector a, b;
 	// Goal positions can be model centers above their walkable floor (e.g. a
-	// payload cart origin ~97hu above the track). Try the normal drop window
-	// first, then a downward-only fallback for elevated world objectives.
+	// payload cart origin ~97hu above the track) or slightly outside the 24hu
+	// eroded navmesh border. Try the tight snap first, then wider fallbacks.
 	if (!snap(start, src, a)) return false;
 	const int iStartPad = fPadIndexForNavNode(src);
 	if (!snap(goal, dst, b, 72.f, UINT32_MAX, iStartPad, true)
-		&& !snap(goal, dst, b, 256.f, UINT32_MAX, iStartPad, true))
+		&& !snap(goal, dst, b, 256.f, UINT32_MAX, iStartPad, true)
+		&& !snap(goal, dst, b, 256.f, UINT32_MAX, iStartPad, true, 128.f))
 		return false;
 	{
 		const bool bStartPad = fPadIndexForNavNode(src) >= 0;

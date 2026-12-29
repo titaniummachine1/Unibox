@@ -476,7 +476,8 @@ private:
 		const std::vector<DoorAccess_t>& access, const std::atomic<bool>* pCancel = nullptr,
 		const std::vector<float>* pNodeHazardCosts = nullptr) const;
 	bool SnapToRoutingSurface(const Vector& p, uint32_t& node, Vector& point, float flDrop = 72.f,
-		uint32_t uOnlyComp = UINT32_MAX, int iAllowPad = -1, bool bDestination = false) const;
+		uint32_t uOnlyComp = UINT32_MAX, int iAllowPad = -1, bool bDestination = false,
+		float flRadiusXY = 48.f) const;
 	std::shared_ptr<CNavEngineV2> m_cutGraph;
 	struct V2PathWorker_t;
 	std::unique_ptr<V2PathWorker_t> m_pPathWorker;
@@ -599,7 +600,7 @@ private:
 	void GenerateOffMeshLinks(const std::vector<NavV2Link_t>& seamJumps);
 	bool QueryNearestSurface(float flX, float flY, float flMinZ, float flMaxZ, float flRadiusXY,
 		uint32_t uIgnoreNode, uint32_t& uOutNode, Vector& vOutPoint, float& flOutDistXY,
-		std::span<const NavV2Floor_t> floors = {}) const;
+		std::span<const NavV2Floor_t> floors = {}, bool bOnlyKept = false) const;
 	bool IsDirectNeighbor(uint32_t uFrom, uint32_t uTo) const;
 	void PruneComponents();
 	void UpdateVisualCache(const CNavEngineV2& graph, CTFPlayer* local);
