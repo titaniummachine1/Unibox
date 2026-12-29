@@ -417,6 +417,27 @@ bool CNavEngineV2::ValidateCorridor(const Vector& vStart, std::span<const NavV2W
 	const auto& graph = m_cutGraph ? *m_cutGraph : *this;
 	if (!graph.m_uNodeCount || graph.m_offsets.size() != graph.m_uNodeCount + 1)
 		return false;
+	auto fDoorBlocked = [&](const Vector& a, const Vector& b, bool bDirectional) -> bool
+	{
+		for (const auto& active : graph.m_activeDoors)
+		{
+			const auto& d = active.geometry;
+			const float sa = (a - d.center).Dot(d.normal);
+			const float sb = (b - d.center).Dot(d.normal);
+			if ((sa < 0.f && sb < 0.f) || (sa > 0.f && sb > 0.f))
+				continue;
+			if (!IntersectsPane(a, b, d.pane))
+				continue;
+			if (!bDirectional)
+				return true;
+			const uint8_t uDir = (sa < 0.f && sb >= 0.f) ? kNavV2DoorFromNegative
+				: (sa > 0.f && sb <= 0.f) ? kNavV2DoorFromPositive : 0u;
+			if (!uDir || active.doorIndex >= m_doorAccess.size()
+				|| (m_doorAccess[active.doorIndex].directions & uDir) == 0)
+				return true;
+		}
+		return false;
+	};
 	const bool bHasHazards = !m_vStaticHazards.empty() || !m_vDynamicHazards.empty();
 	Vector prev = vStart;
 	for (const auto& wp : vWaypoints)
@@ -426,9 +447,9 @@ bool CNavEngineV2::ValidateCorridor(const Vector& vStart, std::span<const NavV2W
 			prev = wp.action ? wp.landing : wp.pos;
 			continue;
 		}
-		if (CrossesDoor(prev, wp.pos))
+		if (fDoorBlocked(prev, wp.pos, false))
 			return false;
-		if (wp.action && wp.action != kNavV2LinkDoor && CrossesDoor(wp.pos, wp.landing))
+		if (wp.action && fDoorBlocked(wp.pos, wp.landing, wp.action == kNavV2LinkDoor))
 			return false;
 		uint32_t uNode = kNavV2NoNode;
 		Vector vSnap{};
