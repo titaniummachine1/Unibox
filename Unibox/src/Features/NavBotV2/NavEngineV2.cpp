@@ -1551,8 +1551,7 @@ struct CNavEngineV2::V2PathWorker_t
 		const CNavEngineV2* m_pOwner = nullptr;
 		std::shared_ptr<const CNavEngineV2> m_pCutSnapshot;
 		bool m_bOnBase = false;
-		std::vector<NavV2HazardBox_t> m_vStaticHazards;
-		std::vector<NavV2HazardBox_t> m_vDynamicHazards;
+		std::shared_ptr<const std::vector<float>> m_pNodeHazardCosts;
 		std::vector<DoorAccess_t> m_vDoorAccess;
 		std::vector<NavV2Floor_t> m_vFloors;
 		int m_iLocalTeam = 0;
@@ -1568,8 +1567,7 @@ struct CNavEngineV2::V2PathWorker_t
 		const CNavEngineV2* m_pOwner = nullptr;
 		std::shared_ptr<const CNavEngineV2> m_pCutSnapshot;
 		bool m_bOnBase = false;
-		std::vector<NavV2HazardBox_t> m_vStaticHazards;
-		std::vector<NavV2HazardBox_t> m_vDynamicHazards;
+		std::shared_ptr<const std::vector<float>> m_pNodeHazardCosts;
 		std::vector<DoorAccess_t> m_vDoorAccess;
 		int m_iLocalTeam = 0;
 		std::shared_ptr<std::atomic<bool>> m_pCancel;
@@ -1740,9 +1738,10 @@ struct CNavEngineV2::V2PathWorker_t
 				const CNavEngineV2* pGraph = tReq.m_pCutSnapshot ? tReq.m_pCutSnapshot.get() : tReq.m_pOwner;
 				if (pGraph && !tReq.m_pCancel->load(std::memory_order_relaxed))
 				{
+					static const std::vector<NavV2HazardBox_t> s_vNoHazards;
 					tRes.m_bOk = pGraph->FindPathImpl(tReq.m_vStart, tReq.m_vGoal, tRes.m_vPath,
-						tReq.m_vStaticHazards, tReq.m_vDynamicHazards, tReq.m_iLocalTeam,
-						tReq.m_vDoorAccess, tReq.m_pCancel.get());
+						s_vNoHazards, s_vNoHazards, tReq.m_iLocalTeam,
+						tReq.m_vDoorAccess, tReq.m_pCancel.get(), tReq.m_pNodeHazardCosts.get());
 					if (tRes.m_bOk && !tReq.m_vFloors.empty())
 					{
 						for (auto& point : tRes.m_vPath)
@@ -1812,9 +1811,11 @@ struct CNavEngineV2::V2PathWorker_t
 						if (!vTargetNodes.empty())
 						{
 							std::vector<float> vCosts;
+							static const std::vector<NavV2HazardBox_t> s_vNoHazards;
 							if (pGraph->ComputeCostFieldImpl(tReq.m_vStart, vCosts,
-								tReq.m_vStaticHazards, tReq.m_vDynamicHazards, tReq.m_iLocalTeam,
-								tReq.m_vDoorAccess, FLT_MAX, tReq.m_pCancel.get(), vTargetNodes))
+								s_vNoHazards, s_vNoHazards, tReq.m_iLocalTeam,
+								tReq.m_vDoorAccess, FLT_MAX, tReq.m_pCancel.get(), vTargetNodes,
+								tReq.m_pNodeHazardCosts.get()))
 							{
 								for (size_t i = 0; i < vGoalNodes.size(); ++i)
 								{
@@ -1897,8 +1898,7 @@ bool CNavEngineV2::SubmitPath(uint64_t uRequestId, uint64_t uWorldGeneration, co
 	{
 		tReq.m_bOnBase = true;
 	}
-	tReq.m_vStaticHazards = m_vStaticHazards;
-	tReq.m_vDynamicHazards = m_vDynamicHazards;
+	tReq.m_pNodeHazardCosts = GetNodeHazardCosts(m_cutGraph ? *m_cutGraph : *this);
 	tReq.m_vDoorAccess.resize(m_doorAccess.size());
 	for (size_t i = 0; i < m_doorAccess.size(); ++i)
 		tReq.m_vDoorAccess[i].directions = m_doorAccess[i].directions;
@@ -1928,8 +1928,7 @@ bool CNavEngineV2::SubmitReachability(const Vector& vStart, const std::vector<Ve
 	{
 		tReq.m_bOnBase = true;
 	}
-	tReq.m_vStaticHazards = m_vStaticHazards;
-	tReq.m_vDynamicHazards = m_vDynamicHazards;
+	tReq.m_pNodeHazardCosts = GetNodeHazardCosts(m_cutGraph ? *m_cutGraph : *this);
 	tReq.m_vDoorAccess.resize(m_doorAccess.size());
 	for (size_t i = 0; i < m_doorAccess.size(); ++i)
 		tReq.m_vDoorAccess[i].directions = m_doorAccess[i].directions;
@@ -1989,6 +1988,10 @@ void CNavEngineV2::CancelBakeAndJoin()
 	m_vStaticHazards.clear();
 	m_vDynamicHazards.clear();
 	m_vHardHazardCanonical.clear();
+	m_pNodeHazardCosts.reset();
+	m_wHazardCostCut.reset();
+	m_bHazardCostOnBase = false;
+	++m_uHazardCostRevision;
 	m_iLocalTeam = 0;
 	m_closedDoors.clear();
 	m_doorways.clear();
@@ -3960,6 +3963,8 @@ void CNavEngineV2::RevalidateScriptObstacle(ScriptObstacle_t& obstacle, int iObs
 void CNavEngineV2::ParseHazards(const std::string& sEntities, const std::string&)
 {
 	m_vStaticHazards.clear();
+	m_pNodeHazardCosts.reset();
+	++m_uHazardCostRevision;
 	if (sEntities.empty())
 	{
 		UpdateHardHazardRevision();
@@ -4131,6 +4136,8 @@ void CNavEngineV2::RefreshDynamicHazards()
 		if (m_vDynamicHazards.empty())
 			return;
 		m_vDynamicHazards.clear();
+		m_pNodeHazardCosts.reset();
+		++m_uHazardCostRevision;
 		UpdateHardHazardRevision();
 		return;
 	}
@@ -4141,6 +4148,8 @@ void CNavEngineV2::RefreshDynamicHazards()
 		if (m_vDynamicHazards.empty())
 			return;
 		m_vDynamicHazards.clear();
+		m_pNodeHazardCosts.reset();
+		++m_uHazardCostRevision;
 		UpdateHardHazardRevision();
 		return;
 	}
@@ -4177,6 +4186,8 @@ void CNavEngineV2::RefreshDynamicHazards()
 	if (bSame)
 		return;
 	m_vDynamicHazards.swap(vNext);
+	m_pNodeHazardCosts.reset();
+	++m_uHazardCostRevision;
 	UpdateHardHazardRevision();
 }
 
@@ -4460,6 +4471,8 @@ void CNavEngineV2::BeginMapLoad()
 	CollectAnchors(sEntities, true);
 	ParseHazards(sEntities, m_sMapName);
 	m_vDynamicHazards.clear();
+	m_pNodeHazardCosts.reset();
+	++m_uHazardCostRevision;
 	// Never reuse a bake made without the same inline collision geometry.
 	m_uParamsHash = ComputeParamsHash(m_flStepHeight);
 	for (const auto& [lo, hi] : m_vPanes)

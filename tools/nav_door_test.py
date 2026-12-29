@@ -218,6 +218,7 @@ std::vector<ParentedVisual> g_vParentedDoorVisuals;
     source += excerpt(ENGINE, "bool CNavEngineV2::TriggerTeamMatches(", "// Consume door events")
     source += excerpt(ENGINE, "void CNavEngineV2::RefreshDoorAccess(", "void CNavEngineV2::RevalidateScriptObstacle(")
     source += excerpt(ROUTING, "bool CNavEngineV2::IntersectsPane(", "// While a cut graph is published")
+    source += excerpt(ROUTING, "std::shared_ptr<const std::vector<float>> CNavEngineV2::GetNodeHazardCosts(", "bool CNavEngineV2::ComputeCostFieldImpl(")
     source += excerpt(ROUTING, "bool CNavEngineV2::FindPath(", "bool CNavEngineV2::HasNavmeshNear(")
     source += excerpt(ROUTING, "bool CNavEngineV2::SnapToRoutingSurface(", "bool CNavEngineV2::ValidateAttachedTransition(")
     source += r'''
@@ -258,7 +259,8 @@ bool NavV2TraceClearDrop(const Vector&,const Vector&){return true;}
 '''
     source += excerpt(ENGINE, 'void CNavEngineV2::AssignNodeIds()', 'void CNavEngineV2::BuildEdgeData()')
     source += excerpt(ENGINE, 'void CNavEngineV2::BuildEdgeData()', 'bool CNavEngineV2::ApplyAttachedPads(')
-    source += excerpt(ROUTING, 'void CNavEngineV2::ReleaseBaseRouting()', 'bool CNavEngineV2::FindPath(')
+    source += excerpt(ROUTING, 'void CNavEngineV2::ReleaseBaseRouting()', 'std::shared_ptr<const std::vector<float>> CNavEngineV2::GetNodeHazardCosts(')
+    source += excerpt(ROUTING, 'bool CNavEngineV2::ComputeCostFieldImpl(', 'bool CNavEngineV2::FindPath(')
     source += excerpt(ENGINE, 'void CNavEngineV2::BuildNodeLookup()', 'bool CNavEngineV2::IsDirectNeighbor(')
     source += excerpt(ENGINE, 'bool CNavEngineV2::IsDirectNeighbor(', 'void CNavEngineV2::GenerateOffMeshLinks(')
     links = excerpt(ENGINE, 'void CNavEngineV2::GenerateOffMeshLinks(', 'void CNavEngineV2::PruneComponents()')

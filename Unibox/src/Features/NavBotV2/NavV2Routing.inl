@@ -273,11 +273,106 @@ void CNavEngineV2::EnsureBaseRouting()
 		BuildRoutingGraph();
 }
 
+std::shared_ptr<const std::vector<float>> CNavEngineV2::GetNodeHazardCosts(const CNavEngineV2& graph) const
+{
+	if (m_vStaticHazards.empty() && m_vDynamicHazards.empty())
+	{
+		m_pNodeHazardCosts.reset();
+		return nullptr;
+	}
+	if (!graph.m_uNodeCount)
+		return nullptr;
+	const bool bOnBase = (&graph == this);
+	const bool bSameGraph = bOnBase ? m_bHazardCostOnBase
+		: (!m_bHazardCostOnBase && !m_wHazardCostCut.expired() && m_wHazardCostCut.lock().get() == &graph);
+	if (m_pNodeHazardCosts && bSameGraph
+		&& m_uHazardCostBuildRev == m_uHazardCostRevision
+		&& m_iHazardCostTeam == m_iLocalTeam
+		&& m_uHazardCostGraphRev == graph.m_revision
+		&& m_uHazardCostNodeCount == graph.m_uNodeCount)
+		return m_pNodeHazardCosts;
+
+	auto pCosts = std::make_shared<std::vector<float>>(graph.m_uNodeCount, 0.f);
+	auto& vCosts = *pCosts;
+	auto fStampNode = [&](uint32_t uNode, const NavV2HazardBox_t& box)
+	{
+		if (uNode >= graph.m_uNodeCount || uNode >= graph.m_vNodeTile.size() || uNode >= graph.m_vNodeTri.size())
+			return;
+		if (!std::isfinite(vCosts[uNode]))
+			return;
+		const uint32_t uTile = graph.m_vNodeTile[uNode];
+		const uint32_t uTri = graph.m_vNodeTri[uNode];
+		if (uTile >= graph.m_vTiles.size() || uTri >= graph.m_vTiles[uTile].m_vTris.size())
+			return;
+		const auto& t = graph.m_vTiles[uTile].m_vTris[uTri];
+		const Vector c = (t.m_vA + t.m_vB + t.m_vC) / 3.f;
+		if (c.x < box.m_vMins.x || c.x > box.m_vMaxs.x
+			|| c.y < box.m_vMins.y || c.y > box.m_vMaxs.y
+			|| c.z < box.m_vMins.z || c.z > box.m_vMaxs.z)
+			return;
+		if (!std::isfinite(box.m_flCost))
+			vCosts[uNode] = std::numeric_limits<float>::infinity();
+		else
+			vCosts[uNode] = std::max(vCosts[uNode], box.m_flCost);
+	};
+	const bool bHasGrid = graph.m_iSpatialW > 0 && graph.m_iSpatialH > 0 && !graph.m_vSpatialOffsets.empty();
+	auto fStampList = [&](const std::vector<NavV2HazardBox_t>& list)
+	{
+		for (const auto& box : list)
+		{
+			if (box.m_iTeamMask && m_iLocalTeam > 0 && !(box.m_iTeamMask & (1 << m_iLocalTeam)))
+				continue;
+			if (bHasGrid)
+			{
+				const int x0 = std::clamp(int(std::floor((box.m_vMins.x - graph.m_flSpatialMinX) / kSpatialCell)), 0, graph.m_iSpatialW - 1);
+				const int x1 = std::clamp(int(std::floor((box.m_vMaxs.x - graph.m_flSpatialMinX) / kSpatialCell)), 0, graph.m_iSpatialW - 1);
+				const int y0 = std::clamp(int(std::floor((box.m_vMins.y - graph.m_flSpatialMinY) / kSpatialCell)), 0, graph.m_iSpatialH - 1);
+				const int y1 = std::clamp(int(std::floor((box.m_vMaxs.y - graph.m_flSpatialMinY) / kSpatialCell)), 0, graph.m_iSpatialH - 1);
+				for (int y = y0; y <= y1; ++y)
+				{
+					for (int x = x0; x <= x1; ++x)
+					{
+						const size_t uCell = size_t(y) * graph.m_iSpatialW + size_t(x);
+						const uint32_t uBeg = graph.m_vSpatialOffsets[uCell];
+						const uint32_t uEnd = graph.m_vSpatialOffsets[uCell + 1];
+						for (uint32_t k = uBeg; k < uEnd; ++k)
+							fStampNode(graph.m_vSpatialNodes[k], box);
+					}
+				}
+				if (graph.m_pAttachedRuntime)
+					for (const auto& pad : graph.m_pAttachedRuntime->m_vPads)
+						for (uint32_t n = pad.m_uNodeBase; n < pad.m_uNodeBase + pad.m_uNodeCount; ++n)
+							fStampNode(n, box);
+			}
+			else
+			{
+				for (uint32_t n = 0; n < graph.m_uNodeCount; ++n)
+					fStampNode(n, box);
+			}
+		}
+	};
+	fStampList(m_vStaticHazards);
+	fStampList(m_vDynamicHazards);
+
+	m_pNodeHazardCosts = pCosts;
+	m_bHazardCostOnBase = bOnBase;
+	if (bOnBase)
+		m_wHazardCostCut.reset();
+	else
+		m_wHazardCostCut = m_cutGraph;
+	m_uHazardCostGraphRev = graph.m_revision;
+	m_uHazardCostNodeCount = graph.m_uNodeCount;
+	m_uHazardCostBuildRev = m_uHazardCostRevision;
+	m_iHazardCostTeam = m_iLocalTeam;
+	return pCosts;
+}
+
 bool CNavEngineV2::ComputeCostFieldImpl(const Vector& vStart, std::vector<float>& vOutCosts,
 	const std::vector<NavV2HazardBox_t>& vStaticHazards, const std::vector<NavV2HazardBox_t>& vDynamicHazards,
 	int iLocalTeam, const std::vector<DoorAccess_t>& access, float flMaxCost,
 	const std::atomic<bool>* pCancel,
-	std::span<const uint32_t> vTargetNodes) const
+	std::span<const uint32_t> vTargetNodes,
+	const std::vector<float>* pNodeHazardCosts) const
 {
 	vOutCosts.clear();
 	if (access.size() != m_uDoorRegistryCount)
@@ -313,7 +408,8 @@ bool CNavEngineV2::ComputeCostFieldImpl(const Vector& vStart, std::vector<float>
 		vNodePos.resize(m_uNodeCount);
 	auto fCmp = [](const NodeHeapItem_t& x, const NodeHeapItem_t& y) { return x.m_flCost > y.m_flCost; };
 	auto tri = [&](uint32_t n) -> const NavV2Tri_t& { return m_vTiles[m_vNodeTile[n]].m_vTris[m_vNodeTri[n]]; };
-	const bool bHasHazards = !vStaticHazards.empty() || !vDynamicHazards.empty();
+	const bool bUseNodeHazards = pNodeHazardCosts && pNodeHazardCosts->size() == m_uNodeCount;
+	const bool bHasHazards = bUseNodeHazards || !vStaticHazards.empty() || !vDynamicHazards.empty();
 
 	vOutCosts[src] = 0.f;
 	vNodePos[src] = a;
@@ -362,14 +458,23 @@ bool CNavEngineV2::ComputeCostFieldImpl(const Vector& vStart, std::vector<float>
 				float ng = ngBase;
 				if (bHasHazards)
 				{
-					const auto& tDest = tri(arc.to);
-					const Vector vDestCenter = (tDest.m_vA + tDest.m_vB + tDest.m_vC) / 3.f;
-					const float flHazard = NavV2HazardCost(vStaticHazards, vDynamicHazards, iLocalTeam, vDestCenter);
+					float flHazard = 0.f;
+					if (bUseNodeHazards)
+						flHazard = (*pNodeHazardCosts)[arc.to];
+					else
+					{
+						const auto& tDest = tri(arc.to);
+						const Vector vDestCenter = (tDest.m_vA + tDest.m_vB + tDest.m_vC) / 3.f;
+						flHazard = NavV2HazardCost(vStaticHazards, vDynamicHazards, iLocalTeam, vDestCenter);
+					}
 					if (!std::isfinite(flHazard))
 						return true;
-					ng = ngBase + std::min(flHazard * 0.25f, 2000.f);
-					if (ng > flMaxCost || ng >= vOutCosts[arc.to])
-						return true;
+					if (flHazard > 0.f)
+					{
+						ng = ngBase + std::min(flHazard * 0.25f, 2000.f);
+						if (ng > flMaxCost || ng >= vOutCosts[arc.to])
+							return true;
+					}
 				}
 				vOutCosts[arc.to] = ng;
 				vNodePos[arc.to] = exit;
@@ -388,7 +493,8 @@ bool CNavEngineV2::ComputeCostField(const Vector& vStart, std::vector<float>& vO
 	if (!DoorTopologyUsable())
 		return false;
 	const auto& graph = m_cutGraph ? *m_cutGraph : *this;
-	return graph.ComputeCostFieldImpl(vStart, vOutCosts, m_vStaticHazards, m_vDynamicHazards, m_iLocalTeam, m_doorAccess, flMaxCost);
+	const auto pNodeHazards = GetNodeHazardCosts(graph);
+	return graph.ComputeCostFieldImpl(vStart, vOutCosts, m_vStaticHazards, m_vDynamicHazards, m_iLocalTeam, m_doorAccess, flMaxCost, nullptr, {}, pNodeHazards.get());
 }
 
 bool CNavEngineV2::SampleCostField(const std::vector<float>& vCosts, const Vector& vGoal, uint32_t uRevision, float& flOutCost) const
@@ -538,7 +644,9 @@ bool CNavEngineV2::FindNearestPath(const Vector& vStart, std::span<const Vector>
 	vHeap.clear();
 	auto fCmp = [](const NavV2PathHeapEntry_t& x, const NavV2PathHeapEntry_t& y) { return x.m_flF > y.m_flF; };
 	auto tri = [&](uint32_t n) -> const NavV2Tri_t& { return graph.m_vTiles[graph.m_vNodeTile[n]].m_vTris[graph.m_vNodeTri[n]]; };
-	const bool bHasHazards = !m_vStaticHazards.empty() || !m_vDynamicHazards.empty();
+	const auto pNodeHazards = GetNodeHazardCosts(graph);
+	const bool bUseNodeHazards = pNodeHazards && pNodeHazards->size() == uNodes;
+	const bool bHasHazards = bUseNodeHazards;
 
 	// Intrusive per-node target lists so multiple goals on one triangle are all
 	// evaluated using their exact final leg (portal exit -> snapped goal point).
@@ -604,14 +712,15 @@ bool CNavEngineV2::FindNearestPath(const Vector& vStart, std::span<const Vector>
 				float ng = ngBase;
 				if (bHasHazards)
 				{
-					const auto& tDest = tri(arc.to);
-					const Vector vDestCenter = (tDest.m_vA + tDest.m_vB + tDest.m_vC) / 3.f;
-					const float flHazard = NavV2HazardCost(m_vStaticHazards, m_vDynamicHazards, m_iLocalTeam, vDestCenter);
+					const float flHazard = (*pNodeHazards)[arc.to];
 					if (!std::isfinite(flHazard))
 						return true;
-					ng = ngBase + std::min(flHazard * 0.25f, 2000.f);
-					if (tScratch.m_vStamp[arc.to] == uGen && ng >= tScratch.m_vCost[arc.to])
-						return true;
+					if (flHazard > 0.f)
+					{
+						ng = ngBase + std::min(flHazard * 0.25f, 2000.f);
+						if (tScratch.m_vStamp[arc.to] == uGen && ng >= tScratch.m_vCost[arc.to])
+							return true;
+					}
 				}
 				tScratch.m_vStamp[arc.to] = uGen;
 				tScratch.m_vCost[arc.to] = ng;
@@ -633,7 +742,8 @@ bool CNavEngineV2::FindPath(const Vector& start, const Vector& goal, std::vector
 	if (!DoorTopologyUsable())
 		return false;
 	const auto& graph = m_cutGraph ? *m_cutGraph : *this;
-	if (!graph.FindPathImpl(start, goal, path, m_vStaticHazards, m_vDynamicHazards, m_iLocalTeam, m_doorAccess)) return false;
+	const auto pNodeHazards = GetNodeHazardCosts(graph);
+	if (!graph.FindPathImpl(start, goal, path, m_vStaticHazards, m_vDynamicHazards, m_iLocalTeam, m_doorAccess, nullptr, pNodeHazards.get())) return false;
 	// Only emitted waypoints need the live height. A* and funnel stay on the base layer.
 	if (!m_floors.empty())
 	{
@@ -743,7 +853,8 @@ bool CNavEngineV2::SnapToRoutingSurface(const Vector& p, uint32_t& node, Vector&
 
 bool CNavEngineV2::FindPathImpl(const Vector& start, const Vector& goal, std::vector<NavV2Waypoint_t>& path,
 	const std::vector<NavV2HazardBox_t>& vStaticHazards, const std::vector<NavV2HazardBox_t>& vDynamicHazards, int iLocalTeam,
-	const std::vector<DoorAccess_t>& access, const std::atomic<bool>* pCancel) const
+	const std::vector<DoorAccess_t>& access, const std::atomic<bool>* pCancel,
+	const std::vector<float>* pNodeHazardCosts) const
 {
 	path.clear();
 	if (access.size() != m_uDoorRegistryCount) return false;
@@ -834,7 +945,8 @@ bool CNavEngineV2::FindPathImpl(const Vector& start, const Vector& goal, std::ve
 	};
 	fSet(root, 0.f, kNavV2NoNode);
 	fPush((a-b).Length(), 0.f, root);
-	const bool bHasHazards = !vStaticHazards.empty() || !vDynamicHazards.empty();
+	const bool bUseNodeHazards = pNodeHazardCosts && pNodeHazardCosts->size() == m_uNodeCount;
+	const bool bHasHazards = bUseNodeHazards || !vStaticHazards.empty() || !vDynamicHazards.empty();
 	uint32_t last = kNavV2NoNode;
 	uint32_t uPops = 0;
 	while (!vHeap.empty())
@@ -864,13 +976,22 @@ bool CNavEngineV2::FindPathImpl(const Vector& start, const Vector& goal, std::ve
 			float ng = ngBase;
 			if (bHasHazards)
 			{
-				const auto& tDest = tri(arc.to);
-				const Vector vDestCenter = (tDest.m_vA + tDest.m_vB + tDest.m_vC) / 3.f;
-				const float flHazard = NavV2HazardCost(vStaticHazards, vDynamicHazards, iLocalTeam, vDestCenter);
+				float flHazard = 0.f;
+				if (bUseNodeHazards)
+					flHazard = (*pNodeHazardCosts)[arc.to];
+				else
+				{
+					const auto& tDest = tri(arc.to);
+					const Vector vDestCenter = (tDest.m_vA + tDest.m_vB + tDest.m_vC) / 3.f;
+					flHazard = NavV2HazardCost(vStaticHazards, vDynamicHazards, iLocalTeam, vDestCenter);
+				}
 				if (!std::isfinite(flHazard))
 					return;
-				ng = ngBase + std::min(flHazard * 0.25f, 2000.f);
-				if (fSeen(i) && ng >= tScratch.m_vCost[i]) return;
+				if (flHazard > 0.f)
+				{
+					ng = ngBase + std::min(flHazard * 0.25f, 2000.f);
+					if (fSeen(i) && ng >= tScratch.m_vCost[i]) return;
+				}
 			}
 			fSet(i, ng, id);
 			fPush(ng + (exit-b).Length(), ng, i);

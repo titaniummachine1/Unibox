@@ -440,6 +440,15 @@ private:
 	std::vector<NavV2HazardBox_t> m_vDynamicHazards;
 	std::vector<NavV2HazardBox_t> m_vHardHazardCanonical;
 	uint64_t m_uHardHazardRevision = 0;
+	uint64_t m_uHazardCostRevision = 0;
+	mutable std::shared_ptr<const std::vector<float>> m_pNodeHazardCosts;
+	mutable std::weak_ptr<const CNavEngineV2> m_wHazardCostCut;
+	mutable bool m_bHazardCostOnBase = false;
+	mutable uint32_t m_uHazardCostGraphRev = 0;
+	mutable uint32_t m_uHazardCostNodeCount = 0;
+	mutable uint64_t m_uHazardCostBuildRev = 0;
+	mutable int m_iHazardCostTeam = 0;
+	std::shared_ptr<const std::vector<float>> GetNodeHazardCosts(const CNavEngineV2& graph) const;
 	void UpdateHardHazardRevision();
 	static float NavV2HazardCost(const std::vector<NavV2HazardBox_t>& vStatic,
 		const std::vector<NavV2HazardBox_t>& vDynamic, int iLocalTeam, const Vector& p);
@@ -460,10 +469,12 @@ private:
 		const std::vector<NavV2HazardBox_t>& vStatic, const std::vector<NavV2HazardBox_t>& vDynamic,
 		int iLocalTeam, const std::vector<DoorAccess_t>& access, float flMaxCost = FLT_MAX,
 		const std::atomic<bool>* pCancel = nullptr,
-		std::span<const uint32_t> vTargetNodes = {}) const;
+		std::span<const uint32_t> vTargetNodes = {},
+		const std::vector<float>* pNodeHazardCosts = nullptr) const;
 	bool FindPathImpl(const Vector& start, const Vector& goal, std::vector<NavV2Waypoint_t>& path,
 		const std::vector<NavV2HazardBox_t>& vStatic, const std::vector<NavV2HazardBox_t>& vDynamic, int iLocalTeam,
-		const std::vector<DoorAccess_t>& access, const std::atomic<bool>* pCancel = nullptr) const;
+		const std::vector<DoorAccess_t>& access, const std::atomic<bool>* pCancel = nullptr,
+		const std::vector<float>* pNodeHazardCosts = nullptr) const;
 	bool SnapToRoutingSurface(const Vector& p, uint32_t& node, Vector& point, float flDrop = 72.f,
 		uint32_t uOnlyComp = UINT32_MAX, int iAllowPad = -1, bool bDestination = false) const;
 	std::shared_ptr<CNavEngineV2> m_cutGraph;
