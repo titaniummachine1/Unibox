@@ -24,6 +24,10 @@
 #include "../Features/NavBot/NavEngine.h"
 #include "../Features/Misc/AutoParty/AutoParty.h"
 #include "../Features/Commands/Commands.h"
+#include "../Features/NavBotV2/NavEngineV2.h"
+#include "../Features/NavBot/Objectives.h"
+#include "../Features/NavBot/WorldTracker.h"
+#include "../Features/NavBot/Jobs/NavBotJobs.h"
 #ifndef TEXTMODE
 #include "../Features/ImGui/Overlay/CaptureOverlay.h"
 #include "../Features/ImGui/Render.h"
@@ -38,6 +42,21 @@
 #include "../Features/Misc/NamedPipe/NamedPipe.h"
 #endif
 #include "../Utils/Hash/FNV1A.h"
+#include "../Utils/AmalgamCli.h"
+#ifndef TEXTMODE
+#include <atomic>
+#include <condition_variable>
+#include <cmath>
+#include <cstdio>
+#include <deque>
+#include <fstream>
+#include <mutex>
+#include <sstream>
+#include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#endif
 
 #include <Psapi.h>
 #include <TlHelp32.h>
@@ -187,6 +206,9 @@ void CCore::Load()
 #ifdef TEXTMODE
 	F::NamedPipe.Initialize();
 #endif
+#ifndef TEXTMODE
+	AmalgamCli::Initialize();
+#endif
 
 	{
 		SDK::Output("init", "Waiting for TF2 modules and client initialization", INFO_COLOR, OUTPUT_DEBUG);
@@ -290,6 +312,7 @@ void CCore::Load()
 			return;
 		}
 	}
+	F::NavEngineV2.InstallEntityProxyHooks();
 	I::EngineClient->ClientCmd_Unrestricted("exec catexec");
 	if (I::EngineClient->IsInGame() && I::BSPData && I::BSPData->numbrushes > 0 && I::MDLCache && I::MDLCache->m_bConnected)
 		F::World.Cache();
@@ -322,8 +345,12 @@ CCore::UnloadResult_t CCore::Unload()
 #ifdef TEXTMODE
 	F::NamedPipe.Shutdown();
 #endif
+#ifndef TEXTMODE
+	AmalgamCli::Shutdown();
+#endif
 	if (m_bFailed)
 	{
+		CNavEngineV2::UninstallEntityProxyHooks();
 		SDK::Output("unibox", "Load failed; releasing module", ERROR_COLOR, OUTPUT_DEBUG);
 		LogFailText();
 		return UnloadResult_t::Unloaded;
@@ -404,11 +431,530 @@ CCore::UnloadResult_t CCore::Unload()
 	H::ConVars.Restore();
 	if (m_bFailedLate || bUnloadFailed)
 	{
+		if (!bUnloadFailed)
+			CNavEngineV2::UninstallEntityProxyHooks();
 		SDK::Output("unibox", bUnloadFailed ? "Unload failed; retaining module" : "Load failed; releasing module", ERROR_COLOR, OUTPUT_DEBUG);
 		LogFailText();
 		return bUnloadFailed ? UnloadResult_t::Retain : UnloadResult_t::Unloaded;
 	}
-
+	CNavEngineV2::UninstallEntityProxyHooks();
 	SDK::Output("unibox", "Unloaded", INFO_COLOR, OUTPUT_CONSOLE | OUTPUT_DEBUG);
 	return UnloadResult_t::Unloaded;
 }
+
+#ifndef TEXTMODE
+namespace
+{
+	constexpr const char* kAmalgamCliPipe = "\\\\.\\pipe\\amalgam_cli";
+	enum class CliReqType { Cmd, Pos, State, Shot, NavBench, NavPath, NavNear };
+	struct CliReq_t
+	{
+		uint64_t m_uId = 0;
+		CliReqType m_eType = CliReqType::Cmd;
+		std::string m_sArg;
+		uint64_t m_uMapEpoch = 0;
+	};
+
+	std::atomic<bool> g_bCliRunning{ false };
+	std::thread g_tCliThread;
+	std::mutex g_tCliMutex;
+	std::condition_variable g_tCliCv;
+	std::deque<CliReq_t> g_vCliQueued;
+	std::deque<CliReq_t> g_vCliNavQueued;
+	std::deque<CliReq_t> g_vCliShots;
+	std::unordered_map<uint64_t, std::string> g_mCliResponses;
+	std::unordered_set<uint64_t> g_sCliExpired;
+	std::atomic<uint64_t> g_uCliMapEpoch{ 0 };
+	uint64_t g_uCliNextId = 1;
+
+	bool IsNavCliType(CliReqType eType)
+	{
+		return eType == CliReqType::NavBench || eType == CliReqType::NavPath || eType == CliReqType::NavNear;
+	}
+
+	void ResolveCli(uint64_t uId, std::string sResult)
+	{
+		if (!uId)
+			return;
+		{
+			std::lock_guard tLock(g_tCliMutex);
+			if (g_sCliExpired.erase(uId))
+				return;
+			g_mCliResponses[uId] = std::move(sResult);
+		}
+		g_tCliCv.notify_all();
+	}
+
+	uint64_t EnqueueCli(CliReqType eType, std::string sArg, bool bResponse)
+	{
+		std::lock_guard tLock(g_tCliMutex);
+		CliReq_t tReq;
+		tReq.m_uId = bResponse ? g_uCliNextId++ : 0;
+		tReq.m_eType = eType;
+		tReq.m_sArg = std::move(sArg);
+		tReq.m_uMapEpoch = g_uCliMapEpoch.load(std::memory_order_acquire);
+		const uint64_t uId = tReq.m_uId;
+		if (IsNavCliType(eType))
+			g_vCliNavQueued.push_back(std::move(tReq));
+		else
+			g_vCliQueued.push_back(std::move(tReq));
+		return uId;
+	}
+
+	std::string WaitCli(uint64_t uId, int iTimeoutMs)
+	{
+		std::unique_lock tLock(g_tCliMutex);
+		auto fReady = [&] { return g_mCliResponses.find(uId) != g_mCliResponses.end() || !g_bCliRunning.load(std::memory_order_acquire); };
+		if (!g_tCliCv.wait_for(tLock, std::chrono::milliseconds(iTimeoutMs), fReady))
+		{
+			// Remove a still-queued request so timeouts do not accumulate work.
+			bool bRemoved = false;
+			auto fErase = [&](std::deque<CliReq_t>& q)
+			{
+				for (auto it = q.begin(); it != q.end(); ++it)
+					if (it->m_uId == uId)
+					{
+						q.erase(it);
+						bRemoved = true;
+						break;
+					}
+			};
+			fErase(g_vCliQueued);
+			fErase(g_vCliNavQueued);
+			fErase(g_vCliShots);
+			if (!bRemoved)
+				g_sCliExpired.insert(uId);
+			g_mCliResponses.erase(uId);
+			return "ERR timeout";
+		}
+		auto it = g_mCliResponses.find(uId);
+		if (it == g_mCliResponses.end())
+			return "ERR unloading";
+		std::string sResult = std::move(it->second);
+		g_mCliResponses.erase(it);
+		return sResult;
+	}
+
+	bool WriteCliBmp(const std::string& sPath, int iW, int iH, const std::vector<unsigned char>& vRgb)
+	{
+		std::ofstream tFile(sPath, std::ios::binary);
+		if (!tFile)
+			return false;
+		const int iRowSize = (iW * 3 + 3) & ~3;
+		BITMAPFILEHEADER tFileHeader{};
+		BITMAPINFOHEADER tInfoHeader{};
+		tFileHeader.bfType = 0x4D42;
+		tFileHeader.bfOffBits = sizeof(tFileHeader) + sizeof(tInfoHeader);
+		tFileHeader.bfSize = tFileHeader.bfOffBits + DWORD(iRowSize) * DWORD(iH);
+		tInfoHeader.biSize = sizeof(tInfoHeader);
+		tInfoHeader.biWidth = iW;
+		tInfoHeader.biHeight = iH;
+		tInfoHeader.biPlanes = 1;
+		tInfoHeader.biBitCount = 24;
+		tInfoHeader.biCompression = BI_RGB;
+		tInfoHeader.biSizeImage = DWORD(iRowSize) * DWORD(iH);
+		tFile.write(reinterpret_cast<const char*>(&tFileHeader), sizeof(tFileHeader));
+		tFile.write(reinterpret_cast<const char*>(&tInfoHeader), sizeof(tInfoHeader));
+		std::vector<unsigned char> vRow(size_t(iRowSize), 0);
+		for (int y = 0; y < iH; ++y)
+		{
+			const unsigned char* pSrc = vRgb.data() + size_t(iH - 1 - y) * size_t(iW) * 3;
+			for (int x = 0; x < iW; ++x)
+			{
+				vRow[size_t(x) * 3 + 0] = pSrc[size_t(x) * 3 + 2];
+				vRow[size_t(x) * 3 + 1] = pSrc[size_t(x) * 3 + 1];
+				vRow[size_t(x) * 3 + 2] = pSrc[size_t(x) * 3 + 0];
+			}
+			tFile.write(reinterpret_cast<const char*>(vRow.data()), iRowSize);
+		}
+		return tFile.good();
+	}
+
+	std::string HandleCliLine(const std::string& sLine)
+	{
+		const size_t uSpace = sLine.find(' ');
+		const std::string sCmd = sLine.substr(0, uSpace);
+		const std::string sArg = uSpace == std::string::npos ? std::string() : sLine.substr(uSpace + 1);
+		if (sCmd == "ping")
+			return "PONG";
+		if (sCmd == "cmd")
+		{
+			if (sArg.empty())
+				return "ERR empty cmd";
+			EnqueueCli(CliReqType::Cmd, sArg, false);
+			return "OK";
+		}
+		if (sCmd == "pos")
+		{
+			const uint64_t uId = EnqueueCli(CliReqType::Pos, {}, true);
+			return WaitCli(uId, 2000);
+		}
+		if (sCmd == "navstate")
+		{
+			const uint64_t uId = EnqueueCli(CliReqType::State, {}, true);
+			return WaitCli(uId, 2000);
+		}
+		if (sCmd == "shot")
+		{
+			std::string sPath = sArg;
+			if (sPath.size() >= 2 && sPath.front() == '"' && sPath.back() == '"')
+				sPath = sPath.substr(1, sPath.size() - 2);
+			if (sPath.empty())
+				return "ERR empty path";
+			const uint64_t uId = EnqueueCli(CliReqType::Shot, sPath, true);
+			return WaitCli(uId, 8000);
+		}
+		if (sCmd == "navbench")
+		{
+			const uint64_t uId = EnqueueCli(CliReqType::NavBench, sArg, true);
+			return WaitCli(uId, 30000);
+		}
+		if (sCmd == "navpath" || sCmd == "navnear")
+		{
+			const auto type = sCmd == "navpath" ? CliReqType::NavPath : CliReqType::NavNear;
+			return WaitCli(EnqueueCli(type, sArg, true), 5000);
+		}
+		return "ERR unknown command";
+	}
+
+	void CliPipeThread()
+	{
+		while (g_bCliRunning.load(std::memory_order_acquire))
+		{
+			HANDLE hPipe = CreateNamedPipeA(kAmalgamCliPipe, PIPE_ACCESS_DUPLEX,
+				PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 4096, 4096, 0, nullptr);
+			if (hPipe == INVALID_HANDLE_VALUE)
+			{
+				Sleep(50);
+				continue;
+			}
+			const BOOL bConnected = ConnectNamedPipe(hPipe, nullptr) ? TRUE : GetLastError() == ERROR_PIPE_CONNECTED;
+			if (!g_bCliRunning.load(std::memory_order_acquire))
+			{
+				CloseHandle(hPipe);
+				break;
+			}
+			if (!bConnected)
+			{
+				CloseHandle(hPipe);
+				continue;
+			}
+			std::string sBuffer;
+			char aChunk[1024];
+			while (g_bCliRunning.load(std::memory_order_acquire))
+			{
+				DWORD uRead = 0;
+				if (!ReadFile(hPipe, aChunk, sizeof(aChunk), &uRead, nullptr) || uRead == 0)
+					break;
+				sBuffer.append(aChunk, uRead);
+				size_t uPos = 0;
+				while ((uPos = sBuffer.find('\n')) != std::string::npos)
+				{
+					std::string sLine = sBuffer.substr(0, uPos);
+					sBuffer.erase(0, uPos + 1);
+					if (!sLine.empty() && sLine.back() == '\r')
+						sLine.pop_back();
+					if (sLine.empty())
+						continue;
+					std::string sResponse = HandleCliLine(sLine);
+					sResponse.push_back('\n');
+					DWORD uWritten = 0;
+					WriteFile(hPipe, sResponse.data(), DWORD(sResponse.size()), &uWritten, nullptr);
+				}
+			}
+			FlushFileBuffers(hPipe);
+			DisconnectNamedPipe(hPipe);
+			CloseHandle(hPipe);
+		}
+	}
+}
+
+void AmalgamCli::Initialize()
+{
+	if (g_bCliRunning.exchange(true, std::memory_order_acq_rel))
+		return;
+	g_tCliThread = std::thread(CliPipeThread);
+}
+
+void AmalgamCli::Shutdown()
+{
+	if (!g_bCliRunning.exchange(false, std::memory_order_acq_rel))
+		return;
+	{
+		std::lock_guard tLock(g_tCliMutex);
+		auto fReject = [&](std::deque<CliReq_t>& q)
+		{
+			for (auto& tReq : q)
+				if (tReq.m_uId)
+					g_mCliResponses[tReq.m_uId] = "ERR unloading";
+			q.clear();
+		};
+		fReject(g_vCliQueued);
+		fReject(g_vCliNavQueued);
+		fReject(g_vCliShots);
+	}
+	g_tCliCv.notify_all();
+	HANDLE hDummy = CreateFileA(kAmalgamCliPipe, GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, 0, nullptr);
+	if (hDummy != INVALID_HANDLE_VALUE)
+		CloseHandle(hDummy);
+	if (g_tCliThread.joinable())
+	{
+		const HANDLE hThread = g_tCliThread.native_handle();
+		while (WaitForSingleObject(hThread, 50) == WAIT_TIMEOUT)
+			CancelSynchronousIo(hThread);
+		g_tCliThread.join();
+	}
+	{
+		std::lock_guard tLock(g_tCliMutex);
+		g_mCliResponses.clear();
+		g_sCliExpired.clear();
+		g_uCliMapEpoch.fetch_add(1, std::memory_order_acq_rel);
+	}
+}
+
+void AmalgamCli::ProcessGameThread()
+{
+	std::deque<CliReq_t> vBatch;
+	{
+		std::lock_guard tLock(g_tCliMutex);
+		if (g_vCliQueued.empty())
+			return;
+		vBatch.swap(g_vCliQueued);
+	}
+	for (auto& tReq : vBatch)
+	{
+		if (tReq.m_eType == CliReqType::Cmd)
+		{
+			if (I::EngineClient && !tReq.m_sArg.empty())
+				I::EngineClient->ClientCmd_Unrestricted(tReq.m_sArg.c_str());
+		}
+		else if (tReq.m_eType == CliReqType::Pos)
+		{
+			std::string sResult = "ERR no local player";
+			if (auto pLocal = H::Entities.GetLocal())
+			{
+				const Vector vOrigin = pLocal->GetAbsOrigin();
+				Vec3 vAngles{};
+				if (I::EngineClient)
+					vAngles = I::EngineClient->GetViewAngles();
+				char aBuf[256];
+				snprintf(aBuf, sizeof(aBuf), "pos %.2f %.2f %.2f ang %.2f %.2f %.2f",
+					vOrigin.x, vOrigin.y, vOrigin.z, vAngles.x, vAngles.y, vAngles.z);
+				sResult = aBuf;
+			}
+			ResolveCli(tReq.m_uId, std::move(sResult));
+		}
+		else if (tReq.m_eType == CliReqType::State)
+		{
+			CTFPlayer* pLocal = H::Entities.GetLocal();
+			CTFGameRules* pRules = I::TFGameRules();
+			const Vector vOrigin = pLocal ? pLocal->GetAbsOrigin() : Vector{};
+			int iTeam = pLocal ? pLocal->m_iTeamNum() : 0;
+			const bool bAlive = pLocal && pLocal->IsAlive();
+			const int iRound = pRules ? pRules->m_iRoundState() : -1;
+			const int iWin = pRules ? pRules->m_iWinningTeam() : 0;
+			const bool bWait = pRules && pRules->m_bInWaitingForPlayers();
+			const bool bSetup = pRules && pRules->m_bInSetup();
+			const int iType = pRules ? pRules->m_nGameType() : 0;
+			const int iRounds = pRules ? pRules->m_nRoundsPlayed() : 0;
+			const auto& tObjectives = F::GameObjectiveController;
+			const std::string sStatus = SDK::ConvertWideToUTF8(F::NavBotCapture.m_sCaptureStatus);
+			std::string sResult = std::format(
+				"map={} team={} alive={} hp={} pos={:.0f},{:.0f},{:.0f} dest={:.0f},{:.0f},{:.0f} dbg={:.0f},{:.0f},{:.0f} round={} win={} rounds={} wait={} setup={} type={} mode={} prio={} pathing={} ready={} fail='{}' status='{}' defend={} dooms={} haarp={}",
+				SDK::GetLevelName(), iTeam, bAlive ? 1 : 0, pLocal ? pLocal->m_iHealth() : 0,
+				vOrigin.x, vOrigin.y, vOrigin.z,
+				F::NavEngine.m_vLastDestination.x, F::NavEngine.m_vLastDestination.y, F::NavEngine.m_vLastDestination.z,
+				F::NavBotCapture.m_vDebugTarget.x, F::NavBotCapture.m_vDebugTarget.y, F::NavBotCapture.m_vDebugTarget.z,
+				iRound, iWin, iRounds, bWait ? 1 : 0, bSetup ? 1 : 0,
+				iType, int(tObjectives.m_eGameMode), int(F::NavEngine.m_eCurrentPriority),
+				F::NavEngine.IsPathing() ? 1 : 0, F::NavEngine.IsReady() ? 1 : 0,
+				F::NavEngine.m_sLastFailureReason, sStatus, F::NavBotRoam.m_bDefending ? 1 : 0,
+				tObjectives.m_bDoomsday ? 1 : 0, tObjectives.m_bHaarp ? 1 : 0);
+			const auto& aCPs = F::WorldTracker.GetControlPoints();
+			const int iNumCP = std::clamp(F::WorldTracker.GetNumControlPoints(), 0, int(aCPs.size()));
+			sResult += std::format(" cps={} cp=[", iNumCP);
+			for (int i = 0; i < iNumCP; ++i)
+			{
+				const auto& tCP = aCPs[size_t(i)];
+				if (i) sResult += ';';
+				sResult += std::format("{}:{}:{}:{:.0f}:{}{}",
+					tCP.m_iOwner, tCP.m_iCappingTeam, tCP.m_bValid ? 1 : 0, tCP.m_flCapPerc * 100.f,
+					tCP.m_bCanCap[0] ? 1 : 0, tCP.m_bCanCap[1] ? 1 : 0);
+			}
+			sResult += "] pl=[";
+			bool bFirst = true;
+			for (const auto& tPayload : F::WorldTracker.GetPayloads())
+			{
+				if (!bFirst) sResult += ';';
+				bFirst = false;
+				sResult += std::format("{}:{:.3f}:{}:{}", tPayload.m_iTeam, tPayload.m_flProgress, tPayload.m_iNumCappers, tPayload.m_bBlocked ? 1 : 0);
+			}
+			sResult += "] flags=[";
+			bFirst = true;
+			for (const auto& tFlag : F::WorldTracker.GetFlags())
+			{
+				if (!bFirst) sResult += ';';
+				bFirst = false;
+				sResult += std::format("{}:{}:{}:{}", tFlag.m_iTeam, tFlag.m_iStatus, tFlag.m_iCarrierIdx, tFlag.m_iPointValue);
+			}
+			sResult += ']';
+			sResult += std::format(" anchorWp={} anchorFail={} anchorReplans={} destHandle={} ground={} tick={}",
+				F::NavEngine.GetAnchoredWaypointCount(), F::NavEngine.GetAnchorResolveFailures(),
+				F::NavEngine.GetLostBoardingReplans(), F::NavEngine.ActiveDestinationHandle(),
+				pLocal ? uint32_t(pLocal->m_hGroundEntity().ToInt()) : 0u, I::GlobalVars ? I::GlobalVars->tickcount : -1);
+			sResult += F::NavBotCapture.GetPayloadRideTelemetry();
+			ResolveCli(tReq.m_uId, std::move(sResult));
+		}
+		else if (tReq.m_eType == CliReqType::Shot)
+		{
+			std::lock_guard tLock(g_tCliMutex);
+			g_vCliShots.push_back(std::move(tReq));
+		}
+	}
+}
+
+void AmalgamCli::ProcessNavSimulation()
+{
+	constexpr size_t kMaxNavRequestsPerTick = 4;
+	size_t uProcessed = 0;
+	int iBenchProcessed = 0;
+	while (uProcessed < kMaxNavRequestsPerTick)
+	{
+		CliReq_t tReq;
+		{
+			std::lock_guard tLock(g_tCliMutex);
+			bool bHave = false;
+			while (!g_vCliNavQueued.empty())
+			{
+				tReq = std::move(g_vCliNavQueued.front());
+				g_vCliNavQueued.pop_front();
+				if (g_sCliExpired.erase(tReq.m_uId))
+					continue;
+				bHave = true;
+				break;
+			}
+			if (!bHave)
+				break;
+		}
+		if (tReq.m_eType == CliReqType::NavBench && iBenchProcessed >= 1)
+		{
+			std::lock_guard tLock(g_tCliMutex);
+			g_vCliNavQueued.push_front(std::move(tReq));
+			break;
+		}
+		if (tReq.m_uMapEpoch != g_uCliMapEpoch.load(std::memory_order_acquire))
+		{
+			ResolveCli(tReq.m_uId, "ERR map changed");
+			++uProcessed;
+			continue;
+		}
+		++uProcessed;
+		if (tReq.m_eType == CliReqType::NavBench)
+			++iBenchProcessed;
+		if (tReq.m_eType == CliReqType::NavPath || tReq.m_eType == CliReqType::NavNear)
+		{
+			const bool bPath = tReq.m_eType == CliReqType::NavPath;
+			std::istringstream input(tReq.m_sArg);
+			float values[6]{};
+			bool valid = true;
+			for (int i = 0; i < (bPath ? 6 : 5); ++i)
+				if (!(input >> values[i]) || !std::isfinite(values[i])) valid = false;
+			std::string extra;
+			if (input >> extra) valid = false;
+			if (!valid || (!bPath && (values[3] < 0.f || values[4] < 0.f)))
+			{
+				ResolveCli(tReq.m_uId, bPath ? "ERR usage: navpath sx sy sz gx gy gz" : "ERR usage: navnear x y z xyTolerance zTolerance");
+				continue;
+			}
+			if (!F::NavEngineV2.IsReady())
+			{
+				ResolveCli(tReq.m_uId, "ERR V2 not ready");
+				continue;
+			}
+			const Vector start{ values[0], values[1], values[2] };
+			std::string result = std::format("map={} revision={}", SDK::GetLevelName(), F::NavEngineV2.Revision());
+			if (bPath)
+			{
+				std::vector<NavV2Waypoint_t> path;
+				const bool ok = F::NavEngineV2.FindPath(start, { values[3], values[4], values[5] }, path);
+				result += std::format(" ok={} count={} points=[", ok ? 1 : 0, path.size());
+				for (size_t i = 0; i < path.size(); ++i)
+				{
+					const auto& wp = path[i];
+					if (i) result += ';';
+					result += std::format("{:.3f},{:.3f},{:.3f},{},{},{:.3f},{:.3f},{:.3f}",
+						wp.pos.x, wp.pos.y, wp.pos.z, int(wp.action), wp.crouch ? 1 : 0,
+						wp.landing.x, wp.landing.y, wp.landing.z);
+				}
+				result += ']';
+			}
+			else
+				result += std::format(" keptNavNear={}", F::NavEngineV2.HasNavmeshNear(start, values[3], values[4]) ? 1 : 0);
+			ResolveCli(tReq.m_uId, std::move(result));
+		}
+		else if (tReq.m_eType == CliReqType::NavBench)
+		{
+			int iIterations = 3;
+			try
+			{
+				if (!tReq.m_sArg.empty())
+					iIterations = std::stoi(tReq.m_sArg);
+			}
+			catch (...) {}
+			std::string sResult = F::NavEngine.RunNavBenchmark(iIterations);
+			ResolveCli(tReq.m_uId, std::move(sResult));
+		}
+	}
+}
+
+void AmalgamCli::NotifyLevelShutdown()
+{
+	++g_uCliMapEpoch;
+	std::deque<CliReq_t> vPending;
+	{
+		std::lock_guard tLock(g_tCliMutex);
+		vPending.swap(g_vCliNavQueued);
+	}
+	for (auto& tReq : vPending)
+		ResolveCli(tReq.m_uId, "ERR map changed");
+}
+
+void AmalgamCli::ProcessPresent()
+{
+	CliReq_t tShot;
+	{
+		std::lock_guard tLock(g_tCliMutex);
+		if (g_vCliShots.empty())
+			return;
+		tShot = std::move(g_vCliShots.front());
+		g_vCliShots.pop_front();
+	}
+	std::string sResult = "ERR capture failed";
+	if (I::MaterialSystem)
+	{
+		if (IMatRenderContext* pCtx = I::MaterialSystem->GetRenderContext())
+		{
+			int iW = 0, iH = 0;
+			pCtx->GetRenderTargetDimensions(iW, iH);
+			if (iW <= 0 || iH <= 0)
+				I::MaterialSystem->GetBackBufferDimensions(iW, iH);
+			if (iW > 0 && iH > 0 && iW <= 7680 && iH <= 4320)
+			{
+				std::vector<unsigned char> vRgb(size_t(iW) * size_t(iH) * 3);
+				pCtx->ReadPixels(0, 0, iW, iH, vRgb.data(), IMAGE_FORMAT_RGB888);
+				if (WriteCliBmp(tShot.m_sArg, iW, iH, vRgb))
+					sResult = "OK " + tShot.m_sArg;
+				else
+					sResult = "ERR write failed";
+			}
+			pCtx->Release();
+		}
+	}
+	ResolveCli(tShot.m_uId, std::move(sResult));
+}
+#endif
+
+#ifdef TEXTMODE
+void AmalgamCli::ProcessNavSimulation() {}
+void AmalgamCli::NotifyLevelShutdown() {}
+#endif

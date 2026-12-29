@@ -14,6 +14,7 @@
 #include "../NoSpread/NoSpreadHitscan/NoSpreadHitscan.h"
 #include "../Visuals/SpectatorList/SpectatorList.h"
 #include "../NavBot/NavRender.h"
+#include "../NavBotV2/NavEngineV2.h"
 #include "../Aimbot/AutoHeal/AutoHeal.h"
 #include "../Visuals/ESP/ESP.h"
 #include "../Visuals/Radar/Radar.h"
@@ -224,6 +225,7 @@ void CRender::DrawContent(bool bDrawVisuals)
 		{ PERF_SCOPE("Backtrack.Draw"); F::Backtrack.Draw(); }
 		{ PERF_SCOPE("NavRender.Indicators"); F::NavRender.DrawIndicators(); }
 		{ PERF_SCOPE("Radio.Draw"); F::Radio.Draw(); }
+		{ PERF_SCOPE("NavEngineV2.Draw"); F::NavEngineV2.RenderImGui(pBackground); }
 
 		{ PERF_SCOPE("ESP.Draw"); F::ESP.Draw(pBackground); }
 		{ PERF_SCOPE("OffscreenArrows.Draw"); F::OffscreenArrows.Draw(pBackground); }

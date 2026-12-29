@@ -7,6 +7,7 @@
 #include "../Features/Visuals/Visuals.h"
 #include "../Features/Visuals/Materials/Materials.h"
 #include "../Features/NavBot/NavRender.h"
+#include "../Features/NavBotV2/NavEngineV2.h"
 #include "../Features/Spectate/Spectate.h"
 
 

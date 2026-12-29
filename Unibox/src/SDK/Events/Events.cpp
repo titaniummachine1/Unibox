@@ -17,6 +17,8 @@
 #include "../../Features/Visuals/Hitmarker/Hitmarker.h"
 #include "../../Features/Killstreak/Killstreak.h"
 #include "../../Features/NavBot/NavEngine.h"
+#include "../../Features/NavBot/NavDoorWake.h"
+#include "../../Features/NavBotV2/NavEngineV2.h"
 #include "../../Features/NavBot/WorldTracker.h"
 #include "../../Features/NavBot/Jobs/NavBotJobs.h"
 #include "../../Features/Commands/Commands.h"
@@ -29,7 +31,7 @@ bool CEventListener::Initialize()
 {
 	m_bFailed = false;
 	static constexpr const char* s_aEvents[] = {
-		"client_beginconnect", "client_connected", "client_disconnect", "game_newmap", "teamplay_round_start", "teamplay_flag_event", "escort_progress", "escort_speed", "escort_recede", "scorestats_accumulated_update", "mvm_reset_stats", "stats_resetround", "mvm_wave_complete", "player_connect_client", "player_spawn", "player_changeclass", "player_hurt", "player_death", "vote_cast", "vote_maps_changed", "item_pickup", "revive_player_notify", "party_chat"
+		"client_beginconnect", "client_connected", "client_disconnect", "game_newmap", "teamplay_round_start", "teamplay_restart_round", "teamplay_round_win", "teamplay_point_captured", "teamplay_setup_finished", "arena_round_start", "teamplay_flag_event", "escort_progress", "escort_speed", "escort_recede", "scorestats_accumulated_update", "mvm_reset_stats", "stats_resetround", "mvm_wave_complete", "player_connect_client", "player_spawn", "player_changeclass", "player_hurt", "player_death", "vote_cast", "vote_maps_changed", "item_pickup", "revive_player_notify", "party_chat"
 	};
 
 	for (const char* szEvent : s_aEvents)
@@ -80,6 +82,37 @@ void CEventListener::FireGameEvent(IGameEvent* pEvent)
 	F::AutoHeal.Event(pEvent, uHash);
 	F::Misc.Event(pEvent, uHash);
 	F::WorldTracker.OnGameEvent(pEvent, uHash);
+	uint8_t uMapEvent = 0;
+	switch (uHash)
+	{
+	case FNV1A::Hash32Const("teamplay_round_start"):
+	case FNV1A::Hash32Const("teamplay_restart_round"):
+	case FNV1A::Hash32Const("teamplay_round_win"):
+	case FNV1A::Hash32Const("arena_round_start"):
+		uMapEvent = kNavMapEventRound;
+		break;
+	case FNV1A::Hash32Const("teamplay_setup_finished"):
+		uMapEvent = kNavMapEventRound | kNavMapEventSetup;
+		break;
+	case FNV1A::Hash32Const("teamplay_point_captured"):
+		uMapEvent = kNavMapEventCapture;
+		break;
+	case FNV1A::Hash32Const("teamplay_flag_event"):
+		uMapEvent = kNavMapEventFlag;
+		break;
+	case FNV1A::Hash32Const("escort_progress"):
+	case FNV1A::Hash32Const("escort_speed"):
+	case FNV1A::Hash32Const("escort_recede"):
+		uMapEvent = kNavMapEventPayload;
+		break;
+	default:
+		break;
+	}
+	if (uMapEvent)
+	{
+		NavDoorWake::Notify();
+		F::NavEngineV2.NotifyMapEvent(uMapEvent);
+	}
 #ifndef TEXTMODE
 	F::Visuals.Event(pEvent, uHash);
 	F::Hitmarker.Event(pEvent, uHash);

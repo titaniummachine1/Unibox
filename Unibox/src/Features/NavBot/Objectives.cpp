@@ -1,6 +1,7 @@
 #include "Objectives.h"
 #include "WorldTracker.h"
 #include "NavEngine.h"
+#include "../NavBotV2/NavEngineV2.h"
 #include "NavRender.h"
 #include "Jobs/NavBotJobs.h"
 #include "BotUtils.h"
@@ -88,8 +89,56 @@ namespace ObjectiveUtils
 			const Vector vOrigin = pZone->GetAbsOrigin();
 			CaptureZone_t tZone{};
 			tZone.m_iTeam = pZone->m_iTeamNum();
-			tZone.m_vMins = vOrigin + pZone->m_vecMins();
-			tZone.m_vMaxs = vOrigin + pZone->m_vecMaxs();
+			bool bHaveWorldBounds = false;
+			if (ICollideable* pCol = pZone->GetCollideable())
+			{
+				const Vector vLocalMins = pCol->OBBMins();
+				const Vector vLocalMaxs = pCol->OBBMaxs();
+				const Vector vSize = vLocalMaxs - vLocalMins;
+				if (std::isfinite(vLocalMins.x) && std::isfinite(vLocalMins.y) && std::isfinite(vLocalMins.z)
+					&& std::isfinite(vLocalMaxs.x) && std::isfinite(vLocalMaxs.y) && std::isfinite(vLocalMaxs.z)
+					&& vSize.x > 1.f && vSize.y > 1.f && vSize.z > 1.f)
+				{
+					const matrix3x4& mat = pCol->CollisionToWorldTransform();
+					Vector vMin = { FLT_MAX, FLT_MAX, FLT_MAX };
+					Vector vMax = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+					bool bFinite = true;
+					for (int c = 0; c < 8 && bFinite; ++c)
+					{
+						const Vector vLocal = {
+							(c & 1) ? vLocalMaxs.x : vLocalMins.x,
+							(c & 2) ? vLocalMaxs.y : vLocalMins.y,
+							(c & 4) ? vLocalMaxs.z : vLocalMins.z
+						};
+						const Vector vWorld = {
+							mat[0][0] * vLocal.x + mat[0][1] * vLocal.y + mat[0][2] * vLocal.z + mat[0][3],
+							mat[1][0] * vLocal.x + mat[1][1] * vLocal.y + mat[1][2] * vLocal.z + mat[1][3],
+							mat[2][0] * vLocal.x + mat[2][1] * vLocal.y + mat[2][2] * vLocal.z + mat[2][3]
+						};
+						if (!std::isfinite(vWorld.x) || !std::isfinite(vWorld.y) || !std::isfinite(vWorld.z))
+						{
+							bFinite = false;
+							break;
+						}
+						vMin.x = std::min(vMin.x, vWorld.x); vMin.y = std::min(vMin.y, vWorld.y); vMin.z = std::min(vMin.z, vWorld.z);
+						vMax.x = std::max(vMax.x, vWorld.x); vMax.y = std::max(vMax.y, vWorld.y); vMax.z = std::max(vMax.z, vWorld.z);
+					}
+					if (bFinite)
+					{
+						tZone.m_vMins = vMin;
+						tZone.m_vMaxs = vMax;
+						bHaveWorldBounds = true;
+					}
+				}
+			}
+			if (!bHaveWorldBounds)
+			{
+				tZone.m_vMins = vOrigin + pZone->m_vecMins();
+				tZone.m_vMaxs = vOrigin + pZone->m_vecMaxs();
+			}
+			if (tZone.m_vMaxs.x <= tZone.m_vMins.x + 1.f || tZone.m_vMaxs.y <= tZone.m_vMins.y + 1.f
+				|| tZone.m_vMaxs.z <= tZone.m_vMins.z + 1.f)
+				continue;
 			tZone.m_vCenter = (tZone.m_vMins + tZone.m_vMaxs) * 0.5f;
 			vOut.push_back(tZone);
 		}
@@ -129,23 +178,61 @@ namespace ObjectiveUtils
 		float flBestDist = FLT_MAX;
 		if (auto pNavFile = F::NavEngine.GetNavFile())
 		{
-			for (auto& tArea : pNavFile->m_vAreas)
+			const bool bBeamZone = tZone.m_vMaxs.z - tZone.m_vMins.z > 480.f;
+			float flBestZ = -FLT_MAX;
+			auto fFind = [&](float flMinZ, float flMaxZ, bool bOpenShaft)
 			{
-				if (tArea.m_vCenter.z < tZone.m_vMins.z - 64.f || tArea.m_vCenter.z > tZone.m_vMaxs.z + 16.f
-					|| !tZone.Contains(Vector(tArea.m_vCenter.x, tArea.m_vCenter.y, tZone.m_vCenter.z)))
-					continue;
-
-				const float flDist = tArea.m_vCenter.DistToSqr(vFrom);
-				if (flDist < flBestDist)
+				for (auto& tArea : pNavFile->m_vAreas)
 				{
+					if (tArea.m_vCenter.z < flMinZ || tArea.m_vCenter.z > flMaxZ
+						|| !tZone.Contains(Vector(tArea.m_vCenter.x, tArea.m_vCenter.y, tZone.m_vCenter.z)))
+						continue;
+
+					if (bOpenShaft)
+					{
+						// Do not park under a roof/floor that blocks the tractor
+						// beam from lifting the player into the capture volume.
+						CGameTrace trace{};
+						CTraceFilterWorldAndPropsOnly filter;
+						const Vector vStart = tArea.m_vCenter + Vector(0, 0, 4.f);
+						const Vector vEnd = { tArea.m_vCenter.x, tArea.m_vCenter.y, tZone.m_vMins.z + 16.f };
+						SDK::Trace(vStart, vEnd, MASK_PLAYERSOLID, &filter, &trace);
+						if (trace.fraction < 1.f && trace.endpos.z + 4.f < vEnd.z)
+							continue;
+					}
+
+					float flDist;
+					if (bBeamZone)
+					{
+						// Aim for the middle of the beam footprint so the lifting
+						// player stays inside while the zone moves. Prefer the
+						// highest valid floor when two floors tie horizontally.
+						const float flDx = tArea.m_vCenter.x - tZone.m_vCenter.x;
+						const float flDy = tArea.m_vCenter.y - tZone.m_vCenter.y;
+						flDist = flDx * flDx + flDy * flDy;
+						if (flDist > flBestDist + 4.f
+							|| (flDist >= flBestDist - 4.f && tArea.m_vCenter.z <= flBestZ))
+							continue;
+					}
+					else
+					{
+						flDist = tArea.m_vCenter.DistToSqr(vFrom);
+						if (flDist >= flBestDist)
+							continue;
+					}
 					flBestDist = flDist;
+					flBestZ = tArea.m_vCenter.z;
 					pBest = &tArea;
 				}
-			}
+				return pBest != nullptr;
+			};
+			// Prefer a nav area actually inside the trigger volume. Tall beam
+			// zones (e.g. a UFO tractor beam) fall back to an uncovered walkable
+			// floor below their footprint, where the beam lifts players upward.
+			if (!fFind(tZone.m_vMins.z - 64.f, tZone.m_vMaxs.z + 16.f, false) && bBeamZone)
+				fFind(tZone.m_vMins.z - 1400.f, tZone.m_vMins.z - 64.f, true);
 		}
 
-		if (!pBest)
-			pBest = F::NavEngine.FindClosestNavArea(tZone.m_vCenter, false);
 		if (!pBest)
 			return false;
 
@@ -519,9 +606,6 @@ void CCPController::UpdateControlPoints()
 		return;
 
 	m_iIgnoredPoint = -1;
-	const std::string sLevelName = SDK::GetLevelName();
-	if (sLevelName.find("cp_steel") != std::string::npos)
-		m_iIgnoredPoint = 4;
 
 	for (int i = 0; i < iNumControlPoints; ++i)
 	{
@@ -576,6 +660,9 @@ bool CCPController::EvaluatePoint(int iIndex, int iTeam, bool bPending)
 		return false;
 
 	if (m_pObjectiveResource->m_iOwner(iIndex) == iTeam || !TeamCanCapPoint(iIndex, iTeam))
+		return false;
+
+	if (!bPending && m_pObjectiveResource->m_bCPLocked(iIndex))
 		return false;
 
 	if (m_pObjectiveResource->m_bPlayingMiniRounds() && !m_pObjectiveResource->m_bInMiniRound(iIndex))
@@ -643,6 +730,40 @@ bool CCPController::GetClosestControlPointInfo(Vector vPos, int iTeam, std::pair
 	int iBestIndex = -1;
 	Vector vBestPoint = {};
 	float flBestDist = FLT_MAX;
+	int iReachableIndex = -1;
+	Vector vReachablePoint = {};
+	float flReachableDist = FLT_MAX;
+	const bool bCheckReachability = Vars::Misc::Movement::NavEngineV2::Enabled.Value && F::NavEngineV2.IsReady();
+	std::array<bool, MAX_CONTROL_POINTS> aReachable{};
+	if (bCheckReachability)
+	{
+		struct ReachCache_t
+		{
+			Timer m_tRefresh;
+			uint32_t m_uRevision = 0;
+			Vector m_vFrom = {};
+			std::array<bool, MAX_CONTROL_POINTS> m_aReach = {};
+			bool m_bValid = false;
+		};
+		static ReachCache_t s_reach;
+		const uint32_t uRevision = F::NavEngineV2.Revision();
+		if (!s_reach.m_bValid || s_reach.m_uRevision != uRevision
+			|| s_reach.m_vFrom.DistToSqr(vPos) > 96.f * 96.f || s_reach.m_tRefresh.Run(0.5f))
+		{
+			s_reach.m_uRevision = uRevision;
+			s_reach.m_vFrom = vPos;
+			s_reach.m_aReach.fill(false);
+			for (const auto& tControlPoint : m_aControlPointData)
+			{
+				if (tControlPoint.m_iIdx < 0 || tControlPoint.m_iIdx >= MAX_CONTROL_POINTS || !tControlPoint.m_bGotPos)
+					continue;
+				std::vector<NavV2Waypoint_t> vPath;
+				s_reach.m_aReach[tControlPoint.m_iIdx] = F::NavEngineV2.FindPath(vPos, tControlPoint.m_vPos, vPath);
+			}
+			s_reach.m_bValid = true;
+		}
+		aReachable = s_reach.m_aReach;
+	}
 	for (const auto& tControlPoint : m_aControlPointData)
 	{
 		if (tControlPoint.m_iIdx < 0 || tControlPoint.m_iIdx == m_iIgnoredPoint || !tControlPoint.m_bGotPos || tControlPoint.m_bPushPoint)
@@ -658,6 +779,18 @@ bool CCPController::GetClosestControlPointInfo(Vector vPos, int iTeam, std::pair
 			vBestPoint = tControlPoint.m_vPos;
 			iBestIndex = tControlPoint.m_iIdx;
 		}
+		if (bCheckReachability && flDist < flReachableDist && aReachable[tControlPoint.m_iIdx])
+		{
+			flReachableDist = flDist;
+			vReachablePoint = tControlPoint.m_vPos;
+			iReachableIndex = tControlPoint.m_iIdx;
+		}
+	}
+
+	if (bCheckReachability && iReachableIndex != -1)
+	{
+		iBestIndex = iReachableIndex;
+		vBestPoint = vReachablePoint;
 	}
 
 	if (iBestIndex == -1)

@@ -2,6 +2,7 @@
 #include "MvmQueue.h"
 #include "../../Players/PlayerUtils.h"
 #include "../../NavBot/NavEngine.h"
+#include "../../NavBotV2/NavEngineV2Config.h"
 #include "../Misc.h"
 #include "../NamedPipe/NamedPipe.h"
 
@@ -82,7 +83,8 @@ void CAutoQueue::Run()
 		m_flAutoDumpStartTime = 0.0f;
 	}
 
-	if (!Vars::Misc::Queueing::AutoCasualQueue.Value || !Vars::Misc::Queueing::AutoAbandonIfNoNavmesh.Value || !Vars::Misc::Movement::NavEngine::Enabled.Value)
+	if (!Vars::Misc::Queueing::AutoCasualQueue.Value || !Vars::Misc::Queueing::AutoAbandonIfNoNavmesh.Value
+		|| (!Vars::Misc::Movement::NavEngine::Enabled.Value && !Vars::Misc::Movement::NavEngineV2::Enabled.Value))
 	{
 		m_bNavmeshAbandonTriggered = false;
 		m_flNavmeshAbandonStartTime = 0.0f;

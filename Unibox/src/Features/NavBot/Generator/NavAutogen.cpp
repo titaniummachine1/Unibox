@@ -90,6 +90,7 @@ namespace NavAutogen
 		tFile.m_vPlaces.push_back(tMark);
 		tFile.m_vTailData.resize(sizeof(uint32_t), 0); // No ladders; required by v16 loader/writer.
 		tFile.m_vAreas.reserve(vAreas.size());
+		tFile.m_vAreaHidingSpots.resize(vAreas.size());
 		uint32_t uSpotId = 1;
 		for (size_t i = 0; i < vAreas.size(); ++i)
 		{
@@ -107,13 +108,17 @@ namespace NavAutogen
 				for (const uint32_t uIndex : tSource.connections[d])
 				{
 					if (uIndex >= vAreas.size()) return false;
-					tArea.m_vConnectionsDir[d].push_back({ uIndex + 1 });
+					NavConnect_t tConnect{};
+					tConnect.m_uId = uIndex + 1;
+					tConnect.m_iDir = static_cast<unsigned char>(d);
+					tArea.m_vConnections.push_back(tConnect);
 				}
 			}
+			auto& vSpots = tFile.m_vAreaHidingSpots[i];
 			for (const auto& vSpot : tSource.cover)
 			{
-				if (tArea.m_vHidingSpots.size() == UINT8_MAX) break;
-				tArea.m_vHidingSpots.push_back({ vSpot, uSpotId++, CHidingSpot::IN_COVER });
+				if (vSpots.size() == UINT8_MAX) break;
+				vSpots.push_back({ vSpot, uSpotId++, CHidingSpot::IN_COVER });
 			}
 			tFile.m_vAreas.push_back(std::move(tArea));
 		}

@@ -2,6 +2,8 @@
 #include "Hazards.h"
 #include "Jobs/NavBotJobs.h"
 #include "NavEngine.h"
+#include "../NavBotV2/NavEngineV2.h"
+#include "../NavBotV2/NavEngineV2Config.h"
 #include "BotUtils.h"
 #include "Objectives.h"
 #include "../FollowBot/FollowBot.h"
@@ -142,7 +144,7 @@ static bool IsIdleNudgeAllowed()
 
 void CNavBotCore::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 {
-	const bool bEnabled = Vars::Misc::Movement::NavBot::Enabled.Value && Vars::Misc::Movement::NavEngine::Enabled.Value;
+	const bool bEnabled = Vars::Misc::Movement::NavBot::Enabled.Value && (Vars::Misc::Movement::NavEngine::Enabled.Value || Vars::Misc::Movement::NavEngineV2::Enabled.Value);
 	if (bEnabled && I::EngineClient->IsInGame())
 	{
 		if (!m_bWasEnabled)
@@ -209,6 +211,8 @@ void CNavBotCore::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 	if (pCmd->buttons & (IN_FORWARD | IN_BACK | IN_MOVERIGHT | IN_MOVELEFT) && !F::Misc.m_bAntiAFK)
 	{
 		m_vStuckAngles = pCmd->viewangles;
+		if (F::NavEngine.IsPathing())
+			F::NavEngine.CancelPath();
 		ResetRuntimeState(pCmd);
 		return;
 	}
@@ -370,7 +374,7 @@ const char* CNavBotCore::GetWalkBlockReason(CTFPlayer* pLocal) const
 	if (!Vars::Misc::Movement::NavBot::Enabled.Value)
 		return nullptr;
 
-	if (!Vars::Misc::Movement::NavEngine::Enabled.Value)
+	if (!Vars::Misc::Movement::NavEngine::Enabled.Value && !Vars::Misc::Movement::NavEngineV2::Enabled.Value)
 		return "NavEngine is disabled";
 
 	if (!I::EngineClient || !I::EngineClient->IsInGame() || !pLocal || !pLocal->IsAlive())
@@ -426,7 +430,12 @@ const char* CNavBotCore::GetWalkBlockReason(CTFPlayer* pLocal) const
 		return "Carrying building";
 
 	const Vector vOrigin = pLocal->GetAbsOrigin();
-	if (!F::NavEngine.GetLocalNavArea(vOrigin) && !F::NavEngine.GetPathStartArea(pLocal, vOrigin))
+	if (Vars::Misc::Movement::NavEngineV2::Enabled.Value)
+	{
+		if (F::NavEngineV2.IsReady() && !F::NavEngineV2.HasNavmeshNear(vOrigin))
+			return "Off navmesh";
+	}
+	else if (!F::NavEngine.GetLocalNavArea(vOrigin) && !F::NavEngine.GetPathStartArea(pLocal, vOrigin))
 		return "Off navmesh";
 
 	if (G::LastUserCmd && (G::LastUserCmd->buttons & (IN_FORWARD | IN_BACK | IN_MOVERIGHT | IN_MOVELEFT)) && !F::Misc.m_bAntiAFK)

@@ -20,9 +20,11 @@
 #include "../Visuals/FakeAngle/FakeAngle.h"
 #include "../Spectate/Spectate.h"
 #include "../AntiCheatCompatibility/AntiCheatCompatibility.h"
+#include "../NavBotV2/NavEngineV2.h"
 #include "../NavBot/Objectives.h"
 #include "../NavBot/NavBotCore.h"
 #include "../NavBot/NavEngine.h"
+#include "../../Utils/AmalgamCli.h"
 #include "../FollowBot/FollowBot.h"
 #include "../AutoJoin/AutoJoin.h"
 #include "../Misc/AutoItem/AutoItem.h"
@@ -97,7 +99,10 @@ void CCreateMove::Run(int nSequenceNum, float flInputSampleFrametime)
 	{
 		{ PERF_SCOPE("FollowBot.Run"); F::FollowBot.Run(pLocal, pCmd); }
 		{ PERF_SCOPE("NavBot.Run"); F::NavBotCore.Run(pLocal, pWeapon, pCmd); }
+		if (Vars::Misc::Movement::NavEngineV2::Enabled.Value)
+		{ PERF_SCOPE("NavEngineV2.Run"); F::NavEngineV2.Run(pLocal, pWeapon, pCmd); }
 		{ PERF_SCOPE("NavEngine.Run"); F::NavEngine.Run(pLocal, pWeapon, pCmd); }
+		{ PERF_SCOPE("AmalgamCli.ProcessNavSimulation"); AmalgamCli::ProcessNavSimulation(); }
 		{ PERF_SCOPE("BotUtils.ApplySlot"); F::BotUtils.ApplySlot(pLocal, pCmd); }
 		{ PERF_SCOPE("VSHController.RunBoss"); F::VSHController.RunBoss(pLocal, pCmd); }
 		{ PERF_SCOPE("ZIController.CreateMove"); F::ZIController.CreateMove(pLocal, pCmd); }

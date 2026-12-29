@@ -4,6 +4,7 @@
 #include "../../Utils/Profiler/Profiler.h"
 #include "../ImGui/Menu/Menu.h"
 #include "../NavBot/NavEngine.h"
+#include "../NavBot/BotUtils.h"
 #include "../Configs/Configs.h"
 #include "../Players/PlayerUtils.h"
 #include "../Misc/AutoItem/AutoItem.h"
@@ -209,7 +210,12 @@ static std::unordered_map<uint32_t, CommandCallback> s_mCommands = {
 		}
 
 		F::NavEngine.GetLocalNavArea(pLocal->GetAbsOrigin());
-		F::NavEngine.NavTo(vDest);
+		const bool bOk = F::NavEngine.NavTo(vDest);
+		const Vector vOrg = pLocal->GetAbsOrigin();
+		SDK::Output("cat_path_to", std::format("ok={} reason='{}' ready={} pathing={} locked={} origin=({:.1f},{:.1f},{:.1f}) dest=({:.1f},{:.1f},{:.1f})",
+			bOk, F::NavEngine.m_sLastFailureReason, F::NavEngine.IsReady(), F::NavEngine.IsPathing(),
+			F::NavEngine.IsReady() && NavRuntime::IsMovementLocked(pLocal), vOrg.x, vOrg.y, vOrg.z, vDest.x, vDest.y, vDest.z).c_str(),
+			{ 180, 255, 180 }, OUTPUT_CONSOLE | OUTPUT_DEBUG);
 	})
 	AddCommand("cat_cancel_path",
 	{

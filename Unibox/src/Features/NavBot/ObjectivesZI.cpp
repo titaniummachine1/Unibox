@@ -33,7 +33,8 @@ namespace
 	float ScoreRallyArea(const CNavArea& tArea, const std::vector<Vector>& vRooms, const Vector& vSpawn, bool bHaveSpawn)
 	{
 		float flScore = 0.f;
-		for (const auto& tSpot : tArea.m_vHidingSpots)
+		const auto tHidingSpots = F::NavEngine.GetHidingSpots(&tArea);
+		for (const auto& tSpot : tHidingSpots)
 		{
 			if (tSpot.HasGoodCover())
 				flScore += 30.f;
@@ -205,7 +206,8 @@ bool CZIController::PickHoldSpot(CTFPlayer* pLocal, const Vector& vAnchor, const
 			continue;
 
 		Consider(pArea->m_vCenter, 0.f, flHazard);
-		for (const auto& tSpot : pArea->m_vHidingSpots)
+		const auto tHidingSpots = F::NavEngine.GetHidingSpots(pArea);
+		for (const auto& tSpot : tHidingSpots)
 		{
 			if (tSpot.HasGoodCover() && !tSpot.IsExposed())
 				Consider(tSpot.m_vPos, 70.f, flHazard);

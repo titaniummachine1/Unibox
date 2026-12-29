@@ -178,6 +178,35 @@ private:
 	Timer m_tPlanRefresh{};
 	CapturePlan_t m_tCachedPlan{};
 	Vector m_vPreviousTarget = {};
+	struct PayloadRideState_t
+	{
+		uint32_t m_uPlatformHandle = 0;
+		std::string m_sMap = "";
+		int m_iTeam = 0;
+		int m_iOwner = 0;
+		int m_iLastTick = -1;
+		int m_iSampleTick = -1;
+		int m_iTravelTick = -1;
+		Vector m_vSampleCenter = {};
+		Vector m_vTravel = {};
+		bool m_bReversing = false;
+		float m_flViewYaw = 0.f;
+		bool m_bSupported = false;
+		bool m_bSeeded = false;
+		bool m_bLongActive = false;
+		bool m_bLatActive = false;
+		float m_flPrevErrX = 0.f;
+		float m_flPrevErrY = 0.f;
+		float m_flErrRateX = 0.f;
+		float m_flErrRateY = 0.f;
+		float m_flErrX = 0.f;
+		float m_flErrY = 0.f;
+		float m_flCommandSpeed = 0.f;
+		int m_iDirX = 0;
+		int m_iDirY = 0;
+		int m_iReversals = 0;
+	};
+	PayloadRideState_t m_tPayloadRide{};
 
 public:
 	bool m_bOverwriteCapture = false;
@@ -192,7 +221,8 @@ private:
 	void ClaimCaptureSpot(const Vector& vSpot, int iPointIdx);
 	void ReleaseCaptureSpotClaim();
 	bool FindCoverNearPoint(const Vector& vPoint, float flRadius, Vector& vOut) const;
-	bool GetObjectiveGoal(CTFPlayer* pLocal, int iOurTeam, int iEnemyTeam, Vector& vOut);
+	bool GetObjectiveGoal(CTFPlayer* pLocal, int iOurTeam, int iEnemyTeam, Vector& vOut, CBaseEntity*& pPlatform);
+	bool GetPayloadGoal(const CHandle<CTFPlayer> hLocal, const Vector vLocalOrigin, int iOurTeam, Vector& vOut, CBaseEntity*& pPlatform);
 	bool GetCachedGoal(CTFPlayer* pLocal, bool (CNavBotCapture::*pfnGoal)(CTFPlayer*, Vector&), Vector& vOut);
 	bool GetStagedPointGoal(CTFPlayer* pLocal, int iOurTeam, Vector& vOut);
 	bool GetPlayerDestructionGoal(CTFPlayer* pLocal, Vector& vOut);
@@ -200,10 +230,13 @@ private:
 	bool GetZombieInfectionGoal(Vector& vOut);
 	void LookAtObjective(CUserCmd* pCmd, CTFPlayer* pLocal, const Vec3& vTarget, bool bTargetValid);
 	void HoldObjective(CUserCmd* pCmd, CTFPlayer* pLocal, const Vector& vTarget);
+	void ResetPayloadRideController();
+	void UpdatePayloadTravel(const Vector& center);
+	void SteerPayloadRide(CUserCmd* pCmd, CTFPlayer* pLocal, CBaseEntity* pPlatform);
 
 public:
 	static bool CanCaptureObjective();
-	bool GetPayloadGoal(const CHandle<CTFPlayer> hLocal, const Vector vLocalOrigin, int iOurTeam, Vector& vOut);
+	std::string GetPayloadRideTelemetry() const;
 	bool GetTugOfWarGoal(CTFPlayer* pLocal, int iOurTeam, Vector& vOut);
 	bool GetControlPointGoal(const Vector vLocalOrigin, int iOurTeam, Vector& vOut);
 	bool GetCtfGoal(CTFPlayer* pLocal, int iOurTeam, int iEnemyTeam, Vector& vOut);

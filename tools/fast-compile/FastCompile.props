@@ -1,0 +1,13 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- ==========================================================================
+       Unibox fast-compile package: properties (imported early via
+       Directory.Build.props, BEFORE Microsoft.Cpp.Default.props).
+       ========================================================================== -->
+  <PropertyGroup>
+    <!-- Use the 64-bit hosted compiler (Hostx64\x64\cl.exe) instead of the
+         default 32-bit host cross compiler (HostX86\x64\cl.exe). Our PCH is
+         ~320 MB; the x64 host has the address space and is measurably faster.
+         Measured: full 292-TU wave 162.7 s -> 137.4 s after switching. -->
+    <PreferredToolArchitecture>x64</PreferredToolArchitecture>
+  </PropertyGroup>
+</Project>

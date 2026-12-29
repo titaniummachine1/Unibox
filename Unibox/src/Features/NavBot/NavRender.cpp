@@ -1,6 +1,7 @@
 #include "NavRender.h"
 #include "NavBotCore.h"
 #include "NavEngine.h"
+#include "../NavBotV2/NavEngineV2Config.h"
 #include "Hazards.h"
 #include "BotUtils.h"
 #include "Objectives.h"
@@ -263,6 +264,14 @@ void CNavRender::RenderWorld()
 	auto pLocal = H::Entities.GetLocal();
 	if (!pLocal || !pLocal->IsAlive() || !F::NavEngine.IsReady())
 		return;
+
+	if (Vars::Misc::Movement::NavEngineV2::Enabled.Value)
+	{
+		if (Vars::Misc::Movement::NavEngineV2::DrawPath.Value)
+			DrawPath();
+		DrawEngineer(pLocal);
+		return;
+	}
 
 	if (Vars::Misc::Movement::NavEngine::HullCheck.Value)
 		DrawHullCheck();
@@ -569,7 +578,9 @@ void CNavRender::CacheIndicators(CTFPlayer* pLocal)
 		return;
 	}
 
-	if (Vars::Misc::Movement::NavBot::Enabled.Value && !Vars::Misc::Movement::NavEngine::Enabled.Value && I::EngineClient->IsInGame())
+	if (Vars::Misc::Movement::NavBot::Enabled.Value
+		&& !Vars::Misc::Movement::NavEngine::Enabled.Value
+		&& !Vars::Misc::Movement::NavEngineV2::Enabled.Value && I::EngineClient->IsInGame())
 	{
 		std::vector<NavIndicatorLine_t> vDisabled = {};
 		vDisabled.push_back({ "NAV ENGINE DISABLED", Vars::Menu::Theme::Active.Value });

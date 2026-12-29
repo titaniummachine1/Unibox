@@ -50,8 +50,11 @@ void CRDController::ScanEntities()
 		case ETFClassID::CBonusPack:
 		{
 			const int iPackTeam = pEntity->m_iTeamNum();
-			if (iPackTeam < TF_TEAM_RED || iPackTeam == iTeam)
-				m_vPacks.push_back(pEntity->GetAbsOrigin());
+			const Vector vPackOrigin = pEntity->GetAbsOrigin();
+			if ((iPackTeam < TF_TEAM_RED || iPackTeam == iTeam)
+				&& !vPackOrigin.IsZero()
+				&& std::isfinite(vPackOrigin.x) && std::isfinite(vPackOrigin.y) && std::isfinite(vPackOrigin.z))
+				m_vPacks.push_back(vPackOrigin);
 			break;
 		}
 		case ETFClassID::CTFRobotDestruction_Robot:
@@ -86,9 +89,11 @@ void CRDController::Update()
 
 const CaptureZone_t* CRDController::GetZoneAt(const Vector& vPos, int iTeam) const
 {
+	const Vector vChest = vPos + Vector(0, 0, 36.f);
 	for (const auto& tZone : m_vZones)
 	{
-		if ((tZone.m_iTeam == TEAM_UNASSIGNED || tZone.m_iTeam == iTeam) && tZone.Contains(vPos, 8.f))
+		if ((tZone.m_iTeam == TEAM_UNASSIGNED || tZone.m_iTeam == iTeam)
+			&& (tZone.Contains(vPos, 8.f) || tZone.Contains(vChest, 8.f)))
 			return &tZone;
 	}
 	return nullptr;

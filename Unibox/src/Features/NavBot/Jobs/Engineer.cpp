@@ -1,6 +1,7 @@
 #include "NavBotJobs.h"
 #include "../Objectives.h"
 #include "../TFConstants.h"
+#include "../NavViewControl.h"
 #include "../../Aimbot/AimbotGlobal/AimbotGlobal.h"
 
 #include <algorithm>
@@ -241,7 +242,7 @@ static int PickCombatSlot(CTFPlayer* pLocal)
 
 static void AimAtPoint(CUserCmd* pCmd, CTFPlayer* pLocal, int iEntIdx, const Vector& vTarget, bool bFire)
 {
-	if (G::Attacking)
+	if (G::Attacking || !NavViewControl::IsEnabled())
 		return;
 
 	const Vec3 vAngle = Math::CalcAngle(pLocal->GetEyePosition(), vTarget);
@@ -253,8 +254,11 @@ static void AimAtPoint(CUserCmd* pCmd, CTFPlayer* pLocal, int iEntIdx, const Vec
 		return;
 	}
 
+	if (NavViewControl::IsSilent())
+		SDK::FixMovement(pCmd, vAngle);
 	pCmd->viewangles = vAngle;
-	I::EngineClient->SetViewAngles(pCmd->viewangles);
+	if (!NavViewControl::IsSilent())
+		I::EngineClient->SetViewAngles(pCmd->viewangles);
 	if (bFire)
 		pCmd->buttons |= IN_ATTACK;
 }
@@ -573,9 +577,17 @@ bool CNavBotEngineer::BuildBuilding(CUserCmd* pCmd, CTFPlayer* pLocal, ClosestEn
 		CTraceFilterCollideable standFilter(pLocal);
 		standFilter.m_iPlayer = PLAYER_NONE;
 		const Vector vToSpot = m_tCurrentBuildingSpot.m_vPos - pLocal->GetCenter();
-		pCmd->viewangles.x = 12.f;
-		pCmd->viewangles.y = Math::VectorAngles(vToSpot.To2D()).y;
-		I::EngineClient->SetViewAngles(pCmd->viewangles);
+		if (NavViewControl::IsEnabled())
+		{
+			Vec3 vNewAngles = pCmd->viewangles;
+			vNewAngles.x = 12.f;
+			vNewAngles.y = Math::VectorAngles(vToSpot.To2D()).y;
+			if (NavViewControl::IsSilent())
+				SDK::FixMovement(pCmd, vNewAngles);
+			pCmd->viewangles = vNewAngles;
+			if (!NavViewControl::IsSilent())
+				I::EngineClient->SetViewAngles(pCmd->viewangles);
+		}
 
 		const float flStandDistance = (vOrigin - vStandPos).Length2D();
 		bool bCrouch = false;
@@ -1299,7 +1311,8 @@ void CNavBotEngineer::RefreshBuildingSpots(CTFPlayer* pLocal, ClosestEnemy_t& tC
 				return true;
 			const bool bSentrySpot = (pArea->m_iTFAttributeFlags & TF_NAV_SENTRY_SPOT) != 0;
 			const bool bInSentryRange = pArea->m_vCenter.DistTo(tFocus.m_vPos) <= (bHasGunslinger ? 1050.f : 1200.f);
-			const bool bHasGoodCover = std::any_of(pArea->m_vHidingSpots.begin(), pArea->m_vHidingSpots.end(),
+			const auto tHidingSpots = F::NavEngine.GetHidingSpots(pArea);
+			const bool bHasGoodCover = std::any_of(tHidingSpots.begin(), tHidingSpots.end(),
 				[](const auto& tSpot) { return tSpot.HasGoodCover(); });
 			return !tFocus.m_bIntel && !bSentrySpot && !bInSentryRange && !bHasGoodCover;
 		});
@@ -1418,7 +1431,8 @@ void CNavBotEngineer::RefreshBuildingSpots(CTFPlayer* pLocal, ClosestEnemy_t& tC
 				AddSpot(vNear);
 		}
 
-		for (auto& tHidingSpot : pArea->m_vHidingSpots)
+		const auto tHidingSpots = F::NavEngine.GetHidingSpots(pArea);
+		for (const auto& tHidingSpot : tHidingSpots)
 		{
 			if (tHidingSpot.HasGoodCover())
 				AddSpot(tHidingSpot.m_vPos, 120.f);
@@ -1794,8 +1808,8 @@ bool CNavBotEngineer::RunDefense(CUserCmd* pCmd, CTFPlayer* pLocal, ClosestEnemy
 
 		if (F::NavEngine.IsVectorVisibleNavigation(pLocal->GetEyePosition(), pThreat->GetCenter()))
 			AimAtPoint(pCmd, pLocal, pThreat->entindex(), pThreat->GetCenter(), true);
-		else
-			F::BotUtils.LookLegit(pLocal, pCmd, pThreat->GetCenter(), false, true);
+		else if (NavViewControl::IsEnabled())
+			F::BotUtils.LookLegit(pLocal, pCmd, pThreat->GetCenter(), NavViewControl::IsSilent(), true);
 		return true;
 	}
 

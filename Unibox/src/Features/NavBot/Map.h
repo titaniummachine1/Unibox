@@ -41,9 +41,13 @@ public:
 	bool LoadFromMemory(const uint8_t* pData, size_t uSize, const char* szName = nullptr);
 	bool Write(const char* szFilename = nullptr);
 	void QueryOverlapping(const Vector& vPos, float flRadius, std::vector<CNavArea*>& vOut);
+	void RebuildSpatialIndex() { BuildSpatialIndex(); }
 
 	std::vector<NavPlace_t> m_vPlaces;
 	std::vector<CNavArea> m_vAreas;
+	// Hiding spots are stored outside CNavArea so synthetic V2 query areas do
+	// not pay 24 bytes each; V2 synthesizes one virtual spot from area center.
+	std::vector<CHidingSpotList> m_vAreaHidingSpots;
 	std::vector<NavLadder_t> m_vLadders;
 	std::string m_sMapName;
 	unsigned int m_uBspSize = 0;
@@ -174,6 +178,8 @@ public:
 	std::unordered_map<AreaPair_t, CachedStucktime_t, boost::hash<AreaPair_t>> m_mConnectionStuckTime;
 	std::unordered_map<CNavArea*, CachedStucktime_t> m_mAreaStuckTime;
 	std::unordered_set<AreaPair_t, boost::hash<AreaPair_t>> m_setWalkableBridges;
+
+	CMap() = default;
 
 	explicit CMap(const char* sMapName)
 		: m_navfile(sMapName), m_sMapName(sMapName)

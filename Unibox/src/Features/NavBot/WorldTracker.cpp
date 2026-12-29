@@ -13,12 +13,16 @@ static Vec3 GetSafeEntityPos(CBaseEntity* pEntity)
 	if (!pEntity)
 		return {};
 
-	Vec3 vPos = pEntity->GetCenter();
+	// IClientEntity::GetAbsOrigin is the authoritative world position.
+	// CBaseEntity::GetCenter() adds the m_vecOrigin netvar-based bounds offset,
+	// which for dormant point objectives (flags) can be a local/zero offset
+	// and yield a bogus near-origin position. Use the netvar origin only as a
+	// last-resort fallback when the engine origin is zero.
+	Vec3 vPos = pEntity->GetAbsOrigin();
 	if (!vPos.IsZero())
 		return vPos;
-
-	vPos = pEntity->GetAbsOrigin();
-	return vPos.IsZero() ? pEntity->m_vecOrigin() : vPos;
+	vPos = pEntity->m_vecOrigin();
+	return vPos.IsZero() ? Vec3{} : vPos;
 }
 
 void CWorldTracker::OnLevelInit()
@@ -519,17 +523,43 @@ void CWorldTracker::UpdatePayloads(float flCurTime)
 			tRec.m_flRecedeTime = pWatcher->m_flRecedeTime();
 			tRec.m_bBlocked = tRec.m_iSpeedLevel == 0 && tRec.m_iNumCappers > 0;
 
+			// Pick the cart belonging to this watcher. Multi-cart maps (payload
+			// race) share one tracktrain class with team 0, so a plain first-live
+			// scan can hand the enemy cart to both watchers. Prefer a same-team
+			// cart, otherwise choose the live cart nearest the watcher's own
+			// path position at the current progress.
+			Vec3 vExpectedPath = {};
+			const int iWatcherPath = MatchPayloadPath(iTeam, nullptr, flProgress);
+			if (iWatcherPath >= 0 && iWatcherPath < int(G::PayloadPathStorage.size()))
+				vExpectedPath = G::PayloadPathStorage[size_t(iWatcherPath)].EvalProgress(flProgress);
 			Vec3 vLiveOrigin = {};
 			CBaseHandle hLiveCart = {};
+			const LiveCart_t* pTeamMatch = nullptr;
+			const LiveCart_t* pClosest = nullptr;
+			float flClosestSqr = FLT_MAX;
 			for (const auto& tCart : vCarts)
 			{
 				if (tCart.m_bDormant || tCart.m_vOrigin.IsZero())
 					continue;
 				if (IsValidTeam(iTeam) && IsValidTeam(tCart.m_iTeam) && tCart.m_iTeam != iTeam)
 					continue;
-				vLiveOrigin = tCart.m_vOrigin;
-				hLiveCart = tCart.m_hEnt;
-				break;
+				if (IsValidTeam(iTeam) && tCart.m_iTeam == iTeam && !pTeamMatch)
+					pTeamMatch = &tCart;
+				const float flDistSqr = vExpectedPath.IsZero() ? 0.f : tCart.m_vOrigin.DistToSqr(vExpectedPath);
+				if (!pClosest || flDistSqr < flClosestSqr)
+				{
+					pClosest = &tCart;
+					flClosestSqr = flDistSqr;
+				}
+			}
+			if (const LiveCart_t* pChosen = pTeamMatch ? pTeamMatch : pClosest)
+			{
+				const float flExpectedSqr = vExpectedPath.IsZero() ? 0.f : pChosen->m_vOrigin.DistToSqr(vExpectedPath);
+				if (vExpectedPath.IsZero() || flExpectedSqr <= 320.f * 320.f)
+				{
+					vLiveOrigin = pChosen->m_vOrigin;
+					hLiveCart = pChosen->m_hEnt;
+				}
 			}
 
 			if (vLiveOrigin.IsZero())

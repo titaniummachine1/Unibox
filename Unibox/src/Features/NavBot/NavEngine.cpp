@@ -1,6 +1,74 @@
 #include "NavEngine.h"
 #include "CornerRoute.h"
 #include "PathFunnel.h"
+#include "NavPathOptions.h"
+#include "NavCheckpoint.h"
+#include "NavDoorWake.h"
+#include "../NavBotV2/NavEngineV2.h"
+static uint32_t s_v2RouteRevision = 0;
+
+namespace
+{
+	struct DoorPoseCache_t
+	{
+		Vector m_vOrigin = {};
+		Vector m_vAngles = {};
+	};
+	std::unordered_map<int, DoorPoseCache_t> s_tDoorPoseCache;
+	bool s_bDoorWake = false;
+	struct DestinationTickState_t
+	{
+		int m_iLastUpdateTick = 0;
+		int m_iPendingTick = 0;
+		int m_iBeforePendingTick = 0;
+		float m_flReuseScale = 1.f;
+		bool m_bForceRepath = false;
+	};
+	DestinationTickState_t s_tDestinationTicks;
+}
+
+namespace NavDoorWake
+{
+	void Notify()
+	{
+		s_bDoorWake = true;
+	}
+}
+
+namespace NavPathOptions
+{
+	void SetReuseScale(float flScale)
+	{
+		if (std::isfinite(flScale))
+			s_tDestinationTicks.m_flReuseScale = std::clamp(flScale, 0.f, 4.f);
+	}
+
+	float GetReuseScale()
+	{
+		return s_tDestinationTicks.m_flReuseScale;
+	}
+
+	bool NavTo(const Vector& vDestination, PriorityListEnum::PriorityListEnum ePriority,
+		bool bShouldRepath, bool bIgnoreTraces, bool bForceRepath, float flReuseScale)
+	{
+		struct Restore_t
+		{
+			DestinationTickState_t& m_state;
+			float m_flScale = 0.f;
+			bool m_bForce = false;
+			Restore_t(DestinationTickState_t& state) : m_state(state), m_flScale(state.m_flReuseScale), m_bForce(state.m_bForceRepath) {}
+			~Restore_t()
+			{
+				m_state.m_flReuseScale = m_flScale;
+				m_state.m_bForceRepath = m_bForce;
+			}
+		} restore(s_tDestinationTicks);
+		if (std::isfinite(flReuseScale) && flReuseScale >= 0.f)
+			s_tDestinationTicks.m_flReuseScale = std::clamp(flReuseScale, 0.f, 4.f);
+		s_tDestinationTicks.m_bForceRepath = bForceRepath;
+		return F::NavEngine.NavTo(vDestination, ePriority, bShouldRepath, bIgnoreTraces);
+	}
+}
 #include "PathWorker.h"
 #include "Hazards.h"
 #include "Jobs/NavBotJobs.h"
@@ -12,7 +80,11 @@
 #include "BotUtils.h"
 #include "Generator/NavAutogen.h"
 #include "../FollowBot/FollowBot.h"
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
 #include <numeric>
+#include <unordered_map>
 
 static uint32_t GetSeededValue(uint64_t uSeed, uint32_t uDomain)
 {
@@ -31,13 +103,168 @@ static int GetTransientVischeckExpireTick()
 	return TICKCOUNT_TIMESTAMP(flSeconds);
 }
 
+// Shrinking-circle destination hysteresis: immediately after planning the
+// route stays reusable while a moving target stays inside 96hu; the radius
+// shrinks linearly to 2hu over 2s, so slow/stationary targets are not replanned
+// every tick while fast movers cross it and replan as fast as needed.
+static float GetDestinationReuseRadius(int iNow, int iLastUpdateTick)
+{
+	const float flScale = std::isfinite(s_tDestinationTicks.m_flReuseScale)
+		? std::clamp(s_tDestinationTicks.m_flReuseScale, 0.f, 4.f) : 1.f;
+	if (flScale <= 0.f)
+		return 0.f;
+	const float flElapsed = (iLastUpdateTick > 0 && I::GlobalVars)
+		? std::max(0.f, float(iNow - iLastUpdateTick) * I::GlobalVars->interval_per_tick)
+		: 2.f;
+	return (96.f + (2.f - 96.f) * std::clamp(flElapsed / 2.f, 0.f, 1.f)) * flScale;
+}
+
 static bool IsDoorEntity(CBaseEntity* pEntity)
 {
 	if (!pEntity)
 		return false;
 
 	const auto nClassID = pEntity->GetClassID();
-	return nClassID == ETFClassID::CBaseDoor || nClassID == ETFClassID::CBasePropDoor;
+	if (nClassID == ETFClassID::CBaseDoor || nClassID == ETFClassID::CBasePropDoor)
+		return true;
+	// Some campaign/event maps use func_movelinear brush gates.
+	return F::NavEngineV2.IsMoveLinearEntity(pEntity);
+}
+
+static bool ComputeDoorProbe(CBaseEntity* pDoor, const Vector& vClosedOrigin, const Vector& vClosedAngles,
+	Vector& vCenter, Vector& vNormal, float& flHalfThick, float& flFloorZ)
+{
+	if (!pDoor)
+		return false;
+	Vector vMins = {}, vMaxs = {};
+	bool bHaveBounds = false;
+	if (ICollideable* pCol = pDoor->GetCollideable())
+	{
+		const Vector a = pCol->OBBMins();
+		const Vector b = pCol->OBBMaxs();
+		if (std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z)
+			&& std::isfinite(b.x) && std::isfinite(b.y) && std::isfinite(b.z)
+			&& b.x > a.x + 0.05f && b.y > a.y + 0.05f && b.z > a.z + 0.05f)
+		{
+			vMins = a;
+			vMaxs = b;
+			bHaveBounds = true;
+		}
+	}
+	if (!bHaveBounds)
+	{
+		vMins = pDoor->m_vecMins();
+		vMaxs = pDoor->m_vecMaxs();
+		if (!(vMaxs.x > vMins.x + 0.05f && vMaxs.y > vMins.y + 0.05f && vMaxs.z > vMins.z + 0.05f))
+			return false;
+	}
+	matrix3x4 tMat{};
+	Math::AngleMatrix(vClosedAngles, tMat, true);
+	tMat[0][3] = vClosedOrigin.x;
+	tMat[1][3] = vClosedOrigin.y;
+	tMat[2][3] = vClosedOrigin.z;
+
+	const float flDx = vMaxs.x - vMins.x;
+	const float flDy = vMaxs.y - vMins.y;
+	const int iAxis = flDx <= flDy ? 0 : 1;
+	vNormal = { tMat[0][iAxis], tMat[1][iAxis], 0.f };
+	const float flLen = std::sqrt(vNormal.x * vNormal.x + vNormal.y * vNormal.y);
+	if (flLen < 0.5f)
+		return false;
+	vNormal.x /= flLen;
+	vNormal.y /= flLen;
+
+	const Vector vLCenter{ (vMins.x + vMaxs.x) * 0.5f, (vMins.y + vMaxs.y) * 0.5f, (vMins.z + vMaxs.z) * 0.5f };
+	vCenter = {
+		tMat[0][0] * vLCenter.x + tMat[0][1] * vLCenter.y + tMat[0][2] * vLCenter.z + tMat[0][3],
+		tMat[1][0] * vLCenter.x + tMat[1][1] * vLCenter.y + tMat[1][2] * vLCenter.z + tMat[1][3],
+		tMat[2][0] * vLCenter.x + tMat[2][1] * vLCenter.y + tMat[2][2] * vLCenter.z + tMat[2][3]
+	};
+	float flMinZ = FLT_MAX;
+	bool bFinite = true;
+	for (int c = 0; c < 8; ++c)
+	{
+		const Vector local = {
+			(c & 1) ? vMaxs.x : vMins.x,
+			(c & 2) ? vMaxs.y : vMins.y,
+			(c & 4) ? vMaxs.z : vMins.z
+		};
+		const float z = tMat[2][0] * local.x + tMat[2][1] * local.y + tMat[2][2] * local.z + tMat[2][3];
+		if (!std::isfinite(z))
+		{
+			bFinite = false;
+			break;
+		}
+		flMinZ = std::min(flMinZ, z);
+	}
+	if (!bFinite || !std::isfinite(vCenter.x) || !std::isfinite(vCenter.y) || !std::isfinite(vCenter.z))
+		return false;
+	vCenter.z = flMinZ;
+	flHalfThick = 0.5f * (iAxis == 0 ? flDx : flDy);
+	flFloorZ = flMinZ;
+	return true;
+}
+
+static bool DoorPassableByHull(CTFPlayer* pLocal, CBaseEntity* pDoor, const BlockedDoor_t& tDoor)
+{
+	if (!I::EngineTrace)
+		return true;
+	Vector vCenter{}, vNormal{};
+	float flHalfThick = 0.f, flFloorZ = 0.f;
+	if (!ComputeDoorProbe(pDoor, tDoor.m_vClosedOrigin, tDoor.m_vClosedAngles, vCenter, vNormal, flHalfThick, flFloorZ))
+		return true;
+	Vector vBase = vCenter;
+	vBase.z += 1.f;
+	const float flReach = flHalfThick + 64.f;
+	const Vector vA = vBase - vNormal * flReach;
+	const Vector vB = vBase + vNormal * flReach;
+	// Ignore low floor/step lips near the threshold while keeping the top at
+	// standing height; a closed slab still intersects this core hull.
+	static const Vector vMins = { -24.f, -24.f, 16.f };
+	static const Vector vMaxs = { 24.f, 24.f, 82.f };
+	auto fSweep = [&](const Vector& vStart, const Vector& vEnd) -> bool
+	{
+		CTraceFilterWorldAndPropsOnly tFilter(pLocal);
+		CGameTrace tTrace{};
+		SDK::TraceHull(vStart, vEnd, vMins, vMaxs, MASK_PLAYERSOLID, &tFilter, &tTrace);
+		return !tTrace.startsolid && !tTrace.allsolid && tTrace.fraction >= 0.999f;
+	};
+	return fSweep(vA, vB) && fSweep(vB, vA);
+}
+
+// One-tick zero-input coast position for accurate movement: pure math, no
+// traces or simulation storage. Ground uses the engine friction formula; air
+// keeps horizontal velocity (gravity only changes Z, irrelevant for steering).
+static Vector ComputeCoastOrigin(CTFPlayer* pLocal, const Vector& vOrigin, const Vector& vVelocity)
+{
+	if (!pLocal || !Vars::Misc::Movement::NavEngine::AccurateMovement.Value)
+		return vOrigin;
+
+	const float flDt = I::GlobalVars ? I::GlobalVars->interval_per_tick : (1.f / 66.f);
+	Vector vVel = vVelocity;
+	vVel.z = 0.f;
+	if (pLocal->OnSolid() && pLocal->m_nWaterLevel() < 2)
+	{
+		static ConVar* pFriction = H::ConVars.FindVar("sv_friction");
+		static ConVar* pStopSpeed = H::ConVars.FindVar("sv_stopspeed");
+		const float flFriction = pFriction ? pFriction->GetFloat() : 4.f;
+		const float flStopSpeed = pStopSpeed ? pStopSpeed->GetFloat() : 100.f;
+		const float flSurface = pLocal->InCond(TF_COND_LOST_FOOTING) ? 0.1f : 1.f;
+		const float flSpeed = vVel.Length();
+		if (flSpeed >= 0.1f)
+		{
+			const float flControl = std::max(flSpeed, flStopSpeed);
+			const float flNewSpeed = std::max(0.f, flSpeed - flControl * flFriction * flSurface * flDt);
+			if (flNewSpeed != flSpeed)
+				vVel *= flNewSpeed / flSpeed;
+		}
+	}
+	return vOrigin + vVel * flDt;
+}
+
+static void WalkToAccurate(CUserCmd* pCmd, CTFPlayer* pLocal, const Vector& vOrigin, const Vector& vVelocity, const Vector& vTo, float flScale = 1.f)
+{
+	SDK::WalkTo(pCmd, pLocal, ComputeCoastOrigin(pLocal, vOrigin, vVelocity), vTo, flScale);
 }
 
 static constexpr const char* kDestinationBlacklisted = "Destination blacklisted";
@@ -213,27 +440,17 @@ bool CNavEngine::IsPlayerPassableNavigation(CTFPlayer* pLocal, const Vector vFro
 	if (vDelta.LengthSqr() < 64.f) return true;
 	if (vTo.z - vFrom.z > PLAYER_JUMP_HEIGHT) return false;
 
-	constexpr float flProbeHalfWidth = 12.f;
-	const Vector vMins(-flProbeHalfWidth, -flProbeHalfWidth, PLAYER_STEP_HEIGHT);
-	const Vector vMaxsStand(flProbeHalfWidth, flProbeHalfWidth, PLAYER_HEIGHT);
-	const Vector vMaxsCrouch(flProbeHalfWidth, flProbeHalfWidth, PLAYER_DUCK_HEIGHT);
-
 	CTraceFilterNavigation tFilter(pLocal);
-	CGameTrace tTrace{};
-	SDK::TraceHull(vFrom, vTo, vMins, vMaxsStand, nMask, &tFilter, &tTrace);
-	if (!tTrace.startsolid && !tTrace.allsolid && tTrace.fraction >= 1.f)
-		return true;
-
-	CBaseEntity* pStandBlocker = tTrace.m_pEnt;
-	SDK::TraceHull(vFrom, vTo, vMins, vMaxsCrouch, nMask, &tFilter, &tTrace);
-	if (!tTrace.startsolid && !tTrace.allsolid && tTrace.fraction >= 1.f)
+	PathHullSegment_t tSegment{};
+	bool bCrouch = false;
+	CBaseEntity* pHit = nullptr;
+	if (NavHull::WalkHull(&tFilter, vFrom, vTo, HALF_PLAYER_WIDTH, true, bCrouch, tSegment, pHit))
 	{
-		if (pbNeedsCrouch) *pbNeedsCrouch = true;
+		if (pbNeedsCrouch) *pbNeedsCrouch = bCrouch;
 		return true;
 	}
-
 	if (ppBlocker)
-		*ppBlocker = tTrace.m_pEnt ? tTrace.m_pEnt : pStandBlocker;
+		*ppBlocker = pHit;
 	return false;
 }
 
@@ -246,9 +463,27 @@ bool CNavEngine::HasDirectRoute(CTFPlayer* pLocal, const Vector& vFrom, const Ve
 	return NavHull::WalkHull(&tFilter, vFrom, vTo, HALF_PLAYER_WIDTH, false, bCrouch, tSegment, pHit);
 }
 
+static void RefreshCrumbTransition(Crumb_t& c, CTFPlayer* pLocal)
+{
+	c.m_vApproachDir = c.m_vLanding - c.m_vPos;
+	c.m_flJumpHeight = std::max(0.f, c.m_vApproachDir.z);
+	c.m_flDropHeight = std::max(0.f, -c.m_vApproachDir.z);
+	if (!c.m_bRequiresJump)
+		return;
+
+	// Distance travelled before the front of the hull reaches the landing lip.
+	const float rise = c.m_flJumpHeight > TFGame::JUMP_APEX
+		? std::max(0.f, c.m_flJumpHeight - TFGame::DUCK_LIFT) : c.m_flJumpHeight;
+	const float disc = TFGame::JUMP_SPEED * TFGame::JUMP_SPEED - 2.f * TFGame::GRAVITY * rise;
+	const float time = (TFGame::JUMP_SPEED - std::sqrt(std::max(0.f, disc))) / TFGame::GRAVITY;
+	const float speed = pLocal->m_flMaxspeed();
+	c.m_flJumpLead = TFGame::HULL_HALF_WIDTH + std::clamp(speed > 0.f ? speed : 300.f, 200.f, 520.f) * time
+		+ TFGame::TAKEOFF_EARLY_MARGIN;
+}
+
 bool CNavEngine::NavTo(const Vector& vDestination, PriorityListEnum::PriorityListEnum ePriority, bool bShouldRepath, bool bIgnoreTraces)
 {
-	if (!m_pMap || !m_pPathWorker) return false;
+	if ((!m_pMap && !Vars::Misc::Movement::NavEngineV2::Enabled.Value) || !m_pPathWorker) return false;
 
 	auto pLocal = H::Entities.GetLocal();
 	if (!pLocal) return false;
@@ -272,35 +507,128 @@ bool CNavEngine::NavTo(const Vector& vDestination, PriorityListEnum::PriorityLis
 		return false;
 	}
 	constexpr float flReuseRadiusSq = 160.f * 160.f;
+	const int iNowTick = NavRuntime::CurrentTick();
 	const float flRepathRadius = PathFunnel::GetRepathRadius(pLocal->GetAbsOrigin().DistTo(vDestination));
+	const bool bV2Reuse = Vars::Misc::Movement::NavEngineV2::Enabled.Value;
 	if (!m_bBypassFailedDestination
-		&& m_iFailedDestinationTick > NavRuntime::CurrentTick()
+		&& m_iFailedDestinationTick > iNowTick
 		&& m_vFailedDestination.DistToSqr(vDestination) <= flReuseRadiusSq)
 	{
 		m_sLastFailureReason = "No solution found";
 		return false;
 	}
 
-	const bool bSamePending = m_uPendingRequestId != 0
+	const bool bForceRepath = s_tDestinationTicks.m_bForceRepath;
+	const float flPendingReuseRadius = GetDestinationReuseRadius(iNowTick, s_tDestinationTicks.m_iPendingTick);
+	const bool bSamePending = !bForceRepath
+		&& m_uPendingRequestId != 0
 		&& ePriority == m_ePendingPriority
 		&& bIgnoreTraces == m_bPendingIgnoreTraces
-		&& m_vPendingDestination.DistTo(vDestination) <= flRepathRadius;
+		&& (bV2Reuse
+			? m_vPendingDestination.DistToSqr(vDestination) <= flPendingReuseRadius * flPendingReuseRadius
+			: m_vPendingDestination.DistTo(vDestination) <= flRepathRadius);
 	if (bSamePending)
 	{
 		m_bPendingRepathOnFail = bShouldRepath;
 		return true;
 	}
 
-	const bool bCanReuse = IsPathing()
+	const float flDestinationReuseRadius = GetDestinationReuseRadius(iNowTick, s_tDestinationTicks.m_iLastUpdateTick);
+	const bool bCanReuse = !bForceRepath
+		&& IsPathing()
+		&& (!Vars::Misc::Movement::NavEngineV2::Enabled.Value || s_v2RouteRevision == F::NavEngineV2.Revision())
 		&& !m_bRepathRequested
 		&& !m_bBypassFailedDestination
 		&& m_uPendingRequestId == 0
 		&& ePriority == m_eCurrentPriority
 		&& bIgnoreTraces == m_bIgnoreTraces
-		&& m_vLastDestination.DistTo(vDestination) <= flRepathRadius;
+		&& (bV2Reuse
+			? m_vLastDestination.DistToSqr(vDestination) <= flDestinationReuseRadius * flDestinationReuseRadius
+			: m_vLastDestination.DistTo(vDestination) <= flRepathRadius);
 	if (bCanReuse)
 	{
 		m_bRepathOnFail = bShouldRepath;
+		m_sLastFailureReason.clear();
+		return true;
+	}
+
+	if (Vars::Misc::Movement::NavEngineV2::Enabled.Value)
+	{
+		std::vector<NavV2Waypoint_t> route;
+		const Vector vStart = pLocal->GetAbsOrigin();
+		if (!F::NavEngineV2.FindPath(vStart, vDestination, route) || route.empty())
+			return Fail("No reachable V2 corridor");
+		std::deque<Crumb_t> crumbs;
+		uint32_t uAnchoredWaypoints = 0;
+		for (const auto& point : route)
+		{
+			Crumb_t c;
+			c.m_vPos = point.pos;
+			c.m_uPosHandle = point.m_uPosHandle;
+			c.m_vPosLocal = point.m_vPosLocal;
+			c.m_uLandingHandle = point.m_uLandingHandle;
+			c.m_vLandingLocal = point.m_vLandingLocal;
+			if (c.m_uPosHandle || c.m_uLandingHandle)
+				++uAnchoredWaypoints;
+			// Legacy .nav metadata is optional (maps without a .nav must still
+			// navigate through V2); null area means default job/hazard metadata.
+			// A stationary area beneath a pad does not describe its occupants.
+			c.m_pNavArea = c.m_uPosHandle ? nullptr : FindClosestNavArea(point.pos, false);
+			c.m_iLinkType = point.action;
+			c.m_bRequiresJump = point.action == kNavV2LinkJump || point.action == kNavV2LinkDuckJump;
+			c.m_bRequiresDrop = point.action == kNavV2LinkDrop;
+			// FollowCrumbs ducks after takeoff. Crouching on approach suppresses jumping.
+			c.m_bRequiresCrouch = point.crouch && !c.m_bRequiresJump;
+			if (point.action)
+			{
+				c.m_vLanding = point.landing;
+				c.m_pTargetArea = c.m_uLandingHandle ? nullptr : FindClosestNavArea(point.landing, false);
+				RefreshCrumbTransition(c, pLocal);
+			}
+			crumbs.push_back(c);
+		}
+		// Replacing an active route (moving target / forced repath) must not
+		// erase physical movement progress or a door-wait timer. Otherwise
+		// continuous replanning can postpone stuck detection and BlockDoor
+		// indefinitely.
+		const bool bKeepProgress = !m_vCrumbs.empty() && ePriority == m_eCurrentPriority;
+		const int iSavedDoorWaitStart = m_iDoorWaitStartTick;
+		const int iSavedDoorWaitEnt = m_iDoorWaitEntIndex;
+		const Vector vSavedDoorOrigin = m_vDoorWaitLastOrigin;
+		const Vector vSavedDoorAngles = m_vDoorWaitLastAngles;
+		const Vector vSavedStuckPos = m_vLastStuckSamplePos;
+		const float flSavedLastDist = m_flLastDistToCrumb;
+		CNavArea* pSavedProgressArea = m_pLastProgressArea;
+		const int iSavedStuckJumps = m_iStuckJumps;
+		const Timer tSavedStuckTimer = m_tStuckSampleTimer;
+		const Timer tSavedProgressTimer = m_tLastProgressTimer;
+		ClearPathState();
+		if (bKeepProgress)
+		{
+			m_iDoorWaitStartTick = iSavedDoorWaitStart;
+			m_iDoorWaitEntIndex = iSavedDoorWaitEnt;
+			m_vDoorWaitLastOrigin = vSavedDoorOrigin;
+			m_vDoorWaitLastAngles = vSavedDoorAngles;
+			m_vLastStuckSamplePos = vSavedStuckPos;
+			m_flLastDistToCrumb = flSavedLastDist;
+			m_pLastProgressArea = pSavedProgressArea;
+			m_iStuckJumps = iSavedStuckJumps;
+			m_tStuckSampleTimer = tSavedStuckTimer;
+			m_tLastProgressTimer = tSavedProgressTimer;
+		}
+		m_vCrumbs.swap(crumbs);
+		m_uDestinationAnchorHandle = m_vCrumbs.back().m_uPosHandle;
+		m_vDestinationAnchorLocal = m_vCrumbs.back().m_vPosLocal;
+		m_uAnchoredWaypointCount = uAnchoredWaypoints;
+		m_tLastCrumb.m_vPos = m_vLastFollowOrigin = vStart;
+		s_v2RouteRevision = F::NavEngineV2.Revision();
+		m_uPendingRequestId = 0;
+		m_bRepathRequested = false;
+		m_bRepathOnFail = bShouldRepath;
+		m_bIgnoreTraces = bIgnoreTraces;
+		m_vLastDestination = m_uDestinationAnchorHandle ? m_vCrumbs.back().m_vPos : vDestination;
+		s_tDestinationTicks.m_iLastUpdateTick = iNowTick;
+		m_eCurrentPriority = ePriority;
 		m_sLastFailureReason.clear();
 		return true;
 	}
@@ -349,6 +677,7 @@ bool CNavEngine::NavTo(const Vector& vDestination, PriorityListEnum::PriorityLis
 		m_bRepathBeforePending = m_bRepathOnFail;
 		m_bIgnoreTracesBeforePending = m_bIgnoreTraces;
 		m_vDestinationBeforePending = m_vLastDestination;
+		s_tDestinationTicks.m_iBeforePendingTick = s_tDestinationTicks.m_iLastUpdateTick;
 		m_bHadActivePathBeforePending = !m_vCrumbs.empty();
 	}
 	m_bRecoveryRetryUsed = m_bBypassFailedDestination;
@@ -361,6 +690,7 @@ bool CNavEngine::NavTo(const Vector& vDestination, PriorityListEnum::PriorityLis
 	m_eCurrentPriority = ePriority;
 	m_uPendingRequestId = m_uNextRequestId;
 	m_vPendingDestination = vDestination;
+	s_tDestinationTicks.m_iPendingTick = iNowTick;
 	m_ePendingPriority = ePriority;
 	m_bPendingRepathOnFail = bShouldRepath;
 	m_bPendingIgnoreTraces = bIgnoreTraces;
@@ -474,6 +804,7 @@ bool CNavEngine::StoreValidatedCrumbs(const std::vector<CachedPathCrumb_t>& vCru
 	ResetFollowVariation();
 	m_tLastCrumb = {};
 	m_vCrumbs = std::move(vValidated);
+	m_uDestinationAnchorHandle = m_uAnchoredWaypointCount = 0;
 	return true;
 }
 
@@ -488,6 +819,7 @@ void CNavEngine::PollPathWorker(CTFPlayer* pLocal)
 			m_bRepathOnFail = m_bRepathBeforePending;
 			m_bIgnoreTraces = m_bIgnoreTracesBeforePending;
 			m_vLastDestination = m_vDestinationBeforePending;
+			s_tDestinationTicks.m_iLastUpdateTick = s_tDestinationTicks.m_iBeforePendingTick;
 			m_bRepathRequested = false;
 		};
 	auto FinalizeFailure = [&](const char* sReason, const Vector& vDestination, bool bNoSolution, int iExpireTick)
@@ -608,6 +940,7 @@ void CNavEngine::PollPathWorker(CTFPlayer* pLocal)
 			m_pHazardAbandonArea = nullptr;
 		}
 		m_vLastDestination = m_vPendingDestination;
+		s_tDestinationTicks.m_iLastUpdateTick = s_tDestinationTicks.m_iPendingTick ? s_tDestinationTicks.m_iPendingTick : NavRuntime::CurrentTick();
 		m_bRepathOnFail = m_bPendingRepathOnFail;
 		m_bIgnoreTraces = m_bPendingIgnoreTraces;
 		m_bHadActivePathBeforePending = false;
@@ -618,6 +951,32 @@ void CNavEngine::PollPathWorker(CTFPlayer* pLocal)
 		}
 		m_eCurrentPriority = tResult.m_ePriority;
 	}
+}
+
+NavHidingSpotView CNavEngine::GetHidingSpots(const CNavArea* pArea) const
+{
+	NavHidingSpotView view{};
+	if (!pArea || !m_pMap)
+		return view;
+	const auto& areas = m_pMap->m_navfile.m_vAreas;
+	if (pArea < areas.data() || pArea >= areas.data() + areas.size())
+		return view;
+	const size_t uIndex = size_t(pArea - areas.data());
+	const auto& stored = m_pMap->m_navfile.m_vAreaHidingSpots;
+	if (uIndex < stored.size() && !stored[uIndex].empty())
+	{
+		view.m_pSpots = stored[uIndex].begin();
+		view.m_nCount = stored[uIndex].size();
+		return view;
+	}
+	if (m_bV2SyntheticMap)
+	{
+		view.m_tSingle.m_uId = pArea->m_uId;
+		view.m_tSingle.m_vPos = pArea->m_vCenter;
+		view.m_tSingle.m_fFlags = CHidingSpot::IN_COVER;
+		view.m_nCount = 1;
+	}
+	return view;
 }
 
 float CNavEngine::GetPathCost(CNavArea* pStartArea, CNavArea* pDestinationArea)
@@ -968,16 +1327,19 @@ bool CNavEngine::WalkPathSegment(ITraceFilter* pFilter, const Vector& vFrom, con
 	if (const auto it = m_mHullWalkCache.find(tKey); it != m_mHullWalkCache.end() && it->second.m_iExpireTick > iNow)
 	{
 		bCrouch = it->second.m_bCrouch;
-		tSegment.m_vProfile = it->second.m_vProfile;
 		return true;
 	}
 
-	if (!NavHull::WalkHull(pFilter, vFrom, vTo, NAV_GEN_HALF_WIDTH, true, bCrouch, tSegment, pHit))
+	if (!NavHull::WalkHull(pFilter, vFrom, vTo, HALF_PLAYER_WIDTH, true, bCrouch, tSegment, pHit))
 		return false;
 
-	if (m_mHullWalkCache.size() >= 4096)
+	// Keep this cache tiny and profile-free: old 4096-entry profile vectors
+	// cost several MB of heap and allocation churn for no correctness gain.
+	if (m_mHullWalkCache.size() >= 1024)
 		std::erase_if(m_mHullWalkCache, [iNow](const auto& tPair) { return tPair.second.m_iExpireTick <= iNow; });
-	m_mHullWalkCache[tKey] = { TICKCOUNT_TIMESTAMP(0.5f), bCrouch, tSegment.m_vProfile };
+	if (m_mHullWalkCache.size() >= 1024)
+		m_mHullWalkCache.clear();
+	m_mHullWalkCache[tKey] = { TICKCOUNT_TIMESTAMP(0.5f), bCrouch };
 	return true;
 }
 
@@ -1215,6 +1577,7 @@ void CNavEngine::CheckBlacklist(CTFPlayer* pLocal)
 		Vector vAhead = tCrumb.m_vPos - vLocalOrigin; vAhead.z = 0.f;
 		if (vAhead.LengthSqr() > 1800.f * 1800.f) break;
 
+		if (!tCrumb.m_pNavArea) continue;
 		const float flHazard = F::Hazards.GetCost(tCrumb.m_pNavArea);
 		const Hazard_t* pHazard = F::Hazards.GetHazard(tCrumb.m_pNavArea);
 		const float flThreshold = pHazard ? HazardAbandonThreshold(pHazard->m_eKind, bCapture, bSafeCapping) : (bCapture ? 4000.f : 2500.f);
@@ -1257,7 +1620,16 @@ void CNavEngine::Reset(bool bForced)
 	m_vHullDebug.clear();
 	m_mHullWalkCache.clear();
 	m_tStats = {};
+	m_uAnchorResolveFailures = m_uLostBoardingReplans = 0;
+	for (auto& tDoor : m_vBlockedDoors)
+	{
+		if (tDoor.m_bActive)
+			ReleaseBlockedDoor(tDoor);
+	}
 	m_vBlockedDoors.clear();
+	s_tDoorPoseCache.clear();
+	s_bDoorWake = false;
+	m_tDoorUpdateTimer.Update();
 	m_bLocalAreaSearchFailed = false;
 	m_tOffMeshTimer.Update();
 	m_vOffMeshTarget = {};
@@ -1285,11 +1657,66 @@ bool CNavEngine::EnsureMapLoaded(bool bForced)
 	if (sLevelName.empty())
 		return false;
 
-	const bool bLevelChanged = sLevelName != m_sNavLevel;
+	if (Vars::Misc::Movement::NavEngineV2::Enabled.Value)
+	{
+		// V2 never reads .nav files: synthesize the area query layer from the
+		// V2 base mesh once it is ready so jobs/hazards/goal queries work.
+		if (sLevelName != m_sNavLevel)
+		{
+			if (m_pPathWorker) m_pPathWorker->Stop();
+			m_pMap.reset();
+			m_vRespawnRoomExitAreas.clear();
+			m_bUpdatedRespawnRooms = false;
+			m_bNavLoadAttempted = false;
+			m_bV2SyntheticMap = false;
+			m_sNavLevel = std::string(sLevelName);
+		}
+		if (m_pMap && m_pMap->m_eState == NavStateEnum::Active && m_bV2SyntheticMap)
+		{
+			if (m_pPathWorker && m_pPathWorker->IsRunning())
+				return true;
+			if (m_pPathWorker && m_pPathWorker->Start(m_pMap.get()))
+				return true;
+			return false;
+		}
+		if (!F::NavEngineV2.IsReady())
+			return false;
+		auto pMap = std::make_unique<CMap>();
+		pMap->m_sMapName = std::string(sLevelName);
+		F::NavEngineV2.BuildLegacyNavFile(pMap->m_navfile);
+		pMap->m_navfile.m_sMapName = std::string(sLevelName);
+		pMap->m_eState = pMap->m_navfile.m_vAreas.empty() ? NavStateEnum::Unavailable : NavStateEnum::Active;
+		if (pMap->m_eState != NavStateEnum::Active)
+			return false;
+		if (m_pPathWorker) m_pPathWorker->Stop();
+		m_pMap = std::move(pMap);
+		m_bV2SyntheticMap = true;
+		m_vRespawnRoomExitAreas.clear();
+		m_bUpdatedRespawnRooms = false;
+		m_bNavLoadAttempted = true;
+		F::Hazards.Reset();
+		if (!m_pPathWorker || !m_pPathWorker->Start(m_pMap.get()))
+		{
+			m_sLastFailureReason = "Path worker failed to start";
+			m_pMap.reset();
+			m_bV2SyntheticMap = false;
+			return false;
+		}
+		m_sLastFailureReason.clear();
+		return true;
+	}
+
+	const bool bLevelChanged = sLevelName != m_sNavLevel || m_bV2SyntheticMap;
 	if (bLevelChanged)
 	{
 		NavAutogen::Cancel();
 		m_bManualNavGeneration = false;
+	}
+	if (m_bV2SyntheticMap)
+	{
+		if (m_pPathWorker) m_pPathWorker->Stop();
+		m_pMap.reset();
+		m_bV2SyntheticMap = false;
 	}
 	if (!Vars::Misc::Movement::NavEngine::Generate.Value && !m_bManualNavGeneration && NavAutogen::IsPending())
 		NavAutogen::Cancel(false);
@@ -1634,15 +2061,282 @@ bool CNavEngine::IsNavMeshLoaded() const
 
 bool CNavEngine::IsReady()
 {
+	if (Vars::Misc::Movement::NavEngineV2::Enabled.Value)
+		return I::EngineClient && I::EngineClient->IsInGame() && F::NavEngineV2.IsReady();
 	if (!Vars::Misc::Movement::NavEngine::Enabled.Value) { m_tRestartTimer.Update(); return false; }
 	if (!m_tRestartTimer.Check(0.5f))                       return false;
-	if (!I::EngineClient->IsInGame())                     return false;
+	if (!I::EngineClient || !I::EngineClient->IsInGame())   return false;
 	return IsNavMeshLoaded();
 }
 
-void CNavEngine::ClearPathState()
+std::string CNavEngine::RunNavBenchmark(int iIterations)
 {
+	const bool bCompareV1 = iIterations < 0;
+	iIterations = std::clamp(std::abs(iIterations), 1, 20);
+	const bool bV2 = Vars::Misc::Movement::NavEngineV2::Enabled.Value;
+
+	auto fLegacyBenchmark = [&]() -> std::string
+	{
+		if (!m_pMap || m_pMap->m_eState != NavStateEnum::Active)
+			return "V1 not ready";
+		auto& vAreas = m_pMap->m_navfile.m_vAreas;
+		if (vAreas.size() < 4)
+			return "V1 too few areas";
+		const int iPairs = std::min<int>(128, int(vAreas.size()));
+		std::vector<std::pair<CNavArea*, CNavArea*>> pairs;
+		pairs.reserve(size_t(iPairs));
+		uint64_t uSeed = 0x9e3779b97f4a7c15ull;
+		auto fNext = [&]() -> uint32_t
+		{
+			uSeed = uSeed * 6364136223846793005ull + 1442695040888963407ull;
+			return uint32_t(uSeed >> 32);
+		};
+		for (int i = 0; i < iPairs; ++i)
+		{
+			CNavArea* pA = &vAreas[fNext() % uint32_t(vAreas.size())];
+			CNavArea* pB = &vAreas[fNext() % uint32_t(vAreas.size())];
+			if (pB == pA)
+				pB = &vAreas[(size_t(pB - vAreas.data()) + 1) % vAreas.size()];
+			pairs.emplace_back(pA, pB);
+		}
+		const SolveContext tCtx = CMap::BuildSolveContext(true);
+		std::vector<CNavArea*> vPath;
+		vPath.reserve(64);
+		std::lock_guard lock(m_pMap->m_mutex);
+		for (int i = 0; i < std::min<int>(16, iPairs); ++i)
+			m_pMap->Solve(pairs[size_t(i)].first, pairs[size_t(i)].second, tCtx, vPath, nullptr);
+		std::vector<double> times;
+		times.reserve(pairs.size() * size_t(iIterations));
+		size_t nSuccess = 0, nWaypoints = 0;
+		const auto tStart = std::chrono::steady_clock::now();
+		for (int it = 0; it < iIterations; ++it)
+		{
+			for (const auto& [pA, pB] : pairs)
+			{
+				const auto t0 = std::chrono::steady_clock::now();
+				const int iResult = m_pMap->Solve(pA, pB, tCtx, vPath, nullptr);
+				const auto t1 = std::chrono::steady_clock::now();
+				times.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+				if (iResult == 0 || iResult == 3)
+				{
+					++nSuccess;
+					nWaypoints += vPath.size();
+				}
+			}
+		}
+		const auto tEnd = std::chrono::steady_clock::now();
+		std::sort(times.begin(), times.end());
+		auto fPct = [&](double flPct) -> double
+		{
+			if (times.empty()) return 0.0;
+			const size_t uIdx = std::min(times.size() - 1, size_t(flPct * double(times.size() - 1)));
+			return times[uIdx];
+		};
+		const double flMean = !times.empty() ? std::accumulate(times.begin(), times.end(), 0.0) / double(times.size()) : 0.0;
+		const size_t nBytes = vAreas.size() * sizeof(CNavArea)
+			+ m_pMap->m_navfile.m_vTailData.size();
+		return std::format("V1 map={} areas={} graphKB={:.1f} paths={} iters={} ok={} avgWaypoints={:.1f} totalMs={:.2f} meanUs={:.1f} p50Us={:.1f} p95Us={:.1f}",
+			m_pMap->m_sMapName, vAreas.size(), double(nBytes) / 1024.0,
+			int(times.size()), iIterations, nSuccess,
+			nSuccess ? double(nWaypoints) / double(nSuccess) : 0.0,
+			std::chrono::duration<double, std::milli>(tEnd - tStart).count(),
+			flMean, fPct(0.50), fPct(0.95));
+	};
+
+	std::string sResult = "not ready";
+	if (bV2)
+	{
+		EnsureMapLoaded();
+		sResult = F::NavEngineV2.RunBenchmark(iIterations);
+		if (bCompareV1)
+		{
+			const std::string sLegacy = fLegacyBenchmark();
+			if (sLegacy.starts_with("V1 map="))
+				sResult += " " + sLegacy;
+		}
+	}
+	else
+		sResult = fLegacyBenchmark();
+
+	const size_t nSynthAreas = m_pMap ? m_pMap->m_navfile.m_vAreas.size() : 0;
+	size_t nSynthHeapBytes = 0;
+	if (m_pMap)
+	{
+		for (const auto& area : m_pMap->m_navfile.m_vAreas)
+		{
+			nSynthHeapBytes += area.m_vConnections.capacity() * sizeof(NavConnect_t);
+		}
+		for (const auto& spots : m_pMap->m_navfile.m_vAreaHidingSpots)
+		{
+			nSynthHeapBytes += spots.HeapBytes();
+		}
+	}
+	sResult += std::format(" engine={} synthAreas={} synthAreaKB={:.1f} synthHeapKB={:.1f} stats(sub={},rej={},aband={},stuck={},short={})",
+		bV2 ? "v2" : "v1", nSynthAreas, double(nSynthAreas * sizeof(CNavArea)) / 1024.0,
+		double(nSynthHeapBytes) / 1024.0,
+		m_tStats.m_iSubmitted, m_tStats.m_iHullRejects, m_tStats.m_iAbandons, m_tStats.m_iStuck, m_tStats.m_iShortcuts);
+
+	if (const char* szDir = std::getenv("UNIBOX_NAV_DIAG_DIR"); szDir && *szDir)
+	{
+		std::error_code tError;
+		const std::filesystem::path tDir(szDir);
+		std::filesystem::create_directories(tDir, tError);
+		std::ofstream tFile(tDir / "navbench.txt", std::ios::app);
+		if (tFile)
+			tFile << sResult << '\n';
+	}
+	return sResult;
+}
+
+uint32_t CNavEngine::ActiveDestinationHandle() const
+{
+	if (!Vars::Misc::Movement::NavEngineV2::Enabled.Value || m_vCrumbs.empty() || m_bRepathRequested
+		|| m_uPendingRequestId || s_v2RouteRevision != F::NavEngineV2.Revision())
+		return 0;
+	return m_vCrumbs.back().m_uPosHandle;
+}
+
+bool CNavEngine::ResolveActiveDestinationAnchor()
+{
+	if (!m_uDestinationAnchorHandle)
+		return true;
+	Vector goal{};
+	if (!F::NavEngineV2.ResolveAttachedPoint(m_uDestinationAnchorHandle, m_vDestinationAnchorLocal, goal))
+	{
+		++m_uAnchorResolveFailures;
+		CancelPath();
+		m_sLastFailureReason = "Moving destination lost";
+		return false;
+	}
+	m_vLastDestination = goal;
+	return true;
+}
+
+bool CNavEngine::HasGroundSupport(CTFPlayer* pLocal, uint32_t handle)
+{
+	if (!pLocal || !pLocal->OnSolid()) return false;
+	auto* ground = pLocal->m_hGroundEntity().Get();
+	if (!ground) return false;
+	for (auto* ent = ground; ent; ent = ent->GetMoveParent())
+	{
+		if (ent->entindex() == 0) return !handle;
+		if (handle && uint32_t(ent->GetRefEHandle().ToInt()) == handle) return true;
+		if (!handle && (ent->GetClassID() == ETFClassID::CFuncTrackTrain || uint8_t(ent->movetype()) != MOVETYPE_NONE))
+			return false;
+	}
+	return !handle;
+}
+
+static bool IsMovingStep(const Crumb_t& c)
+{
+	return c.m_iLinkType == kNavV2LinkStep && c.IsMovingBoundary();
+}
+
+static bool ReachedMovingLanding(CTFPlayer* pLocal, const Crumb_t& boundary)
+{
+	const Vector origin = pLocal->GetAbsOrigin();
+	return origin.DistTo2DSqr(boundary.m_vLanding) <= NavCheckpoint::HalfWidth * NavCheckpoint::HalfWidth
+		&& std::fabs(origin.z - boundary.m_vLanding.z) <= TFGame::STEP_HEIGHT
+		&& CNavEngine::HasGroundSupport(pLocal, boundary.m_uLandingHandle);
+}
+
+bool CNavEngine::RefreshV2MovingCrumbs(CTFPlayer* pLocal)
+{
+	const bool pendingLanding = m_tLastCrumb.IsMovingBoundary();
+	if (m_vCrumbs.empty() || (!m_uAnchoredWaypointCount && !pendingLanding))
+		return true;
+	auto resolve = [&](uint32_t handle, const Vector& local, Vector& world)
+	{
+		if (!handle || F::NavEngineV2.ResolveAttachedPoint(handle, local, world))
+			return true;
+		++m_uAnchorResolveFailures;
+		return false;
+	};
+	auto refresh = [&](Crumb_t& c, bool active, bool committed)
+	{
+		if (!c.m_uPosHandle && !c.m_uLandingHandle)
+			return true;
+		if (!resolve(c.m_uLandingHandle, c.m_vLandingLocal, c.m_vLanding))
+			return false;
+		// The source can retreat or disappear on the tick we land.
+		if (active && c.IsMovingBoundary() && (IsMovingStep(c) || committed) && ReachedMovingLanding(pLocal, c))
+			return true;
+		if (committed && (&c == &m_tLastCrumb || !pLocal->OnSolid()))
+			return true;
+		if (!resolve(c.m_uPosHandle, c.m_vPosLocal, c.m_vPos))
+			return false;
+		if (c.m_iLinkType)
+			RefreshCrumbTransition(c, pLocal);
+		return !c.IsMovingBoundary() || F::NavEngineV2.ValidateAttachedTransition(
+			c.m_iLinkType, c.m_uPosHandle, c.m_vPos, c.m_uLandingHandle, c.m_vLanding);
+	};
+
+	// A step still needs its arc until the arrival waypoint is consumed. After
+	// takeoff, only the landing waypoint matters; the old lip can move away.
+	bool valid = refresh(m_tLastCrumb, true, m_tLastCrumb.IsTransition());
+	for (auto& c : m_vCrumbs)
+	{
+		if (!valid) break;
+		const bool active = &c == &m_vCrumbs.front() && !pendingLanding;
+		const bool committed = active && (c.m_bDropCommitted || (c.m_bRequiresJump && m_iJumpStartTick));
+		valid = refresh(c, active, committed);
+	}
+	if (valid)
+	{
+		if (pendingLanding && (IsMovingStep(m_tLastCrumb) || pLocal->OnSolid())
+			&& F::NavEngineV2.CrossesDoor(pLocal->GetAbsOrigin(), m_tLastCrumb.m_vLanding))
+			valid = false;
+		// A consumed door entry still authorizes only its recorded exit approach.
+		const bool pendingDoorExit = m_tLastCrumb.m_iLinkType == kNavV2LinkDoor
+			&& m_vCrumbs.front().m_uPosHandle == m_tLastCrumb.m_uLandingHandle
+			&& (m_vCrumbs.front().m_vPos - m_tLastCrumb.m_vLanding).LengthSqr() < 1.f;
+		Vector previous = pendingLanding || pendingDoorExit ? m_tLastCrumb.m_vLanding : pLocal->GetAbsOrigin();
+		for (const auto& c : m_vCrumbs)
+		{
+			// A committed airborne jump/drop keeps its landing, not its old lip.
+			if (&c == &m_vCrumbs.front() && !pendingLanding && !pLocal->OnSolid()
+				&& (c.m_bDropCommitted || (c.m_bRequiresJump && m_iJumpStartTick)))
+			{
+				previous = c.m_vLanding;
+				continue;
+			}
+			if (F::NavEngineV2.CrossesDoor(previous, c.m_vPos)
+				|| (c.m_iLinkType && c.m_iLinkType != kNavV2LinkDoor && F::NavEngineV2.CrossesDoor(c.m_vPos, c.m_vLanding)))
+			{
+				valid = false;
+				break;
+			}
+			previous = c.m_iLinkType ? c.m_vLanding : c.m_vPos;
+		}
+	}
+	if (valid)
+	{
+		if (m_uDestinationAnchorHandle)
+			m_vLastDestination = m_vCrumbs.back().m_vPos;
+		return true;
+	}
+	++m_uLostBoardingReplans;
+	if (m_eCurrentPriority == PriorityListEnum::Capture)
+		CancelPath(); // Let the job reacquire the current platform.
+	else
+	{
+		ClearPathState(true);
+		m_bRepathRequested = true;
+		m_iNextRepathTick = 0;
+	}
+	m_sLastFailureReason = "Moving platform connection lost";
+	return false;
+}
+
+void CNavEngine::ClearPathState(bool keepDestination)
+{
+	if (!keepDestination)
+	{
+		m_uDestinationAnchorHandle = 0;
+		m_vDestinationAnchorLocal = {};
+	}
 	m_vCrumbs.clear();
+	m_uAnchoredWaypointCount = 0;
 	m_tCurrentCrumb = {};
 	m_tLastCrumb = {};
 	m_vCurrentPathDir = {};
@@ -1658,6 +2352,7 @@ void CNavEngine::ClearPathState()
 	m_iDoorWaitStartTick = 0;
 	m_iDoorWaitEntIndex = 0;
 	m_bHoldingCrouch = false;
+	m_vOffMeshTarget = {};
 	ResetFollowVariation();
 	m_vHullDebug.clear();
 	m_tStuckSampleTimer.Update();
@@ -1691,7 +2386,7 @@ void CNavEngine::AbandonPath(const char* sReason, bool bStuck)
 			+ std::max(Vars::Misc::Movement::NavEngine::StuckBlacklistTime.Value, 1) * std::min(m_iStuckDestinationCount, 5));
 		bGiveUp = m_iStuckDestinationCount >= 4;
 	}
-	ClearPathState();
+	ClearPathState(!bGiveUp && (bStuck || m_bRepathOnFail));
 	m_uPendingRequestId = 0;
 	if (m_pPathWorker) m_pPathWorker->CancelAll();
 	if (bGiveUp)
@@ -1985,11 +2680,19 @@ void CNavEngine::BlockDoor(CBaseEntity* pDoor)
 	m_pMap->m_navfile.QueryOverlapping(vCenter, (vMaxs - vMins).Length() * 0.5f + 64.f, vCandidates);
 
 	it->m_vAreas.clear();
+	const bool bFirstBlock = it->m_iStrikes == 0;
 	it->m_iStrikes++;
-	it->m_vClosedOrigin = vOrigin;
-	it->m_vClosedAngles = pDoor->GetAbsAngles();
+	if (bFirstBlock)
+	{
+		// Keep the original closed doorway reference; a re-cut can trigger
+		// while a sliding door is still finishing its closing animation.
+		it->m_vClosedOrigin = vOrigin;
+		it->m_vClosedAngles = pDoor->GetAbsAngles();
+	}
 	it->m_iExpireTick = TICKCOUNT_TIMESTAMP(30.f * std::min(it->m_iStrikes, 6));
 	it->m_bActive = true;
+	s_tDoorPoseCache[iIndex] = { vOrigin, pDoor->GetAbsAngles() };
+	F::NavEngineV2.SetDoorBlocked(iIndex, true);
 
 	for (auto pArea : vCandidates)
 	{
@@ -2009,6 +2712,7 @@ void CNavEngine::BlockDoor(CBaseEntity* pDoor)
 
 void CNavEngine::ReleaseBlockedDoor(BlockedDoor_t& tDoor)
 {
+	F::NavEngineV2.SetDoorBlocked(tDoor.m_iEntIndex, false);
 	tDoor.m_bActive = false;
 	if (!m_pMap)
 		return;
@@ -2025,29 +2729,71 @@ void CNavEngine::ReleaseBlockedDoor(BlockedDoor_t& tDoor)
 
 void CNavEngine::UpdateBlockedDoors()
 {
-	if (m_vBlockedDoors.empty() || !m_tDoorUpdateTimer.Run(0.25f))
-		return;
-
-	const int iNow = I::GlobalVars->tickcount;
-	for (auto& tDoor : m_vBlockedDoors)
+	if (m_vBlockedDoors.empty() || !I::ClientEntityList)
 	{
-		if (!tDoor.m_bActive)
-			continue;
-
-		auto pEntity = I::ClientEntityList->GetClientEntity(tDoor.m_iEntIndex);
-		auto pDoor = pEntity ? pEntity->As<CBaseEntity>() : nullptr;
-		const bool bGone = !pDoor;
-		const bool bMoved = pDoor && !pDoor->IsDormant()
-			&& (pDoor->GetAbsOrigin().DistToSqr(tDoor.m_vClosedOrigin) > 8.f * 8.f
-				|| pDoor->GetAbsAngles().DistToSqr(tDoor.m_vClosedAngles) > 5.f * 5.f);
-		if (bGone || bMoved || iNow >= tDoor.m_iExpireTick)
-			ReleaseBlockedDoor(tDoor);
+		s_bDoorWake = false;
+		return;
 	}
+	// Game events (round/capture/payload/flag changes) wake the small set of
+	// known door blockers immediately; otherwise only their cached pose is
+	// compared at 4 Hz. A hull sweep runs only after that pose changes or on a
+	// wake event, never continuously for a stationary door.
+	const bool bWake = s_bDoorWake;
+	s_bDoorWake = false;
+	if (!bWake && !m_tDoorUpdateTimer.Run(0.25f))
+		return;
+	if (bWake)
+		m_tDoorUpdateTimer.Update();
 
-	std::erase_if(m_vBlockedDoors, [iNow](const BlockedDoor_t& tDoor)
+	CTFPlayer* pLocal = H::Entities.GetLocal();
+	const int iNow = I::GlobalVars ? I::GlobalVars->tickcount : 0;
+	for (auto it = m_vBlockedDoors.begin(); it != m_vBlockedDoors.end();)
+	{
+		auto& tDoor = *it;
+		auto* pEntity = I::ClientEntityList->GetClientEntity(tDoor.m_iEntIndex);
+		auto* pDoor = pEntity ? pEntity->As<CBaseEntity>() : nullptr;
+		if (!pDoor || !IsDoorEntity(pDoor))
 		{
-			return !tDoor.m_bActive && iNow >= tDoor.m_iExpireTick;
-		});
+			if (tDoor.m_bActive)
+				ReleaseBlockedDoor(tDoor);
+			s_tDoorPoseCache.erase(tDoor.m_iEntIndex);
+			it = m_vBlockedDoors.erase(it);
+			continue;
+		}
+		if (pDoor->IsDormant() || !pLocal)
+		{
+			++it;
+			continue;
+		}
+
+		auto& tPose = s_tDoorPoseCache[tDoor.m_iEntIndex];
+		const Vector vOrigin = pDoor->GetAbsOrigin();
+		const Vector vAngles = pDoor->GetAbsAngles();
+		const bool bPoseChanged = vOrigin.DistToSqr(tPose.m_vOrigin) > 0.01f
+			|| vAngles.DistToSqr(tPose.m_vAngles) > 0.01f;
+		if (!bWake && !bPoseChanged)
+		{
+			if (tDoor.m_bActive && iNow >= tDoor.m_iExpireTick)
+				tDoor.m_iExpireTick = TICKCOUNT_TIMESTAMP(30.f * std::min(tDoor.m_iStrikes, 6));
+			++it;
+			continue;
+		}
+		tPose.m_vOrigin = vOrigin;
+		tPose.m_vAngles = vAngles;
+
+		const bool bPassable = DoorPassableByHull(pLocal, pDoor, tDoor);
+		if (!bPassable && !tDoor.m_bActive)
+			BlockDoor(pDoor);
+		else if (bPassable && tDoor.m_bActive)
+			ReleaseBlockedDoor(tDoor);
+		else if (tDoor.m_bActive && iNow >= tDoor.m_iExpireTick)
+		{
+			// Keep the live cut fresh for long-lived blockers; expiry only gates
+			// the legacy nav-area blacklist.
+			tDoor.m_iExpireTick = TICKCOUNT_TIMESTAMP(30.f * std::min(tDoor.m_iStrikes, 6));
+		}
+		++it;
+	}
 }
 
 void CNavEngine::ResetStuckProgress(const Vector& vLocalOrigin, const Vector& vCrumbTarget)
@@ -2071,6 +2817,9 @@ void CNavEngine::CancelPath()
 	m_bRepathOnFail = false;
 	m_uPendingRequestId = 0;
 	m_vPendingDestination = {};
+	s_tDestinationTicks.m_iPendingTick = 0;
+	s_tDestinationTicks.m_iLastUpdateTick = 0;
+	s_tDestinationTicks.m_iBeforePendingTick = 0;
 	m_ePendingPriority = PriorityListEnum::None;
 	m_bPendingRepathOnFail = false;
 	m_bPendingIgnoreTraces = false;
@@ -2175,12 +2924,9 @@ void CNavEngine::BridgeSpawnIslands(CTFPlayer* pLocal)
 			NavConnect_t tConn{};
 			tConn.m_uId = pTo->m_uId;
 			tConn.m_pArea = pTo;
-			pFrom->m_vConnections.push_back(tConn);
-
 			const Vector vDelta = pTo->m_vCenter - pFrom->m_vCenter;
-			const int iDir = std::fabs(vDelta.x) > std::fabs(vDelta.y) ? (vDelta.x > 0.f ? 1 : 3) : (vDelta.y > 0.f ? 2 : 0);
-			pFrom->m_vConnectionsDir[iDir].push_back(tConn);
-			pFrom->m_uConnectionCount++;
+			tConn.m_iDir = static_cast<unsigned char>(std::fabs(vDelta.x) > std::fabs(vDelta.y) ? (vDelta.x > 0.f ? 1 : 3) : (vDelta.y > 0.f ? 2 : 0));
+			pFrom->m_vConnections.push_back(tConn);
 		};
 
 	CTraceFilterNavigation tFloorFilter(pLocal);
@@ -2296,6 +3042,7 @@ void CNavEngine::BridgeSpawnIslands(CTFPlayer* pLocal)
 
 void CNavEngine::RecoverOffMesh(CTFPlayer* pLocal, CNavArea* pArea, const Vector& vLocalOrigin)
 {
+	if (!m_pMap) return;
 	if (!m_tOffMeshRecoverTimer.Run(0.25f)) return;
 
 	std::vector<CNavArea*> vCandidates;
@@ -2356,9 +3103,11 @@ void CNavEngine::RecoverOffMesh(CTFPlayer* pLocal, CNavArea* pArea, const Vector
 			return;
 
 		m_vCrumbs.clear();
+		m_uDestinationAnchorHandle = m_uAnchoredWaypointCount = 0;
 		for (const auto& tCached : vRecoveryCrumbs)
 			m_vCrumbs.push_back(ToCrumb(tCached));
 		m_vLastDestination = vTarget;
+		s_tDestinationTicks.m_iLastUpdateTick = NavRuntime::CurrentTick();
 		m_eCurrentPriority = PriorityListEnum::Patrol;
 		m_tOffMeshTimer.Update();
 	}
@@ -2367,7 +3116,16 @@ void CNavEngine::RecoverOffMesh(CTFPlayer* pLocal, CNavArea* pArea, const Vector
 void CNavEngine::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 {
 	m_bUnstucking = false;
-	if (!Vars::Misc::Movement::NavEngine::Enabled.Value && !Vars::Misc::Movement::FollowBot::UseNav.Value)
+	if (Vars::Misc::Movement::NavEngineV2::Enabled.Value && Vars::Misc::Movement::NavEngine::Enabled.Value)
+		Vars::Misc::Movement::NavEngine::Enabled.Value = false;
+	const bool v2 = Vars::Misc::Movement::NavEngineV2::Enabled.Value;
+	static bool wasV2 = false;
+	if (wasV2 != v2)
+	{
+		CancelPath();
+		wasV2 = v2;
+	}
+	if (!Vars::Misc::Movement::NavEngine::Enabled.Value && !v2)
 	{
 		m_bWasEnabled = false;
 		if (IsPathing())
@@ -2375,12 +3133,32 @@ void CNavEngine::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 		return;
 	}
 	if (I::EngineClient->IsInGame()) EnsureMapLoaded();
+
+	auto IsExternalPriority = [](PriorityListEnum::PriorityListEnum ePriority)
+		{
+			return ePriority == PriorityListEnum::Followbot
+				|| ePriority == PriorityListEnum::BuyBot
+				|| ePriority == PriorityListEnum::Forced;
+		};
+	const bool bNavBotEnabled = Vars::Misc::Movement::NavBot::Enabled.Value;
+	// NavEngine only prepares map/path data while no navigation consumer owns
+	// the path. A stale NavBot path must not keep driving the player after
+	// NavBot is disabled (Followbot/BuyBot/nav-command paths stay alive).
+	if (!bNavBotEnabled && !IsExternalPriority(m_eCurrentPriority)
+		&& (IsPathing() || m_eCurrentPriority != PriorityListEnum::None || !m_vOffMeshTarget.IsZero()))
+	{
+		CancelPath();
+		m_vLastLookTarget = {};
+		F::BotUtils.InvalidateLLAP();
+	}
 	NavPolicy::Update();
 	if (const uint32_t uEpoch = NavPolicy::GetEpoch(); uEpoch != m_uPolicyEpoch)
 	{
 		m_uPolicyEpoch = uEpoch;
 		if (m_pMap) m_pMap->ClearDynamicBlocks();
-		m_vBlockedDoors.clear();
+		// Door blockers are physical facts, not round policy: keep tracking them
+		// across setup/round/capture transitions so an opening or closing door
+		// updates its cut immediately instead of waiting for another stuck cycle.
 		ClearFailedDestination();
 		ClearStuckDestination();
 		if (IsPathing())
@@ -2398,7 +3176,7 @@ void CNavEngine::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 		ResetFollowVariation();
 	}
 
-	if (!Vars::Misc::Movement::NavEngine::Enabled.Value) m_bWasEnabled = false;
+	if (!Vars::Misc::Movement::NavEngine::Enabled.Value && !v2) m_bWasEnabled = false;
 	else if (I::EngineClient->IsInGame() && !m_bWasEnabled)
 	{
 		m_bWasEnabled = true;
@@ -2408,7 +3186,7 @@ void CNavEngine::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 	if (!m_bUpdatedRespawnRooms) UpdateRespawnRooms();
 
 	UpdateBlockedDoors();
-	PollPathWorker(pLocal);
+	if (!v2) PollPathWorker(pLocal);
 
 	if (!pLocal->IsAlive() || F::FollowBot.m_bActive)
 	{
@@ -2422,15 +3200,28 @@ void CNavEngine::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 		return;
 	}
 
+	if (v2 && !m_vCrumbs.empty() && s_v2RouteRevision != F::NavEngineV2.Revision() && pLocal->OnSolid())
+	{
+		ClearPathState(true);
+		m_bRepathRequested = true;
+		m_iNextRepathTick = 0;
+	}
+	if (v2 && !RefreshV2MovingCrumbs(pLocal))
+		return;
 	if (m_bRepathRequested && I::GlobalVars->tickcount >= m_iNextRepathTick)
 	{
+		if (v2 && !ResolveActiveDestinationAnchor())
+			return;
 		m_bRepathRequested = false;
-		if (!NavTo(m_vLastDestination, m_eCurrentPriority, m_bRepathOnFail, m_bIgnoreTraces))
+		const Vector destination = m_vLastDestination;
+		if (!NavTo(destination, m_eCurrentPriority, m_bRepathOnFail, m_bIgnoreTraces))
 		{
 			m_bRepathRequested = m_sLastFailureReason == "Path worker unavailable" || m_sLastFailureReason == "Not ready"
 				|| m_sLastFailureReason == "Warping/Doubletapping";
 			if (m_bRepathRequested)
 				m_iNextRepathTick = TICKCOUNT_TIMESTAMP(0.25f);
+			else if (m_uDestinationAnchorHandle)
+				CancelPath();
 		}
 	}
 
@@ -2449,7 +3240,24 @@ void CNavEngine::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 	if (!pCmd
 		|| (pCmd->buttons & (IN_FORWARD | IN_BACK | IN_MOVERIGHT | IN_MOVELEFT) && !F::Misc.m_bAntiAFK)
 		|| !IsReady())
+	{
+		if (pCmd && (pCmd->buttons & (IN_FORWARD | IN_BACK | IN_MOVERIGHT | IN_MOVELEFT))
+			&& !F::Misc.m_bAntiAFK && IsPathing())
+			CancelPath(); // drop the pre-override route so releasing input repaths from the new position immediately
 		return;
+	}
+
+	// Only an active consumer (Navbot, Followbot or a nav command) may steer
+	// the player or change view angles. NavEngine alone must never call WalkTo
+	// or DoLookAtPath until something actually asks it to navigate.
+	if (!bNavBotEnabled && !IsExternalPriority(m_eCurrentPriority))
+	{
+		if (IsPathing() || m_eCurrentPriority != PriorityListEnum::None || !m_vOffMeshTarget.IsZero())
+			CancelPath();
+		m_vLastLookTarget = {};
+		F::BotUtils.InvalidateLLAP();
+		return;
+	}
 
 	const Vector vLocalOrigin = pLocal->GetAbsOrigin();
 	CNavArea* pArea = GetLocalNavArea(vLocalOrigin);
@@ -2464,12 +3272,15 @@ void CNavEngine::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 	else
 		RecoverOffMesh(pLocal, pArea, vLocalOrigin);
 
-	if (Vars::Misc::Movement::NavEngine::VischeckEnabled.Value && !F::Ticks.m_bWarp && !F::Ticks.m_bDoubletap)
+	if (!v2 && Vars::Misc::Movement::NavEngine::VischeckEnabled.Value && !F::Ticks.m_bWarp && !F::Ticks.m_bDoubletap)
 		VischeckPath();
 
-	KeepCrumbsOffWalls(pLocal, m_vCrumbs, 2);
+	if (!v2) KeepCrumbsOffWalls(pLocal, m_vCrumbs, 2);
 	FollowCrumbs(pLocal, pWeapon, pCmd);
-	CheckBlacklist(pLocal);
+	// CheckBlacklist uses legacy nav-area metadata; V2 crumbs carry it when a .nav
+	// is loaded, so keep runtime hazard/stuck abandonment active for V2 there too.
+	if (!v2 || m_pMap)
+		CheckBlacklist(pLocal);
 }
 
 void CNavEngine::SampleFallSpeed(float flVerticalVelocity)
@@ -2583,9 +3394,11 @@ void CNavEngine::DoLookAtPath(CTFPlayer* pLocal, CUserCmd* pCmd, const Vector& v
 
 	if (!bHaveTarget)
 	{
+		// No path target means no view steering. Leaving the look state empty
+		// also stops Legit-mode idle scanning from rotating the camera when
+		// there is no active path.
 		m_vLastLookTarget = {};
-		if (bLegit) F::BotUtils.LookLegit(pLocal, pCmd, Vec3{}, bSilent);
-		else F::BotUtils.InvalidateLLAP();
+		F::BotUtils.InvalidateLLAP();
 		return;
 	}
 
@@ -2763,7 +3576,7 @@ void CNavEngine::FollowWithoutCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, 
 	}
 
 	m_eCurrentPriority = PriorityListEnum::Patrol;
-	SDK::WalkTo(pCmd, pLocal, m_vOffMeshTarget);
+	WalkToAccurate(pCmd, pLocal, pLocal->GetAbsOrigin(), pLocal->GetAbsVelocity(), m_vOffMeshTarget);
 	if (!IsPayloadEscortPaceState(pLocal, pLocal->GetAbsOrigin())
 		&& pLocal->OnSolid()
 		&& NavRuntime::CanIssueNavJump(pWeapon, pCmd))
@@ -2787,7 +3600,8 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 
 	const Vector vLocalOrigin = pLocal->GetAbsOrigin();
 	const Vector vLocalVelocity = pLocal->GetAbsVelocity();
-	const bool bPayloadEscortPace = IsPayloadEscortPaceState(pLocal, vLocalOrigin);
+	const bool bPayloadEscortPace = !m_uAnchoredWaypointCount && !m_tLastCrumb.IsMovingBoundary()
+		&& IsPayloadEscortPaceState(pLocal, vLocalOrigin);
 
 	SampleFallSpeed(vLocalVelocity.z);
 
@@ -2806,6 +3620,10 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 
 	constexpr float kReachRadius = 40.f;
 	constexpr float kArrivedRadius = 14.f;
+	const bool bV2 = Vars::Misc::Movement::NavEngineV2::Enabled.Value;
+	Vector vSweepStart = m_vLastFollowOrigin;
+	if (bV2) m_vLastFollowOrigin = vLocalOrigin;
+	bool bApproachingGate = false;
 	constexpr float kMaxShortcutLength = 512.f;
 	constexpr int kMaxShortcutsPerTick = 4;
 	int nShortcuts = 0;
@@ -2821,13 +3639,13 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	int iLoopLimit = 32;
 
 	constexpr size_t kSkipAheadScan = 6;
-	if (m_pLocalArea && pLocal->OnSolid() && m_tLastCrumb.m_bRequiresJump && m_tLastCrumb.m_pNavArea == m_pLocalArea
+	if (!Vars::Misc::Movement::NavEngineV2::Enabled.Value && m_pLocalArea && pLocal->OnSolid() && m_tLastCrumb.m_bRequiresJump && m_tLastCrumb.m_pNavArea == m_pLocalArea
 		&& !m_vCrumbs.empty() && m_vCrumbs.front().m_pNavArea != m_pLocalArea && !m_vCrumbs.front().IsTransition())
 	{
 		m_vCrumbs.push_front(m_tLastCrumb);
 		m_tLastCrumb = {};
 	}
-	else if (m_pLocalArea && pLocal->OnSolid())
+	else if (!Vars::Misc::Movement::NavEngineV2::Enabled.Value && m_pLocalArea && pLocal->OnSolid())
 	{
 		for (size_t i = std::min(m_vCrumbs.size(), kSkipAheadScan); i-- > 1;)
 		{
@@ -2859,8 +3677,9 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		if (uRemaining == 0) break;
 
 		auto& tActive = m_vCrumbs[nConsumed];
-		const bool bCrumbChanged = m_tCurrentCrumb.m_pNavArea != tActive.m_pNavArea
-			|| m_tCurrentCrumb.m_vPos.DistToSqr(tActive.m_vPos) > 1.f;
+		const bool bCrumbChanged = m_tCurrentCrumb.m_uPosHandle != tActive.m_uPosHandle
+			|| (tActive.m_uPosHandle ? m_tCurrentCrumb.m_vPosLocal.DistToSqr(tActive.m_vPosLocal) > 1.f
+				: m_tCurrentCrumb.m_pNavArea != tActive.m_pNavArea || m_tCurrentCrumb.m_vPos.DistToSqr(tActive.m_vPos) > 1.f);
 		m_tCurrentCrumb = tActive;
 
 		bDropCrumb = tActive.m_bRequiresDrop;
@@ -2872,6 +3691,69 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 
 		if (bResetHeight)
 			vMoveTarget.z = vLocalOrigin.z;
+
+		if (bV2 && m_tLastCrumb.IsMovingBoundary())
+		{
+			if (!ReachedMovingLanding(pLocal, m_tLastCrumb))
+			{
+				// Walk through a step lip, but aim at the landing during flight.
+				if (IsMovingStep(m_tLastCrumb))
+				{
+					Vector dir = m_tLastCrumb.m_vApproachDir.To2D();
+					if (dir.LengthSqr() < 0.01f && uRemaining > 1)
+						dir = (m_vCrumbs[nConsumed + 1].m_vPos - tActive.m_vPos).To2D();
+					if (dir.LengthSqr() < 0.01f) dir = m_vCurrentPathDir.To2D();
+					if (dir.LengthSqr() < 0.01f) dir = (tActive.m_vPos - vLocalOrigin).To2D();
+					if (dir.LengthSqr() < 0.01f)
+					{
+						CancelPath();
+						m_sLastFailureReason = "No moving step direction";
+						return;
+					}
+					m_vCurrentPathDir = dir.Normalized2D();
+					vLookTarget = vMoveTarget = tActive.m_vPos + m_vCurrentPathDir * NavCheckpoint::HalfWidth;
+				}
+				else
+					m_vCurrentPathDir = (tActive.m_vPos - vLocalOrigin).Normalized2D();
+				bApproachingGate = true;
+				bDropCrumb = bJumpCrumb = false;
+				m_tCurrentCrumb.m_bRequiresJump = m_tCurrentCrumb.m_bRequiresDrop = false;
+				break;
+			}
+			// A landing can double as the departure for the next action.
+			m_tLastCrumb = {};
+			m_tLastCrumb.m_vPos = tActive.m_vPos;
+			if (!tActive.m_iLinkType)
+			{
+				m_tLastCrumb = tActive;
+				++nConsumed;
+				continue;
+			}
+		}
+
+		// Keep takeoff, landing and final arrival handling separate from turns.
+		const bool movingStep = IsMovingStep(tActive);
+		if (bV2 && !bJumpCrumb && !tActive.m_bDropCommitted
+			&& (movingStep || tActive.m_iLinkType == kNavV2LinkDoor || bDropCrumb || (uRemaining > 1 && !m_tLastCrumb.IsTransition())))
+		{
+			if (!(movingStep && ReachedMovingLanding(pLocal, tActive))
+				&& !NavCheckpoint::Crossed(m_tLastCrumb.m_vPos, tActive.m_vPos, vSweepStart, vLocalOrigin))
+			{
+				bApproachingGate = true;
+				vMoveTarget = NavCheckpoint::Aim(m_tLastCrumb.m_vPos, tActive.m_vPos, vLocalOrigin);
+				m_vCurrentPathDir = (vMoveTarget - vLocalOrigin).Normalized2D();
+				break;
+			}
+			if (!bDropCrumb)
+			{
+				m_tLastCrumb = tActive;
+				++nConsumed;
+				continue;
+			}
+			// Only steer toward the landing after crossing the lip. Keep this
+			// latched while airborne so we never turn back to the takeoff point.
+			tActive.m_bDropCommitted = m_tCurrentCrumb.m_bDropCommitted = true;
+		}
 
 		vMoveDir = tActive.m_vApproachDir; vMoveDir.z = 0.f;
 		float flDirLen = vMoveDir.Length();
@@ -2902,10 +3784,11 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 
 		if (bJumpCrumb)
 		{
-			const bool bReachedLanding = uRemaining > 1 && m_pLocalArea
+			const bool bReachedLanding = !Vars::Misc::Movement::NavEngineV2::Enabled.Value && uRemaining > 1 && m_pLocalArea
 				&& m_vCrumbs[nConsumed + 1].m_pNavArea == m_pLocalArea
 				&& vLocalOrigin.z >= m_pLocalArea->GetNearestPoint(Vector2D(vLocalOrigin.x, vLocalOrigin.y)).z - PLAYER_STEP_HEIGHT;
-			if (!pLocal->OnSolid() || bReachedLanding)
+			if ((!pLocal->OnSolid() && (!tActive.IsMovingBoundary() || m_iJumpStartTick)) || bReachedLanding
+				|| (tActive.IsMovingBoundary() && m_iJumpStartTick && ReachedMovingLanding(pLocal, tActive)))
 			{
 				m_tLastCrumb = tActive;
 				m_iJumpStartTick = 0;
@@ -2924,7 +3807,7 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			continue;
 		}
 
-		if (!bDropCrumb && !bJumpCrumb && uRemaining > 1 && pLocal->OnSolid() && nShortcuts < kMaxShortcutsPerTick)
+		if (!Vars::Misc::Movement::NavEngineV2::Enabled.Value && !bDropCrumb && !bJumpCrumb && uRemaining > 1 && pLocal->OnSolid() && nShortcuts < kMaxShortcutsPerTick)
 		{
 			const Crumb_t& tNext = m_vCrumbs[nConsumed + 1];
 			if (!tNext.IsTransition() && !tNext.m_bRequiresCrouch
@@ -2965,7 +3848,7 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 					&& (pLocal->OnSolid() || vLocalOrigin.z < tActive.m_pNavArea->m_flMinZ - 8.f);
 				bReachedDrop = bFallen || bLandedBelow;
 			}
-			if (bReachedDrop)
+			if (bReachedDrop || (tActive.IsMovingBoundary() && tActive.m_bDropCommitted && ReachedMovingLanding(pLocal, tActive)))
 			{
 				m_tLastCrumb = tActive;
 				nConsumed++;
@@ -2973,8 +3856,9 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			}
 		}
 
-		if (bJumpCrumb && vLocalOrigin.DistTo2D(tActive.m_vPos) <= kJumpReachRadius
-			&& !tActive.m_vLanding.IsZero())
+		if (bJumpCrumb && !tActive.m_vLanding.IsZero()
+			&& (vLocalOrigin.DistTo2D(tActive.m_vPos) <= kJumpReachRadius
+				|| (tActive.m_flJumpLead > 0.f && vLocalOrigin.DistTo2D(tActive.m_vLanding) <= tActive.m_flJumpLead)))
 		{
 			Vector vToLanding = tActive.m_vLanding - vLocalOrigin;
 			vToLanding.z = 0.f;
@@ -2992,12 +3876,18 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	if (nConsumed)
 	{
 		for (size_t i = 0; i < nConsumed; ++i)
+		{
+			if (m_uAnchoredWaypointCount && (m_vCrumbs.front().m_uPosHandle || m_vCrumbs.front().m_uLandingHandle))
+				--m_uAnchoredWaypointCount;
 			m_vCrumbs.pop_front();
+		}
 
 		if (m_vCrumbs.empty())
 		{
+			m_uDestinationAnchorHandle = 0;
 			ClearStuckDestination();
 			UpdateLandingCrouch(pLocal, pCmd);
+			m_vOffMeshTarget = {};
 			DoLookAtPath(pLocal, pCmd, {}, false);
 			return;
 		}
@@ -3070,9 +3960,19 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		m_bUnstucking = true;
 	}
 
+	bool bJumpAhead = false;
+	if (m_tCurrentCrumb.m_bRequiresJump && m_tCurrentCrumb.m_flJumpLead > 0.f && !m_tCurrentCrumb.m_vLanding.IsZero())
+	{
+		Vector vJumpDir = m_tCurrentCrumb.m_vLanding - vLocalOrigin;
+		vJumpDir.z = 0.f;
+		const float flJumpDirLen = vJumpDir.Length();
+		bJumpAhead = flJumpDirLen > 1.f
+			&& vLocalOrigin.DistTo2D(m_tCurrentCrumb.m_vLanding) <= m_tCurrentCrumb.m_flJumpLead
+			&& m_vCurrentPathDir.Dot(vJumpDir / flJumpDirLen) >= 0.5f;
+	}
 	if (m_tCurrentCrumb.m_bRequiresJump && pLocal->OnSolid()
 		&& NavRuntime::CanIssueNavJump(pWeapon, pCmd) && NavRuntime::CanUseNavJump(pLocal, pWeapon)
-		&& vLocalOrigin.DistTo2D(m_tCurrentCrumb.m_vPos) <= kJumpReachRadius)
+		&& (vLocalOrigin.DistTo2D(m_tCurrentCrumb.m_vPos) <= kJumpReachRadius || bJumpAhead))
 	{
 		if (!m_iJumpStartTick)
 			m_iJumpStartTick = iNow;
@@ -3100,6 +4000,19 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	Vector vCustomMoveDir{};
 	float flCustomMoveSpeed = 450.f;
 	float flMoveSpeedCap = 450.f;
+	if (bApproachingGate)
+	{
+		DoLookAtPath(pLocal, pCmd, vLookTarget, true);
+		if (Vars::Misc::Movement::NavEngine::AccurateMovement.Value)
+		{
+			static auto pAccelerate = H::ConVars.FindVar("sv_accelerate");
+			const float flAccel = pLocal->OnSolid() ? pLocal->m_flMaxspeed() * (pAccelerate ? pAccelerate->GetFloat() : 10.f) : 0.f;
+			const Vector vCoast = ComputeCoastOrigin(pLocal, vLocalOrigin, vLocalVelocity);
+			vMoveTarget = NavCheckpoint::CorrectDrift(vLocalOrigin, vCoast, vMoveTarget, I::GlobalVars->interval_per_tick, flAccel);
+		}
+		SDK::WalkTo(pCmd, pLocal, vLocalOrigin, vMoveTarget);
+		return;
+	}
 	if (bDropCrumb)
 	{
 		if (IsCompactDropCrumb(m_tCurrentCrumb))
@@ -3175,14 +4088,17 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	}
 
 	const bool bNextSpecial = pNextCrumb
-		&& (pNextCrumb->IsTransition() || pNextCrumb->m_bRequiresCrouch);
-	const bool bSpecialFollow = bDropCrumb || bJumpCrumb || bCrouchArea || bNextSpecial;
+		&& (pNextCrumb->IsTransition() || pNextCrumb->IsMovingBoundary() || pNextCrumb->m_bRequiresCrouch
+			|| pNextCrumb->m_iLinkType == kNavV2LinkDoor);
+	const bool bSpecialFollow = bDropCrumb || bJumpCrumb || bCrouchArea || bNextSpecial
+		|| m_tCurrentCrumb.IsMovingBoundary() || m_tLastCrumb.IsMovingBoundary()
+		|| m_tCurrentCrumb.m_iLinkType == kNavV2LinkDoor || m_tLastCrumb.m_iLinkType == kNavV2LinkDoor;
 	if (!bSpecialFollow && !m_bUnstucking && !bPayloadEscortPace && !bResetHeight)
 		ApplyFollowVariation(pLocal, m_tCurrentCrumb, pNextCrumb, vLocalOrigin, vMoveTarget);
 
 	DoLookAtPath(pLocal, pCmd, vLookTarget, true);
 	if (bCustomMove)
-		SDK::WalkTo(pCmd, pLocal, vLocalOrigin, vLocalOrigin + vCustomMoveDir * 100.f, std::clamp(flCustomMoveSpeed, 0.f, 450.f) / 450.f);
+		WalkToAccurate(pCmd, pLocal, vLocalOrigin, vLocalVelocity, vLocalOrigin + vCustomMoveDir * 100.f, std::clamp(flCustomMoveSpeed, 0.f, 450.f) / 450.f);
 	else
-		SDK::WalkTo(pCmd, pLocal, vLocalOrigin, vMoveTarget, std::clamp(flMoveSpeedCap, 0.f, 450.f) / 450.f);
+		WalkToAccurate(pCmd, pLocal, vLocalOrigin, vLocalVelocity, vMoveTarget, std::clamp(flMoveSpeedCap, 0.f, 450.f) / 450.f);
 }

@@ -1,7 +1,9 @@
 #include "NavBotJobs.h"
+#include "../../NavBotV2/NavEngineV2.h"
 #include "../../Players/PlayerUtils.h"
 #include "../../Aimbot/AimbotProjectile/AimbotProjectile.h"
 #include "../Objectives.h"
+#include "../NavPathOptions.h"
 #include "../WorldTracker.h"
 #include "../TFConstants.h"
 #include "../../Misc/NamedPipe/NamedPipe.h"
@@ -63,12 +65,148 @@ static bool IsInsideCaptureTrigger(const TriggerData_t* pTrigger, const Vector& 
 	return pTrigger->PointIsWithin(vBody);
 }
 
+static bool NextEntityToken(const char*& p, std::string& sOut)
+{
+	if (!p)
+		return false;
+	while (*p && (unsigned char(*p) <= ' ' || *p == '\r' || *p == '\n'))
+		p++;
+	if (!*p)
+		return false;
+	if (*p == '"')
+	{
+		p++;
+		const char* pStart = p;
+		while (*p && *p != '"')
+			p++;
+		sOut.assign(pStart, size_t(p - pStart));
+		if (*p == '"')
+			p++;
+		return true;
+	}
+	if (*p == '{' || *p == '}')
+	{
+		sOut.assign(1, *p++);
+		return true;
+	}
+	const char* pStart = p;
+	while (*p && (unsigned char(*p) > ' ' && *p != '{' && *p != '}' && *p != '"'))
+		p++;
+	if (p == pStart)
+	{
+		p++;
+		return false;
+	}
+	sOut.assign(pStart, size_t(p - pStart));
+	return true;
+}
+
+static Vector PayloadWorldToLocal(const matrix3x4& mat, const Vector& p)
+{
+	const float dx = p.x - mat[0][3];
+	const float dy = p.y - mat[1][3];
+	const float dz = p.z - mat[2][3];
+	return {
+		mat[0][0] * dx + mat[1][0] * dy + mat[2][0] * dz,
+		mat[0][1] * dx + mat[1][1] * dy + mat[2][1] * dz,
+		mat[0][2] * dx + mat[1][2] * dy + mat[2][2] * dz
+	};
+}
+
+static Vector PayloadLocalToWorld(const matrix3x4& mat, const Vector& local)
+{
+	return {
+		mat[0][0] * local.x + mat[0][1] * local.y + mat[0][2] * local.z + mat[0][3],
+		mat[1][0] * local.x + mat[1][1] * local.y + mat[1][2] * local.z + mat[1][3],
+		mat[2][0] * local.x + mat[2][1] * local.y + mat[2][2] * local.z + mat[2][3]
+	};
+}
+
+// Map models of func_tracktrain entities that are the parent of an objective
+// capture area (payload cart or a separate flatcar platform). Only these are
+// part of the payload capture geometry; other tracktrains are moving scenery.
+static const std::vector<std::string>& GetPayloadCaptureTrainModels()
+{
+	static std::string sCachedMap;
+	static std::vector<std::string> sCachedModels;
+	const char* szLevel = I::EngineClient ? I::EngineClient->GetLevelName() : nullptr;
+	const std::string sLevel = szLevel ? szLevel : "";
+	if (sCachedMap == sLevel)
+		return sCachedModels;
+	sCachedMap = sLevel;
+	sCachedModels.clear();
+	const char* pEnts = I::EngineClient ? I::EngineClient->GetMapEntitiesString() : nullptr;
+	if (!pEnts || !*pEnts)
+		return sCachedModels;
+
+	struct EntFields_t
+	{
+		std::string m_sClass, m_sTarget, m_sModel, m_sParent;
+	};
+	std::vector<EntFields_t> vEnts;
+	const char* p = pEnts;
+	std::string sTok;
+	while (NextEntityToken(p, sTok))
+	{
+		if (sTok != "{")
+			continue;
+		EntFields_t tEnt;
+		while (NextEntityToken(p, sTok) && sTok != "}")
+		{
+			if (sTok == "{")
+				continue;
+			const std::string sKey = sTok;
+			std::string sVal;
+			if (!NextEntityToken(p, sVal))
+				break;
+			if (sKey == "classname") tEnt.m_sClass = sVal;
+			else if (sKey == "targetname") tEnt.m_sTarget = sVal;
+			else if (sKey == "model") tEnt.m_sModel = sVal;
+			else if (sKey == "parentname") tEnt.m_sParent = sVal;
+		}
+		if (!tEnt.m_sClass.empty())
+			vEnts.push_back(std::move(tEnt));
+	}
+	auto fLower = [](std::string s)
+	{
+		for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+		return s;
+	};
+	std::vector<std::string> vCaptureParents;
+	for (const auto& tEnt : vEnts)
+		if (tEnt.m_sClass == "trigger_capture_area" && !tEnt.m_sParent.empty())
+			vCaptureParents.push_back(fLower(tEnt.m_sParent));
+	for (const auto& tEnt : vEnts)
+	{
+		if (tEnt.m_sClass != "func_tracktrain" || tEnt.m_sTarget.empty() || tEnt.m_sModel.empty())
+			continue;
+		const std::string sTarget = fLower(tEnt.m_sTarget);
+		if (std::find(vCaptureParents.begin(), vCaptureParents.end(), sTarget) != vCaptureParents.end())
+			sCachedModels.push_back(tEnt.m_sModel);
+	}
+	return sCachedModels;
+}
+
 static Vector AdjustCaptureCandidateToNav(Vector vCandidate)
 {
+	// V2 routing snaps the goal against the live cut graph (which can include
+	// moving bridges/platform tops absent from the legacy base-mesh CNavFile).
+	// Snapping through legacy areas would relocate candidates onto stale lower
+	// floors outside the capture trigger.
+	if (Vars::Misc::Movement::NavEngineV2::Enabled.Value && F::NavEngineV2.IsReady())
+		return vCandidate;
 	if (!F::NavEngine.IsNavMeshLoaded())
 		return vCandidate;
 
-	if (auto pArea = F::NavEngine.FindClosestNavArea(vCandidate))
+	// Elevated control point origins (cap pedestals/roofs) and ring offsets
+	// around them often sit far above the floor nav area that is actually
+	// walkable inside the capture trigger. Try the local hull lookup first,
+	// then fall back to a vertical-tolerant global search.
+	CNavArea* pArea = F::NavEngine.FindClosestNavArea(vCandidate);
+	if (!pArea)
+		pArea = F::NavEngine.FindClosestNavArea(vCandidate, false);
+
+	if (pArea)
 	{
 		Vector vCorrected = pArea->GetNearestPoint(vCandidate.Get2D());
 		vCorrected.z = pArea->GetZ(vCorrected.x, vCorrected.y);
@@ -196,21 +334,194 @@ bool CNavBotCapture::GetCtfGoal(CTFPlayer* pLocal, int iOurTeam, int iEnemyTeam,
 	return false;
 }
 
-bool CNavBotCapture::GetPayloadGoal(const CHandle<CTFPlayer> hLocal, const Vector vLocalOrigin, int iOurTeam, Vector& vOut)
+void CNavBotCapture::ResetPayloadRideController()
+{
+	m_tPayloadRide.m_bSupported = false;
+	m_tPayloadRide.m_bSeeded = false;
+	m_tPayloadRide.m_bLongActive = false;
+	m_tPayloadRide.m_bLatActive = false;
+	m_tPayloadRide.m_flPrevErrX = 0.f;
+	m_tPayloadRide.m_flPrevErrY = 0.f;
+	m_tPayloadRide.m_flErrRateX = 0.f;
+	m_tPayloadRide.m_flErrRateY = 0.f;
+	m_tPayloadRide.m_flErrX = 0.f;
+	m_tPayloadRide.m_flErrY = 0.f;
+	m_tPayloadRide.m_flCommandSpeed = 0.f;
+	m_tPayloadRide.m_iDirX = 0;
+	m_tPayloadRide.m_iDirY = 0;
+}
+
+void CNavBotCapture::UpdatePayloadTravel(const Vector& center)
+{
+	auto& ride = m_tPayloadRide;
+	const int tick = I::GlobalVars->tickcount;
+	const float dt = I::GlobalVars->interval_per_tick;
+	if (ride.m_iTravelTick >= 0 && (tick - ride.m_iTravelTick) * dt > 0.5f)
+	{
+		ride.m_vTravel = {};
+		ride.m_bReversing = false;
+		ride.m_iTravelTick = -1;
+	}
+	// Accumulate enough motion to separate direction from sub-unit pose noise.
+	if (ride.m_iSampleTick >= 0 && (tick - ride.m_iSampleTick) * dt < 0.075f)
+		return;
+	Vector delta = (center - ride.m_vSampleCenter).To2D();
+	const bool seed = ride.m_iSampleTick < 0;
+	ride.m_vSampleCenter = center;
+	ride.m_iSampleTick = tick;
+	if (seed) return;
+	const float distance = delta.Length2D();
+	if (distance > 64.f)
+	{
+		ride.m_vTravel = {};
+		ride.m_bReversing = false;
+		ride.m_iTravelTick = -1;
+		ResetPayloadRideController();
+		return;
+	}
+	if (distance < 0.5f)
+	{
+		ride.m_bReversing = false;
+		return;
+	}
+	delta /= distance;
+	const bool reverse = delta.Dot(ride.m_vTravel) < -0.5f;
+	if (reverse && !ride.m_bReversing)
+	{
+		ride.m_bReversing = true;
+		return;
+	}
+	ride.m_bReversing = false;
+	ride.m_vTravel = reverse ? delta : (ride.m_vTravel + delta).Normalized();
+	ride.m_iTravelTick = tick;
+}
+
+std::string CNavBotCapture::GetPayloadRideTelemetry() const
+{
+	const auto& r = m_tPayloadRide;
+	return std::format(" rideTick={} platform={} rideSup={} rideLong={:.1f} rideLat={:.1f} rideSpeed={:.1f} rideRev={} travel={:.3f},{:.3f} rideYaw={:.1f}",
+		r.m_iLastTick, r.m_uPlatformHandle, int(r.m_bSupported), r.m_flErrX, r.m_flErrY,
+		r.m_flCommandSpeed, r.m_iReversals, r.m_vTravel.x, r.m_vTravel.y, r.m_flViewYaw);
+}
+
+bool CNavBotCapture::GetPayloadGoal(const CHandle<CTFPlayer> hLocal, const Vector vLocalOrigin, int iOurTeam, Vector& vOut, CBaseEntity*& pPlatform)
 {
 	m_sCaptureStatus = L"Payload";
+	const char* szStateLevel = I::EngineClient ? I::EngineClient->GetLevelName() : nullptr;
+	const std::string sStateLevel = szStateLevel ? szStateLevel : "";
 
 	CObjectCartDispenser* pPayload = nullptr;
 	Vector vOrigin = {};
 	if (!F::PLController.GetClosestPayloadPos(vLocalOrigin, iOurTeam, vOrigin, &pPayload))
 		return false;
 
+	// A separate capture platform can own the goal only for this command.
+	{
+		CBaseEntity* pBestTrain = nullptr;
+		const Vector vPayloadBase = vOrigin;
+		float flBestDistSqr = FLT_MAX;
+		float flBestHeight = FLT_MAX;
+		float flBestArea = -1.f;
+		const auto& vCaptureModels = GetPayloadCaptureTrainModels();
+		for (auto pEntity : H::Entities.GetGroup(EntityEnum::WorldObjective))
+		{
+			if (!pEntity || pEntity->GetClassID() != ETFClassID::CFuncTrackTrain)
+				continue;
+			auto* pTrain = pEntity->As<CBaseEntity>();
+			ICollideable* pCol = pTrain ? pTrain->GetCollideable() : nullptr;
+			if (!pCol || !I::ModelLoader)
+				continue;
+			const model_t* pModel = pTrain->GetModel();
+			if (!pModel || vCaptureModels.empty())
+				continue;
+			bool bCaptureTrain = false;
+			for (const auto& sModel : vCaptureModels)
+			{
+				if (I::ModelLoader->FindModel(sModel.c_str()) == pModel)
+				{
+					bCaptureTrain = true;
+					break;
+				}
+			}
+			if (!bCaptureTrain)
+				continue;
+			// Normal payload maps keep the capture trigger on the cart itself;
+			// only switch targets when the capture surface is a separate platform.
+			if (pPayload && pTrain == pPayload->GetRootMoveParent())
+				continue;
+			const Vector vMins = pCol->OBBMins();
+			const Vector vMaxs = pCol->OBBMaxs();
+			if (!std::isfinite(vMins.x) || !std::isfinite(vMins.y) || !std::isfinite(vMins.z)
+				|| !std::isfinite(vMaxs.x) || !std::isfinite(vMaxs.y) || !std::isfinite(vMaxs.z))
+				continue;
+			const Vector size = vMaxs - vMins;
+			if (size.x < 32.f || size.y < 32.f || size.z <= 0.f)
+				continue;
+			const float flDistSqr = (pCol->GetCollisionOrigin() - vPayloadBase).LengthSqr();
+			if (flDistSqr > 512.f * 512.f)
+				continue;
+			const float flArea = size.x * size.y;
+			const bool bCloser = flDistSqr < flBestDistSqr - 64.f * 64.f;
+			const bool bSamePlace = std::fabs(flDistSqr - flBestDistSqr) <= 64.f * 64.f;
+			if (!pBestTrain || bCloser
+				|| (bSamePlace && (size.z < flBestHeight - 0.5f
+					|| (std::fabs(size.z - flBestHeight) <= 0.5f && flArea > flBestArea))))
+			{
+				flBestDistSqr = flDistSqr;
+				flBestHeight = size.z;
+				flBestArea = flArea;
+				pBestTrain = pTrain;
+			}
+		}
+		if (pBestTrain)
+		{
+			ICollideable* pCol = pBestTrain->GetCollideable();
+			const Vector vMins = pCol->OBBMins();
+			const Vector vMaxs = pCol->OBBMaxs();
+			const matrix3x4& mat = pCol->CollisionToWorldTransform();
+			const Vector vLocalTop = { (vMins.x + vMaxs.x) * 0.5f, (vMins.y + vMaxs.y) * 0.5f, vMaxs.z };
+			const Vector vTop = PayloadLocalToWorld(mat, vLocalTop);
+			if (!std::isfinite(vTop.x) || !std::isfinite(vTop.y) || !std::isfinite(vTop.z) || vTop.IsZero())
+				return false;
+
+			const uint32_t uHandle = uint32_t(pBestTrain->GetRefEHandle().ToInt());
+			const int iOwner = pPayload ? pPayload->m_iTeamNum() : 0;
+			if (m_tPayloadRide.m_uPlatformHandle != uHandle
+				|| m_tPayloadRide.m_sMap != sStateLevel
+				|| m_tPayloadRide.m_iTeam != iOurTeam
+				|| m_tPayloadRide.m_iOwner != iOwner)
+			{
+				if (F::NavEngine.IsPathingFor(PriorityListEnum::Capture))
+					F::NavEngine.CancelPath();
+				m_tPayloadRide = {};
+				m_tPayloadRide.m_uPlatformHandle = uHandle;
+				m_tPayloadRide.m_sMap = sStateLevel;
+				m_tPayloadRide.m_iTeam = iOurTeam;
+				m_tPayloadRide.m_iOwner = iOwner;
+			}
+			pPlatform = pBestTrain;
+			m_tPayloadRide.m_iLastTick = I::GlobalVars->tickcount;
+			UpdatePayloadTravel(vTop);
+
+			const bool bSupported = CNavEngine::HasGroundSupport(hLocal.Get(), uHandle);
+			if (!bSupported && m_tPayloadRide.m_bSupported)
+				ResetPayloadRideController();
+			m_tPayloadRide.m_bSupported = bSupported;
+			vOut = vTop;
+			m_bOverwriteCapture = bSupported;
+			return true;
+		}
+	}
+
+	// No separate moving capture platform (ordinary payload cart modes).
 	if (vLocalOrigin.DistTo(vOrigin) <= 200.f)
 	{
 		m_bOverwriteCapture = true;
-		m_bWalkTo = !pPayload || !pPayload->m_hHealingTargets().HasElement(hLocal);
+		// Being inside the cart's healing aura is not enough: keep walking up
+		// to the cart (collision stops the player) so the push trigger fires.
+		m_bWalkTo = vLocalOrigin.DistTo2D(vOrigin) > 72.f
+			|| !pPayload || !pPayload->m_hHealingTargets().HasElement(hLocal);
 	}
-
 	vOut = vOrigin;
 	return true;
 }
@@ -256,7 +567,8 @@ bool CNavBotCapture::FindCoverNearPoint(const Vector& vPoint, float flRadius, Ve
 		if (!pArea)
 			continue;
 
-		for (const auto& tHidingSpot : pArea->m_vHidingSpots)
+		const auto tHidingSpots = F::NavEngine.GetHidingSpots(pArea);
+		for (const auto& tHidingSpot : tHidingSpots)
 		{
 			if (!tHidingSpot.HasGoodCover())
 				continue;
@@ -368,13 +680,21 @@ bool CNavBotCapture::GetControlPointGoal(const Vector vLocalOrigin, int iOurTeam
 		};
 
 	Vector vAdjustedPos = vPosition;
+	const TriggerData_t* pCaptureTrigger = FindCaptureTrigger(vPosition);
 
+	bool bUsingCover = false;
 	if (bEnemiesNear && !F::CPController.IsCapturing(iControlPointIdx, iOurTeam))
 	{
-		m_vCurrentCaptureSpot.reset();
-		FindCoverNearPoint(vPosition, flCapRadius, vAdjustedPos);
+		Vector vCover = vPosition;
+		if (FindCoverNearPoint(vPosition, flCapRadius, vCover)
+			&& IsInsideCaptureTrigger(pCaptureTrigger, vCover))
+		{
+			m_vCurrentCaptureSpot.reset();
+			vAdjustedPos = vCover;
+			bUsingCover = true;
+		}
 	}
-	else
+	if (!bUsingCover)
 	{
 		if (m_vCurrentCaptureSpot && SpotTakenByOther(*m_vCurrentCaptureSpot))
 			m_vCurrentCaptureSpot.reset();
@@ -387,7 +707,6 @@ bool CNavBotCapture::GetControlPointGoal(const Vector vLocalOrigin, int iOurTeam
 
 			std::vector<Vector> vFallbackCandidates;
 			vFallbackCandidates.reserve(iSlots + 12);
-			const TriggerData_t* pCaptureTrigger = FindCaptureTrigger(vPosition);
 
 			auto TryCandidate = [&](float flAngle, float flRadius) -> bool
 				{
@@ -585,6 +904,54 @@ bool CNavBotCapture::GetDoomsdayGoal(CTFPlayer* pLocal, Vector& vOut)
 		return false;
 
 	m_sCaptureStatus = F::DoomsdayController.m_sDoomsdayStatus;
+	if (m_sCaptureStatus == L"Rocket")
+	{
+		Vector vZoneCenter{};
+		for (auto pEntity : H::Entities.GetGroup(EntityEnum::WorldObjective))
+		{
+			if (!pEntity || !pEntity->IsCaptureZone())
+				continue;
+
+			const Vector vOrigin = pEntity->GetAbsOrigin();
+			const Vector vMins = vOrigin + pEntity->m_vecMins();
+			const Vector vMaxs = vOrigin + pEntity->m_vecMaxs();
+			if (vMaxs.x <= vMins.x + 1.f || vMaxs.y <= vMins.y + 1.f)
+				continue;
+			vZoneCenter = (vMins + vMaxs) * 0.5f;
+			break;
+		}
+
+		if (!vZoneCenter.IsZero())
+		{
+			const Vector vLocal = pLocal->GetAbsOrigin();
+			const float flDistToZone = Vector2D(vLocal.x - vZoneCenter.x, vLocal.y - vZoneCenter.y).Length();
+
+			Vector vApproach{};
+			if (auto pArea = F::NavEngine.FindClosestNavArea(Vector(vZoneCenter.x, vZoneCenter.y, vLocal.z), false))
+			{
+				vApproach = pArea->GetNearestPoint(vZoneCenter.Get2D());
+				vApproach.z = pArea->GetZ(vApproach.x, vApproach.y);
+			}
+			const float flDistToApproach = vApproach.IsZero() ? FLT_MAX
+				: Vector2D(vLocal.x - vApproach.x, vLocal.y - vApproach.y).Length();
+
+			// The rocket lift is not part of the static nav mesh. Approach the
+			// nearest walkable edge, then walk directly onto the capture footprint
+			// and hold there while the elevator rises.
+			if (flDistToZone <= 100.f || flDistToApproach <= 56.f)
+			{
+				vOut = { vZoneCenter.x, vZoneCenter.y, vLocal.z };
+				m_bOverwriteCapture = true;
+				m_bWalkTo = flDistToZone > 20.f;
+				return true;
+			}
+			if (!vApproach.IsZero())
+			{
+				vOut = vApproach;
+				return true;
+			}
+		}
+	}
 	if (m_sCaptureStatus != L"Assist")
 		return true;
 
@@ -755,7 +1122,7 @@ bool CNavBotCapture::GetCachedGoal(CTFPlayer* pLocal, bool (CNavBotCapture::*pfn
 	return m_tCachedPlan.m_bGotTarget;
 }
 
-bool CNavBotCapture::GetObjectiveGoal(CTFPlayer* pLocal, int iOurTeam, int iEnemyTeam, Vector& vOut)
+bool CNavBotCapture::GetObjectiveGoal(CTFPlayer* pLocal, int iOurTeam, int iEnemyTeam, Vector& vOut, CBaseEntity*& pPlatform)
 {
 	const Vector vLocalOrigin = pLocal->GetAbsOrigin();
 	const auto& tObjectives = F::GameObjectiveController;
@@ -778,7 +1145,7 @@ bool CNavBotCapture::GetObjectiveGoal(CTFPlayer* pLocal, int iOurTeam, int iEnem
 			if (GetStagedPointGoal(pLocal, iOurTeam, vOut) || m_bOverwriteCapture)
 				return true;
 		}
-		return GetPayloadGoal(pLocal->GetRefEHandle(), vLocalOrigin, iOurTeam, vOut)
+		return GetPayloadGoal(pLocal->GetRefEHandle(), vLocalOrigin, iOurTeam, vOut, pPlatform)
 			|| (!F::PLController.HasPayloads() && GetControlPointGoal(vLocalOrigin, iOurTeam, vOut));
 	case TF_GAMETYPE_PASSTIME:
 		return GetPasstimeGoal(pLocal, iOurTeam, iEnemyTeam, vOut);
@@ -833,10 +1200,124 @@ void CNavBotCapture::HoldObjective(CUserCmd* pCmd, CTFPlayer* pLocal, const Vect
 		LookAtObjective(pCmd, pLocal, {}, false);
 }
 
+void CNavBotCapture::SteerPayloadRide(CUserCmd* pCmd, CTFPlayer* pLocal, CBaseEntity* pPlatform)
+{
+	ICollideable* pCol = pPlatform->GetCollideable();
+	if (!pCol)
+	{
+		ResetPayloadRideController();
+		pCmd->forwardmove = 0;
+		pCmd->sidemove = 0;
+		return;
+	}
+
+	const matrix3x4& mat = pCol->CollisionToWorldTransform();
+	const Vector vMins = pCol->OBBMins();
+	const Vector vMaxs = pCol->OBBMaxs();
+	const Vector vLocal = PayloadWorldToLocal(mat, pLocal->GetAbsOrigin());
+	const float flTargetX = (vMins.x + vMaxs.x) * 0.5f;
+	const float flTargetY = (vMins.y + vMaxs.y) * 0.5f;
+	const float flErrX = flTargetX - vLocal.x;
+	const float flErrY = flTargetY - vLocal.y;
+
+	constexpr float kDeadStart = 8.f;
+	constexpr float kDeadStop = 2.5f;
+	if (!m_tPayloadRide.m_bLongActive && std::fabs(flErrX) > kDeadStart)
+		m_tPayloadRide.m_bLongActive = true;
+	else if (m_tPayloadRide.m_bLongActive && std::fabs(flErrX) < kDeadStop)
+		m_tPayloadRide.m_bLongActive = false;
+	if (!m_tPayloadRide.m_bLatActive && std::fabs(flErrY) > kDeadStart)
+		m_tPayloadRide.m_bLatActive = true;
+	else if (m_tPayloadRide.m_bLatActive && std::fabs(flErrY) < kDeadStop)
+		m_tPayloadRide.m_bLatActive = false;
+
+	const float flDt = std::max(I::GlobalVars ? I::GlobalVars->interval_per_tick : 0.015f, 0.001f);
+	float flRawRateX = 0.f, flRawRateY = 0.f;
+	if (m_tPayloadRide.m_bSeeded)
+	{
+		flRawRateX = (flErrX - m_tPayloadRide.m_flPrevErrX) / flDt;
+		flRawRateY = (flErrY - m_tPayloadRide.m_flPrevErrY) / flDt;
+	}
+	m_tPayloadRide.m_bSeeded = true;
+	const float flAlpha = std::clamp(flDt / 0.06f, 0.12f, 1.f);
+	m_tPayloadRide.m_flErrRateX += (flRawRateX - m_tPayloadRide.m_flErrRateX) * flAlpha;
+	m_tPayloadRide.m_flErrRateY += (flRawRateY - m_tPayloadRide.m_flErrRateY) * flAlpha;
+	m_tPayloadRide.m_flPrevErrX = flErrX;
+	m_tPayloadRide.m_flPrevErrY = flErrY;
+	m_tPayloadRide.m_flErrX = flErrX;
+	m_tPayloadRide.m_flErrY = flErrY;
+
+	constexpr float kP = 1.8f;
+	constexpr float kD = 0.16f;
+	constexpr float kMaxCorrectionSpeed = 160.f;
+	constexpr float kMinCorrectionSpeed = 10.f;
+	float flCmdX = m_tPayloadRide.m_bLongActive
+		? std::clamp(kP * flErrX + kD * m_tPayloadRide.m_flErrRateX, -kMaxCorrectionSpeed, kMaxCorrectionSpeed) : 0.f;
+	float flCmdY = m_tPayloadRide.m_bLatActive
+		? std::clamp(kP * flErrY + kD * m_tPayloadRide.m_flErrRateY, -kMaxCorrectionSpeed, kMaxCorrectionSpeed) : 0.f;
+	if (std::fabs(flCmdX) < kMinCorrectionSpeed) flCmdX = 0.f;
+	if (std::fabs(flCmdY) < kMinCorrectionSpeed) flCmdY = 0.f;
+
+	auto fTrackDirection = [](float flCmd, int& iDir, int& iReversals)
+	{
+		const int iSign = flCmd > 5.f ? 1 : (flCmd < -5.f ? -1 : 0);
+		if (!iSign)
+			return;
+		if (iDir && iSign != iDir)
+			++iReversals;
+		iDir = iSign;
+	};
+	fTrackDirection(flCmdX, m_tPayloadRide.m_iDirX, m_tPayloadRide.m_iReversals);
+	fTrackDirection(flCmdY, m_tPayloadRide.m_iDirY, m_tPayloadRide.m_iReversals);
+
+	Vector vAxisX = { mat[0][0], mat[1][0], 0.f };
+	Vector vAxisY = { mat[0][1], mat[1][1], 0.f };
+	auto fNormalize2D = [](Vector& v)
+	{
+		const float flLen = v.Length2D();
+		if (flLen > 1e-4f)
+			v /= flLen;
+		else
+			v = {};
+	};
+	fNormalize2D(vAxisX);
+	fNormalize2D(vAxisY);
+	Vector vWorld = vAxisX * flCmdX + vAxisY * flCmdY;
+	float flSpeed = vWorld.Length2D();
+	if (flSpeed > kMaxCorrectionSpeed)
+	{
+		vWorld *= kMaxCorrectionSpeed / flSpeed;
+		flSpeed = kMaxCorrectionSpeed;
+	}
+	// Travel owns optional path-facing; lateral corrections never set the view.
+	if (!m_tPayloadRide.m_vTravel.IsZero() && !F::BotUtils.IsLegitAimActive() && !G::AntiAim && !G::Attacking)
+		LookAtObjective(pCmd, pLocal, pLocal->GetEyePosition() + m_tPayloadRide.m_vTravel * 256.f, true);
+	m_tPayloadRide.m_flViewYaw = pCmd->viewangles.y;
+	m_tPayloadRide.m_flCommandSpeed = flSpeed < kMinCorrectionSpeed ? 0.f : flSpeed;
+	if (flSpeed < kMinCorrectionSpeed)
+	{
+		pCmd->forwardmove = 0;
+		pCmd->sidemove = 0;
+		return;
+	}
+
+	Vec3 vForward{}, vRight{};
+	Math::AngleVectors(Vec3{ 0.f, pCmd->viewangles.y, 0.f }, &vForward, &vRight, nullptr);
+	pCmd->forwardmove = std::clamp(float(vWorld.Dot(vForward)), -450.f, 450.f);
+	pCmd->sidemove = std::clamp(float(vWorld.Dot(vRight)), -450.f, 450.f);
+}
+
 bool CNavBotCapture::Run(CUserCmd* pCmd, CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 {
-	if (!CanCaptureObjective() || !m_tCaptureTimer.Check(2.f) || F::NavEngine.m_eCurrentPriority > PriorityListEnum::Capture)
+	if (!pCmd || !pLocal || !pLocal->IsAlive() || !CanCaptureObjective() || !m_tCaptureTimer.Check(2.f)
+		|| F::NavEngine.m_eCurrentPriority > PriorityListEnum::Capture)
+	{
+		m_tPayloadRide = {};
 		return false;
+	}
+	if (m_tPayloadRide.m_uPlatformHandle && m_tPayloadRide.m_iLastTick != I::GlobalVars->tickcount - 1
+		&& m_tPayloadRide.m_iLastTick != I::GlobalVars->tickcount)
+		m_tPayloadRide = {};
 
 	const int iOurTeam = pLocal->m_iTeamNum();
 	const int iEnemyTeam = iOurTeam == TF_TEAM_BLUE ? TF_TEAM_RED : TF_TEAM_BLUE;
@@ -844,7 +1325,19 @@ bool CNavBotCapture::Run(CUserCmd* pCmd, CTFPlayer* pLocal, CTFWeaponBase* pWeap
 	m_bWalkTo = false;
 
 	Vector vTarget = {};
-	const bool bGotTarget = GetObjectiveGoal(pLocal, iOurTeam, iEnemyTeam, vTarget);
+	CBaseEntity* pPlatform = nullptr;
+	const bool bGotTarget = GetObjectiveGoal(pLocal, iOurTeam, iEnemyTeam, vTarget, pPlatform);
+	if (!pPlatform && m_tPayloadRide.m_uPlatformHandle)
+	{
+		m_tPayloadRide = {};
+		F::NavEngine.CancelPathIf(PriorityListEnum::Capture);
+	}
+	if (pPlatform && m_tPayloadRide.m_bSupported)
+	{
+		if (F::NavEngine.IsPathing()) F::NavEngine.CancelPath();
+		SteerPayloadRide(pCmd, pLocal, pPlatform);
+		return true;
+	}
 
 	if (m_bOverwriteCapture)
 	{
@@ -870,12 +1363,17 @@ bool CNavBotCapture::Run(CUserCmd* pCmd, CTFPlayer* pLocal, CTFWeaponBase* pWeap
 		return true;
 	}
 
-	const float flRetargetThresholdSq = bPasstimeCarrier ? 180.0f * 180.0f : 256.0f;
-	if (F::NavEngine.IsPathingFor(PriorityListEnum::Capture)
-		&& vTarget.DistToSqr(m_vPreviousTarget) <= flRetargetThresholdSq)
-		return true;
-
-	if (!F::NavEngine.NavTo(vTarget, PriorityListEnum::Capture))
+	const bool capturing = F::NavEngine.IsPathingFor(PriorityListEnum::Capture);
+	if (capturing)
+	{
+		// A fallback to ground near a cart must still retarget as the cart moves.
+		if (pPlatform && F::NavEngine.ActiveDestinationHandle() == m_tPayloadRide.m_uPlatformHandle)
+			return true;
+		const float threshold = bPasstimeCarrier ? 180.f : 16.f;
+		if (vTarget.DistToSqr(m_vPreviousTarget) <= threshold * threshold)
+			return true;
+	}
+	if (!NavPathOptions::NavTo(vTarget, PriorityListEnum::Capture, true, false, pPlatform && capturing))
 	{
 		if (Vars::Debug::Logging.Value)
 			SDK::Output("NavBotCapture", std::format("NavTo failed for capture target ({})", SDK::ConvertWideToUTF8(m_sCaptureStatus)).c_str(), { 255, 100, 100 }, OUTPUT_CONSOLE | OUTPUT_DEBUG);
@@ -897,4 +1395,5 @@ void CNavBotCapture::Reset()
 	m_vDebugTarget = {};
 	m_flDebugTargetExpire = 0.f;
 	m_tPlanRefresh -= 10.f;
+	m_tPayloadRide = {};
 }

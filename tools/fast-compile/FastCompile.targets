@@ -1,0 +1,40 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- ==========================================================================
+       Unibox fast-compile package: compiler/linker flags (imported late via
+       Directory.Build.targets, AFTER the project's ItemDefinitionGroup, so
+       the metadata values below win - last definition wins in MSBuild).
+
+       Release|x64 is a DEV configuration (old policy, restored 2026-12-25):
+       optimization, inlining, intrinsic expansion, function-level linking,
+       string pooling, whole-program/LTCG and ALL debug-info/PDB emission are
+       OFF, while NDEBUG and the release CRT (/MT) remain ON. Never use the
+       Debug configuration (user reports crashes in Amalgam).
+
+       Opt back into a normal optimized Release build (shipping) with:
+           /p:UniboxSlowRelease=true
+       ========================================================================== -->
+  <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64' and '$(UniboxSlowRelease)'!='true'">
+    <!-- Incremental link: 4-10x faster link (MS linker dev-iteration guidance).
+         Requires no /DEBUG, no /LTCG, no /OPT:REF/ICF - all disabled above. -->
+    <LinkIncremental>true</LinkIncremental>
+  </PropertyGroup>
+
+  <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64' and '$(UniboxSlowRelease)'!='true'">
+    <ClCompile>
+      <Optimization>Disabled</Optimization>          <!-- /Od: fastest compile -->
+      <FavorSizeOrSpeed>Speed</FavorSizeOrSpeed>     <!-- /Ot with /Od, keeps flags sane -->
+      <IntrinsicFunctions>false</IntrinsicFunctions> <!-- /Oi- -->
+      <FunctionLevelLinking>false</FunctionLevelLinking> <!-- /Gy- -->
+      <StringPooling>false</StringPooling>           <!-- /GF- -->
+      <WholeProgramOptimization>false</WholeProgramOptimization> <!-- no /GL -->
+      <DebugInformationFormat>None</DebugInformationFormat> <!-- no /Zi, no PDB -->
+      <MinimalRebuild>false</MinimalRebuild>         <!-- /Gm- (deprecated) -->
+    </ClCompile>
+    <Link>
+      <GenerateDebugInformation>false</GenerateDebugInformation> <!-- no /DEBUG, no PDB -->
+      <LinkTimeCodeGeneration>Default</LinkTimeCodeGeneration>   <!-- no /LTCG (was emitting the warning) -->
+      <EnableCOMDATFolding>false</EnableCOMDATFolding>           <!-- /OPT:NOICF -->
+      <OptimizeReferences>false</OptimizeReferences>             <!-- /OPT:NOREF -->
+    </Link>
+  </ItemDefinitionGroup>
+</Project>

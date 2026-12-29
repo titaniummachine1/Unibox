@@ -54,7 +54,13 @@ void CPDController::Update()
 			continue;
 
 		auto pFlag = pEntity->As<CCaptureFlag>();
-		if (pFlag->m_nType() != TF_FLAGTYPE_PLAYER_DESTRUCTION || pFlag->m_bDisabled() || pFlag->m_nFlagStatus() != TF_FLAGINFO_DROPPED)
+		if (pFlag->m_nType() != TF_FLAGTYPE_PLAYER_DESTRUCTION || pFlag->m_bDisabled())
+			continue;
+
+		// Grounded PD bottles report DROPPED in normal play. Accept HOME too so
+		// a freshly spawned/neutral pickup still counts while its status settles.
+		const int iStatus = pFlag->m_nFlagStatus();
+		if (iStatus != TF_FLAGINFO_DROPPED && iStatus != TF_FLAGINFO_HOME)
 			continue;
 
 		const int iPoints = pFlag->m_nPointValue();
@@ -92,9 +98,20 @@ CTFPlayer* CPDController::GetTeamLeader(int iTeam) const
 
 const CaptureZone_t* CPDController::GetZoneAt(const Vector& vPos, int iTeam) const
 {
+	const Vector vChest = vPos + Vector(0, 0, 36.f);
 	for (const auto& tZone : m_vZones)
 	{
-		if ((tZone.m_iTeam == TEAM_UNASSIGNED || tZone.m_iTeam == iTeam) && tZone.Contains(vPos, 8.f))
+		if (tZone.m_iTeam != TEAM_UNASSIGNED && tZone.m_iTeam != iTeam)
+			continue;
+		if (tZone.Contains(vPos, 8.f) || tZone.Contains(vChest, 8.f))
+			return &tZone;
+		// A tall moving beam (e.g. UFO tractor beam) lifts players vertically
+		// into its volume; holding the floor inside its footprint is enough.
+		const bool bBeamZone = tZone.m_vMaxs.z - tZone.m_vMins.z > 480.f;
+		if (bBeamZone
+			&& vChest.x >= tZone.m_vMins.x - 8.f && vChest.x <= tZone.m_vMaxs.x + 8.f
+			&& vChest.y >= tZone.m_vMins.y - 8.f && vChest.y <= tZone.m_vMaxs.y + 8.f
+			&& vChest.z >= tZone.m_vMins.z - 1400.f && vChest.z <= tZone.m_vMaxs.z + 8.f)
 			return &tZone;
 	}
 	return nullptr;
@@ -159,10 +176,28 @@ bool CPDController::GetGoal(CTFPlayer* pLocal, bool bPathCosts, PDGoal_t& tOut)
 	if (!pLocal)
 		return false;
 
-	if (GetDeliveryGoal(pLocal, bPathCosts, tOut) || GetCollectGoal(pLocal, bPathCosts, tOut))
+	if (GetDeliveryGoal(pLocal, bPathCosts, tOut))
 		return true;
 
 	const int iTeam = pLocal->m_iTeamNum();
+	const int iCarried = GetCarriedPoints(pLocal);
+	if (iCarried > 0)
+	{
+		// Carrying a pickup while no deposit zone is active: move to the
+		// central battle anchor so we can reach a timed/moving beam in time.
+		Vector vAnchor = {};
+		if (F::GameObjectiveController.GetBattleAnchor(iTeam, vAnchor))
+		{
+			tOut.m_eKind = PDGoalEnum::Deliver;
+			tOut.m_vPos = vAnchor;
+			tOut.m_iCarried = iCarried;
+			return true;
+		}
+	}
+
+	if (GetCollectGoal(pLocal, bPathCosts, tOut))
+		return true;
+
 	const int iEnemyTeam = iTeam == TF_TEAM_BLUE ? TF_TEAM_RED : TF_TEAM_BLUE;
 	Vector vPos = {};
 

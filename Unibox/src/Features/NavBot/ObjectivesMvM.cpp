@@ -1,5 +1,6 @@
 #include "Objectives.h"
 #include "NavEngine.h"
+#include "NavViewControl.h"
 #include "Jobs/NavBotJobs.h"
 #include "BotUtils.h"
 
@@ -472,6 +473,8 @@ bool CMVMController::WantsScoutSecondary(CTFPlayer* pLocal) const
 bool CMVMController::Run(CUserCmd* pCmd, CTFPlayer* pLocal, CTFWeaponBase* pWeapon)
 {
 	m_eTask = MVMTaskEnum::None;
+	if (!NavViewControl::IsEnabled())
+		return false;
 	if (!m_bActive || !IsSupportedClass(pLocal) || !pCmd || !pWeapon)
 		return false;
 

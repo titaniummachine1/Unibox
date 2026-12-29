@@ -84,7 +84,8 @@ static float GetHidingSpotCoverScore(CNavArea* pArea, const Vector& vTargetOrigi
 {
 	float flScore = 0.f;
 	int iChecked = 0;
-	for (const auto& tHidingSpot : pArea->m_vHidingSpots)
+	const auto tHidingSpots = F::NavEngine.GetHidingSpots(pArea);
+	for (const auto& tHidingSpot : tHidingSpots)
 	{
 		if (iChecked++ >= 3)
 			break;

@@ -1,0 +1,25 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- Select a validated batch before the standard MSBuild C++ compile task. -->
+  <Target Name="UniboxSelectCompileBatch"
+          BeforeTargets="ClCompile"
+          DependsOnTargets="SelectClCompile"
+          Condition="'$(UniboxBatchFile)' != ''">
+    <ReadLinesFromFile File="$(UniboxBatchFile)">
+      <Output TaskParameter="Lines" ItemName="_UniboxBatchFiles" />
+    </ReadLinesFromFile>
+    <PropertyGroup>
+      <_UniboxBatchMarker>|@(_UniboxBatchFiles, '|')|</_UniboxBatchMarker>
+    </PropertyGroup>
+    <ItemGroup>
+      <_UniboxBatchCandidates Include="@(ClCompile)" />
+      <_UniboxBatchCandidates Remove="@(_UniboxBatchCandidates)"
+          Condition="!$([System.String]::Copy('$(_UniboxBatchMarker)').Contains('|%(_UniboxBatchCandidates.Identity)|'))" />
+    </ItemGroup>
+    <Error Condition="'@(_UniboxBatchCandidates->Count())' != '@(_UniboxBatchFiles->Count())' or '@(_UniboxBatchFiles)' == ''"
+           Text="Unibox recovery batch does not match project compile items; refusing to compile." />
+    <ItemGroup>
+      <ClCompile Remove="@(ClCompile)" />
+      <ClCompile Include="@(_UniboxBatchCandidates)" />
+    </ItemGroup>
+  </Target>
+</Project>

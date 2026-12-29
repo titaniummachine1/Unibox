@@ -10,6 +10,7 @@
 #include "../../Misc/AutoQueue/MvmQueue.h"
 #include "../../NavBot/NavEngine.h"
 #include "../../Misc/Radio/Radio.h"
+#include "../../NavBotV2/NavEngineV2Config.h"
 #include "../../Visuals/Zelensky/ZelenskyMode.h"
 #include "../../Simulation/ProjectileSimulation/ProjectileSimulation.h"
 #include "../../../Utils/Log/Log.h"
@@ -1378,10 +1379,12 @@ static void MiscBots()
 		return;
 
 	TableNextColumn();
-	if (Section("Nav engine"))
+	if (Section("Nav engine (legacy .nav)"))
 	{
 		using namespace Vars::Misc::Movement;
-		FToggle(NavEngine::Enabled);
+		if (FToggle(NavEngine::Enabled) && NavEngine::Enabled.Value)
+			NavEngineV2::Enabled.Value = false;
+		FTooltip("Legacy .nav area engine.\nEnabling this disables Nav engine v2 (only one engine runs at a time).");
 		FToggle(NavEngine::Generate);
 		FTooltip("Generates missing meshes from map collision geometry into unibox/Nav/generated; leaves installed nav files untouched");
 		FToggle(NavEngine::PreferGenerated);
@@ -1392,21 +1395,13 @@ static void MiscBots()
 		}
 		else if (FButton("Generate navmesh"))
 			F::NavEngine.GenerateNavMesh();
-		FToggle(NavEngine::PathInSetup);
-		FToggle(NavBot::SmartJump);
 		PushTransparent(!NavEngine::Enabled.Value);
 		{
+			FToggle(NavBot::SmartJump);
+			FTooltip("Legacy reactive SmartJump simulation (only used by the legacy engine).\nNav engine v2 uses precomputed ballistic jump lead instead.");
 			FDropdown(NavEngine::Draw, FDropdownEnum::Multi);
-			FColorPicker(Vars::Colors::NavbotPath, FColorPickerEnum::Full);
 			FColorPicker(Vars::Colors::NavbotArea, FColorPickerEnum::Left);
 			FColorPicker(Vars::Colors::NavbotBlacklist, FColorPickerEnum::Right);
-
-			Subheader("Stuck");
-			FSlider(NavEngine::StickyIgnoreTime);
-			FSlider(NavEngine::StuckDetectTime);
-			FSlider(NavEngine::StuckBlacklistTime);
-			FSlider(NavEngine::StuckExpireTime);
-			FSlider(NavEngine::StuckTime);
 
 			Subheader("Visibility");
 			FToggle(NavEngine::VischeckEnabled);
@@ -1416,14 +1411,73 @@ static void MiscBots()
 		}
 		PopTransparent();
 	} EndSection();
+	if (Section("Nav engine v2 (Recast)"))
+	{
+		using namespace Vars::Misc::Movement;
+		if (FToggle(NavEngineV2::Enabled) && NavEngineV2::Enabled.Value)
+			NavEngine::Enabled.Value = false;
+		FTooltip("Recast tiled triangle navmesh generated from the map BSP/collision; no .nav file required.\nEnabling this disables the legacy Nav engine (only one engine runs at a time).");
+		PushTransparent(!NavEngineV2::Enabled.Value);
+		{
+			FToggle(NavEngineV2::Draw);
+			FTooltip("Draw locally reachable directed navigation geometry around the player.");
+			FToggle(NavEngineV2::DrawPath);
+			FTooltip("Draw the active nav route using the Navbot path color.");
+			FToggle(NavEngineV2::DrawLinks);
+			FTooltip("Show jump/drop takeoff and landing edge highlights.");
+			FToggle(NavEngineV2::Animate);
+			FTooltip("Expand triangles from their entry pivot and collapse them when they leave the visible reachable set.");
+			FSlider(NavEngineV2::DrawDistance);
+			FTooltip("Directed graph-distance budget in hammer units (0 = unlimited diagnostic, still capped at 12000 nodes).");
+			FSlider(NavEngineV2::FillOpacity);
+			FTooltip("Triangle fill opacity (0 = wireframe only).");
+			FSlider(NavEngineV2::BoundaryOpacity);
+			FTooltip("Opacity of crisp outer boundaries and selected-set frontiers.");
+			FSlider(NavEngineV2::InternalOpacity);
+			FTooltip("Opacity of subtle shared/internal triangulation edges.");
+			Subheader("Colors");
+			FColorPicker(NavEngineV2::StandardColor, FColorPickerEnum::Full);
+			FColorPicker(NavEngineV2::CrouchColor, FColorPickerEnum::Full);
+			FColorPicker(NavEngineV2::SlopeColor, FColorPickerEnum::Full);
+			FColorPicker(NavEngineV2::JumpColor, FColorPickerEnum::Full);
+			FColorPicker(NavEngineV2::DropColor, FColorPickerEnum::Full);
+			FColorPicker(NavEngineV2::CutGhostColor, FColorPickerEnum::Full);
+			FColorPicker(NavEngineV2::LinkColor, FColorPickerEnum::Full);
+			Subheader("Filtering");
+			FSlider(NavEngineV2::LinkOpacity);
+			FTooltip("Opacity of jump/drop traversal highlights.");
+			FToggle(NavEngineV2::FilterPlayable);
+			FTooltip("Prune components with no TF2 gameplay anchors (spawns, CPs, intel, objectives, pickups, grounded players).");
+		}
+		PopTransparent();
+	} EndSection();
+	if (Section("Navigation (shared)"))
+	{
+		using namespace Vars::Misc::Movement;
+		FToggle(NavEngine::PathInSetup);
+		FTooltip("Allow pathing and jobs during setup time; shared by both nav engines.");
+		FToggle(NavEngine::AccurateMovement);
+		FTooltip("Coast-corrected movement: predict one tick of zero-input coast\n(ground friction or air drift) and steer from that position to the target.\nCancels unwanted velocity and overshoots for a few float ops per tick.");
+		FColorPicker(Vars::Colors::NavbotPath, FColorPickerEnum::Full);
+		FTooltip("Active route and path marker color.");
+		Subheader("Hazards & stuck");
+		FSlider(NavEngine::StickyIgnoreTime);
+		FSlider(NavEngine::StuckDetectTime);
+		FSlider(NavEngine::StuckBlacklistTime);
+		FSlider(NavEngine::StuckExpireTime);
+		FSlider(NavEngine::StuckTime);
+	} EndSection();
 	if (Section("Navbot"))
 	{
 		using namespace Vars::Misc::Movement;
-		PushTransparent(!NavEngine::Enabled.Value);
+		PushTransparent(!NavEngine::Enabled.Value && !NavEngineV2::Enabled.Value);
 		{
 			FToggle(NavBot::Enabled);
-			PushTransparent(!NavBot::Enabled.Value || !NavEngine::Enabled.Value);
+			PushTransparent(!NavBot::Enabled.Value || (!NavEngine::Enabled.Value && !NavEngineV2::Enabled.Value));
 			{
+				Subheader("View control");
+				FDropdown(NavEngine::LookAtPath);
+				FTooltip("View control: lets Navbot rotate your camera while navigating.\nOff = Navbot never touches your view angles.");
 				FDropdown(NavBot::RechargeDT);
 				PushTransparent(Transparent || !NavBot::RechargeDT.Value);
 				{
@@ -1485,7 +1539,7 @@ static void MiscBots()
 	{
 		using namespace Vars::Misc::Movement::FollowBot;
 		FToggle(Enabled);
-		PushTransparent(!Vars::Misc::Movement::NavEngine::Enabled.Value);
+		PushTransparent(!Vars::Misc::Movement::NavEngine::Enabled.Value && !Vars::Misc::Movement::NavEngineV2::Enabled.Value);
 		{
 			FDropdown(UseNav);
 			FTooltip("Use nav engine when unable to reach current target.\nNormal - runs in case the target is NOT dormant\nNormal + Dormant - runs regardless of dormancy\nNOTE:\n'+ Dormant' does not make the followbot target players across the whole map. \nIt only prevents followbot from losing current target in case it goes dormant");
@@ -1525,11 +1579,6 @@ static void MiscBots()
 	if (Section("Bot utils"))
 	{
 		using namespace Vars::Misc::Movement;
-		PushTransparent(!NavEngine::Enabled.Value);
-		{
-			FDropdown(NavEngine::LookAtPath);
-		}
-		PopTransparent();
 		PushTransparent(!NavEngine::LookAtPath.Value && !FollowBot::LookAtPath.Value);
 		{
 			FSlider(BotUtils::LookAtPathSpeed);

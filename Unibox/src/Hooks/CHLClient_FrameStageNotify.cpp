@@ -1,5 +1,6 @@
 #include "../SDK/SDK.h"
 #include "../Utils/Profiler/Profiler.h"
+#include "../Utils/AmalgamCli.h"
 
 #include "../Features/Aimbot/Aimbot.h"
 #include "../Features/Aimbot/AimbotProjectile/AimbotProjectile.h"
@@ -122,6 +123,7 @@ MAKE_HOOK(CHLClient_FrameStageNotify, U::Memory.GetVirtual(I::Client, 35), void,
 
 		{ PROJ_ZONE(DetectionStore); F::CheatDetection.Run(); }
 #ifndef TEXTMODE
+		AmalgamCli::ProcessGameThread();
 		{ PERF_SCOPE("Spectate.NetUpdateEnd"); F::Spectate.NetUpdateEnd(pLocal); }
 
 		{ PERF_SCOPE("Visuals.Modulate"); F::Visuals.Modulate(); }

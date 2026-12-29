@@ -1,0 +1,4 @@
+<Project xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <!-- Fast-compile package (shared, tools/fast-compile/). Imported early. -->
+  <Import Project="$(MSBuildThisFileDirectory)tools\fast-compile\FastCompile.props" Condition="Exists('$(MSBuildThisFileDirectory)tools\fast-compile\FastCompile.props')" />
+</Project>
