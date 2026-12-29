@@ -737,32 +737,104 @@ bool CCPController::GetClosestControlPointInfo(Vector vPos, int iTeam, std::pair
 	std::array<bool, MAX_CONTROL_POINTS> aReachable{};
 	if (bCheckReachability)
 	{
+		// Event-driven, timer-free CP reachability using one off-thread Dijkstra
+		// cost field instead of up to 8 synchronous FindPath calls in CreateMove.
 		struct ReachCache_t
 		{
-			Timer m_tRefresh;
-			uint32_t m_uRevision = 0;
-			Vector m_vFrom = {};
+			uint32_t m_uSubmittedId = 0;
+			uint32_t m_uSubmittedRevision = 0;
+			uint32_t m_uCompletedRevision = 0;
+			Vector m_vSubmittedFrom = {};
+			std::array<Vector, MAX_CONTROL_POINTS> m_aGoals = {};
+			std::array<uint8_t, MAX_CONTROL_POINTS> m_aGoalValid = {};
 			std::array<bool, MAX_CONTROL_POINTS> m_aReach = {};
-			bool m_bValid = false;
+			bool m_bSubmitted = false;
+			bool m_bHasResult = false;
 		};
 		static ReachCache_t s_reach;
-		const uint32_t uRevision = F::NavEngineV2.Revision();
-		if (!s_reach.m_bValid || s_reach.m_uRevision != uRevision
-			|| s_reach.m_vFrom.DistToSqr(vPos) > 96.f * 96.f || s_reach.m_tRefresh.Run(0.5f))
+		CNavEngineV2::V2ReachResult_t tRes;
+		if (F::NavEngineV2.PollReachability(tRes) && tRes.m_bOk && tRes.m_uRequestId == s_reach.m_uSubmittedId)
 		{
-			s_reach.m_uRevision = uRevision;
-			s_reach.m_vFrom = vPos;
+			s_reach.m_uCompletedRevision = tRes.m_uRevision;
 			s_reach.m_aReach.fill(false);
-			for (const auto& tControlPoint : m_aControlPointData)
+			size_t uGoal = 0;
+			for (int i = 0; i < MAX_CONTROL_POINTS; ++i)
 			{
-				if (tControlPoint.m_iIdx < 0 || tControlPoint.m_iIdx >= MAX_CONTROL_POINTS || !tControlPoint.m_bGotPos)
+				if (!s_reach.m_aGoalValid[i])
 					continue;
-				std::vector<NavV2Waypoint_t> vPath;
-				s_reach.m_aReach[tControlPoint.m_iIdx] = F::NavEngineV2.FindPath(vPos, tControlPoint.m_vPos, vPath);
+				if (uGoal < tRes.m_vReachable.size())
+					s_reach.m_aReach[i] = tRes.m_vReachable[uGoal] != 0;
+				++uGoal;
 			}
-			s_reach.m_bValid = true;
+			s_reach.m_bHasResult = true;
 		}
-		aReachable = s_reach.m_aReach;
+		std::array<Vector, MAX_CONTROL_POINTS> aCurGoals = {};
+		std::array<uint8_t, MAX_CONTROL_POINTS> aCurValid = {};
+		for (const auto& tControlPoint : m_aControlPointData)
+		{
+			if (tControlPoint.m_iIdx < 0 || tControlPoint.m_iIdx >= MAX_CONTROL_POINTS || !tControlPoint.m_bGotPos)
+				continue;
+			aCurGoals[tControlPoint.m_iIdx] = tControlPoint.m_vPos;
+			aCurValid[tControlPoint.m_iIdx] = 1;
+		}
+		bool bGoalsChanged = aCurValid != s_reach.m_aGoalValid;
+		if (!bGoalsChanged)
+		{
+			for (int i = 0; i < MAX_CONTROL_POINTS; ++i)
+				if (aCurValid[i] && aCurGoals[i].DistToSqr(s_reach.m_aGoals[i]) > 16.f * 16.f)
+				{
+					bGoalsChanged = true;
+					break;
+				}
+		}
+		const uint32_t uRevision = F::NavEngineV2.Revision();
+		const bool bNeedUpdate = !s_reach.m_bSubmitted
+			|| s_reach.m_uSubmittedRevision != uRevision
+			|| s_reach.m_vSubmittedFrom.DistToSqr(vPos) > 96.f * 96.f
+			|| bGoalsChanged;
+		if (bNeedUpdate)
+		{
+			std::vector<Vector> vGoals;
+			vGoals.reserve(MAX_CONTROL_POINTS);
+			for (int i = 0; i < MAX_CONTROL_POINTS; ++i)
+				if (aCurValid[i])
+					vGoals.push_back(aCurGoals[i]);
+			const uint32_t uNextId = s_reach.m_uSubmittedId + 1u ? s_reach.m_uSubmittedId + 1u : 1u;
+			if (!F::NavEngineV2.HasActiveAttachedPads() && F::NavEngineV2.SubmitReachability(vPos, vGoals, uNextId))
+			{
+				s_reach.m_uSubmittedId = uNextId;
+				s_reach.m_uSubmittedRevision = uRevision;
+				s_reach.m_vSubmittedFrom = vPos;
+				s_reach.m_aGoals = aCurGoals;
+				s_reach.m_aGoalValid = aCurValid;
+				s_reach.m_bSubmitted = true;
+			}
+			else if (F::NavEngineV2.HasActiveAttachedPads())
+			{
+				std::vector<float> vCosts;
+				uint32_t uFieldRev = 0;
+				if (F::NavEngineV2.ComputeCostField(vPos, vCosts, uFieldRev))
+				{
+					s_reach.m_aReach.fill(false);
+					for (int i = 0; i < MAX_CONTROL_POINTS; ++i)
+					{
+						if (!aCurValid[i])
+							continue;
+						float flCost = 0.f;
+						s_reach.m_aReach[i] = F::NavEngineV2.SampleCostField(vCosts, aCurGoals[i], uFieldRev, flCost);
+					}
+					s_reach.m_uSubmittedRevision = uFieldRev;
+					s_reach.m_uCompletedRevision = uFieldRev;
+					s_reach.m_vSubmittedFrom = vPos;
+					s_reach.m_aGoals = aCurGoals;
+					s_reach.m_aGoalValid = aCurValid;
+					s_reach.m_bSubmitted = true;
+					s_reach.m_bHasResult = true;
+				}
+			}
+		}
+		if (s_reach.m_bHasResult)
+			aReachable = s_reach.m_aReach;
 	}
 	for (const auto& tControlPoint : m_aControlPointData)
 	{

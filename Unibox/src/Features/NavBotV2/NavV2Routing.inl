@@ -273,6 +273,314 @@ void CNavEngineV2::EnsureBaseRouting()
 		BuildRoutingGraph();
 }
 
+bool CNavEngineV2::ComputeCostFieldImpl(const Vector& vStart, std::vector<float>& vOutCosts,
+	const std::vector<NavV2HazardBox_t>& vStaticHazards, const std::vector<NavV2HazardBox_t>& vDynamicHazards,
+	int iLocalTeam, const std::vector<DoorAccess_t>& access, float flMaxCost,
+	const std::atomic<bool>* pCancel) const
+{
+	vOutCosts.clear();
+	if (access.size() != m_uDoorRegistryCount)
+		return false;
+	if (!IsReady() || !m_uNodeCount || m_offsets.size() != m_uNodeCount + 1)
+		return false;
+	uint32_t src = kNavV2NoNode;
+	Vector a{};
+	if (!SnapToRoutingSurface(vStart, src, a))
+		return false;
+
+	vOutCosts.assign(m_uNodeCount, std::numeric_limits<float>::infinity());
+	struct NodeHeapItem_t { float m_flCost; uint32_t m_uNode; };
+	static thread_local std::vector<NodeHeapItem_t> vHeap;
+	static thread_local std::vector<Vector> vNodePos;
+	vHeap.clear();
+	if (vNodePos.size() < m_uNodeCount)
+		vNodePos.resize(m_uNodeCount);
+	auto fCmp = [](const NodeHeapItem_t& x, const NodeHeapItem_t& y) { return x.m_flCost > y.m_flCost; };
+	auto tri = [&](uint32_t n) -> const NavV2Tri_t& { return m_vTiles[m_vNodeTile[n]].m_vTris[m_vNodeTri[n]]; };
+	const bool bHasHazards = !vStaticHazards.empty() || !vDynamicHazards.empty();
+
+	vOutCosts[src] = 0.f;
+	vNodePos[src] = a;
+	vHeap.push_back({ 0.f, src });
+	uint32_t uPops = 0;
+	while (!vHeap.empty())
+	{
+		if (pCancel && (uPops++ & 63u) == 0 && pCancel->load(std::memory_order_relaxed))
+			return false;
+		std::pop_heap(vHeap.begin(), vHeap.end(), fCmp);
+		const NodeHeapItem_t cur = vHeap.back();
+		vHeap.pop_back();
+		const uint32_t n = cur.m_uNode;
+		if (cur.m_flCost != vOutCosts[n])
+			continue;
+		if (cur.m_flCost > flMaxCost)
+			break;
+		const Vector p = vNodePos[n];
+		const float flSrcScale = tri(n).m_iArea == kNavV2AreaCrouch ? 1.5f : 1.f;
+		NavV2ForEachOutgoingArc(n, m_uNodeCount, m_offsets, m_arcs, m_pAttachedRuntime.get(),
+			[&](uint32_t, const Arc& arc) -> bool
+			{
+				if (arc.to >= m_uNodeCount || !m_vNodeKeep[arc.to])
+					return true;
+				if (!DoorArcAllowed(arc, access))
+					return true;
+				const Vector enter = arc.action ? arc.left : (arc.left + arc.right) * 0.5f;
+				const Vector exit = arc.action ? arc.right : enter;
+				const float penalty = arc.action == kNavV2LinkDuckJump ? 60.f
+					: arc.action == kNavV2LinkJump ? 48.f
+					: (arc.action == kNavV2LinkDrop ? 16.f : 0.f);
+				const float flStep = arc.action ? (exit - enter).Length() : 0.f;
+				const float ngBase = cur.m_flCost + (p - enter).Length() * flSrcScale + flStep + penalty;
+				if (ngBase > flMaxCost || ngBase >= vOutCosts[arc.to])
+					return true;
+				float ng = ngBase;
+				if (bHasHazards)
+				{
+					const auto& tDest = tri(arc.to);
+					const Vector vDestCenter = (tDest.m_vA + tDest.m_vB + tDest.m_vC) / 3.f;
+					const float flHazard = NavV2HazardCost(vStaticHazards, vDynamicHazards, iLocalTeam, vDestCenter);
+					if (!std::isfinite(flHazard))
+						return true;
+					ng = ngBase + std::min(flHazard * 0.25f, 2000.f);
+					if (ng > flMaxCost || ng >= vOutCosts[arc.to])
+						return true;
+				}
+				vOutCosts[arc.to] = ng;
+				vNodePos[arc.to] = exit;
+				vHeap.push_back({ ng, arc.to });
+				std::push_heap(vHeap.begin(), vHeap.end(), fCmp);
+				return true;
+			});
+	}
+	return true;
+}
+
+bool CNavEngineV2::ComputeCostField(const Vector& vStart, std::vector<float>& vOutCosts, uint32_t& uOutRevision, float flMaxCost) const
+{
+	vOutCosts.clear();
+	uOutRevision = m_revision;
+	if (!DoorTopologyUsable())
+		return false;
+	const auto& graph = m_cutGraph ? *m_cutGraph : *this;
+	return graph.ComputeCostFieldImpl(vStart, vOutCosts, m_vStaticHazards, m_vDynamicHazards, m_iLocalTeam, m_doorAccess, flMaxCost);
+}
+
+bool CNavEngineV2::SampleCostField(const std::vector<float>& vCosts, const Vector& vGoal, uint32_t uRevision, float& flOutCost) const
+{
+	flOutCost = std::numeric_limits<float>::infinity();
+	if (uRevision != m_revision || vCosts.empty() || !DoorTopologyUsable())
+		return false;
+	const auto& graph = m_cutGraph ? *m_cutGraph : *this;
+	if (vCosts.size() != graph.m_uNodeCount)
+		return false;
+	uint32_t dst = kNavV2NoNode;
+	Vector b{};
+	if (!graph.SnapToRoutingSurface(vGoal, dst, b, 72.f, UINT32_MAX, -1, true)
+		&& !graph.SnapToRoutingSurface(vGoal, dst, b, 256.f, UINT32_MAX, -1, true))
+		return false;
+	if (dst >= vCosts.size() || !std::isfinite(vCosts[dst]))
+		return false;
+	flOutCost = vCosts[dst];
+	return true;
+}
+
+bool CNavEngineV2::ValidateCorridor(const Vector& vStart, std::span<const NavV2Waypoint_t> vWaypoints) const
+{
+	if (!DoorTopologyUsable())
+		return false;
+	const auto& graph = m_cutGraph ? *m_cutGraph : *this;
+	if (!graph.m_uNodeCount || graph.m_offsets.size() != graph.m_uNodeCount + 1)
+		return false;
+	const bool bHasHazards = !m_vStaticHazards.empty() || !m_vDynamicHazards.empty();
+	Vector prev = vStart;
+	for (const auto& wp : vWaypoints)
+	{
+		if (wp.m_uPosHandle || wp.m_uLandingHandle)
+		{
+			prev = wp.action ? wp.landing : wp.pos;
+			continue;
+		}
+		if (CrossesDoor(prev, wp.pos))
+			return false;
+		if (wp.action && wp.action != kNavV2LinkDoor && CrossesDoor(wp.pos, wp.landing))
+			return false;
+		uint32_t uNode = kNavV2NoNode;
+		Vector vSnap{};
+		float flDist = 0.f;
+		if (!graph.QueryNearestSurface(wp.pos.x, wp.pos.y, wp.pos.z - 72.f, wp.pos.z + graph.m_flStepHeight + 8.f,
+			36.f, kNavV2NoNode, uNode, vSnap, flDist, m_floors))
+			return false;
+		if (uNode >= graph.m_vNodeKeep.size() || !graph.m_vNodeKeep[uNode])
+			return false;
+		if (bHasHazards && !std::isfinite(NavV2HazardCost(m_vStaticHazards, m_vDynamicHazards, m_iLocalTeam, wp.pos)))
+			return false;
+		prev = wp.action ? wp.landing : wp.pos;
+	}
+	return true;
+}
+
+bool CNavEngineV2::FindNearestPath(const Vector& vStart, std::span<const Vector> vGoals, size_t& uOutGoalIndex,
+	std::vector<NavV2Waypoint_t>& vOutPath, float& flOutCost) const
+{
+	uOutGoalIndex = SIZE_MAX;
+	vOutPath.clear();
+	flOutCost = std::numeric_limits<float>::infinity();
+	if (vGoals.empty() || !DoorTopologyUsable())
+		return false;
+	const auto& graph = m_cutGraph ? *m_cutGraph : *this;
+	if (!graph.IsReady() || !graph.m_uNodeCount || graph.m_offsets.size() != graph.m_uNodeCount + 1)
+		return false;
+	if (m_doorAccess.size() != graph.m_uDoorRegistryCount)
+		return false;
+
+	uint32_t src = kNavV2NoNode;
+	Vector a{};
+	if (!graph.SnapToRoutingSurface(vStart, src, a))
+		return false;
+
+	struct Target_t { size_t m_uIndex; uint32_t m_uNode; Vector m_vPos; };
+	std::vector<Target_t> vTargets;
+	vTargets.reserve(vGoals.size());
+	const int iStartPad = NavV2AttachedPadOwner(graph.m_pAttachedRuntime.get(), src);
+	for (size_t gi = 0; gi < vGoals.size(); ++gi)
+	{
+		uint32_t dst = kNavV2NoNode;
+		Vector b{};
+		if (!graph.SnapToRoutingSurface(vGoals[gi], dst, b, 72.f, UINT32_MAX, iStartPad, true)
+			&& !graph.SnapToRoutingSurface(vGoals[gi], dst, b, 256.f, UINT32_MAX, iStartPad, true))
+			continue;
+		const bool bStartPad = iStartPad >= 0;
+		const bool bDstPad = NavV2AttachedPadOwner(graph.m_pAttachedRuntime.get(), dst) >= 0;
+		const bool bPotential = (!bStartPad && !bDstPad && src < graph.m_vNodeComp.size() && dst < graph.m_vNodeComp.size()
+				&& graph.m_vNodeComp[src] == graph.m_vNodeComp[dst])
+			|| src == dst || NavV2OverlayReachable(graph.m_pAttachedRuntime.get(), graph.m_vNodeComp, src, dst);
+		if (!bPotential)
+			continue;
+		vTargets.push_back({ gi, dst, b });
+	}
+	if (vTargets.empty())
+		return false;
+
+	auto fHeuristic = [&](const Vector& p) -> float
+	{
+		float flBest = std::numeric_limits<float>::infinity();
+		for (const auto& t : vTargets)
+			flBest = std::min(flBest, (p - t.m_vPos).Length());
+		return flBest;
+	};
+
+	auto& tScratch = NavV2PathScratch();
+	const uint32_t uNodes = graph.m_uNodeCount;
+	if (tScratch.m_vStamp.size() < uNodes)
+	{
+		const size_t uOld = tScratch.m_vStamp.size();
+		tScratch.m_vCost.resize(uNodes);
+		tScratch.m_vStamp.resize(uNodes);
+		std::fill(tScratch.m_vStamp.begin() + ptrdiff_t(uOld), tScratch.m_vStamp.end(), 0u);
+	}
+	if (++tScratch.m_uGeneration == 0)
+	{
+		std::fill(tScratch.m_vStamp.begin(), tScratch.m_vStamp.end(), 0u);
+		tScratch.m_uGeneration = 1;
+	}
+	const uint32_t uGen = tScratch.m_uGeneration;
+	static thread_local std::vector<Vector> vNodePos;
+	if (vNodePos.size() < uNodes)
+		vNodePos.resize(uNodes);
+	auto& vHeap = tScratch.m_vHeap;
+	vHeap.clear();
+	auto fCmp = [](const NavV2PathHeapEntry_t& x, const NavV2PathHeapEntry_t& y) { return x.m_flF > y.m_flF; };
+	auto tri = [&](uint32_t n) -> const NavV2Tri_t& { return graph.m_vTiles[graph.m_vNodeTile[n]].m_vTris[graph.m_vNodeTri[n]]; };
+	const bool bHasHazards = !m_vStaticHazards.empty() || !m_vDynamicHazards.empty();
+
+	// Intrusive per-node target lists so multiple goals on one triangle are all
+	// evaluated using their exact final leg (portal exit -> snapped goal point).
+	std::vector<size_t> vGoalHead(uNodes, SIZE_MAX);
+	std::vector<size_t> vGoalNext(vTargets.size(), SIZE_MAX);
+	for (size_t ti = 0; ti < vTargets.size(); ++ti)
+	{
+		const uint32_t n = vTargets[ti].m_uNode;
+		if (n < uNodes)
+		{
+			vGoalNext[ti] = vGoalHead[n];
+			vGoalHead[n] = ti;
+		}
+	}
+
+	size_t uFoundGoal = SIZE_MAX;
+	float flFoundCost = std::numeric_limits<float>::infinity();
+	tScratch.m_vStamp[src] = uGen;
+	tScratch.m_vCost[src] = 0.f;
+	vNodePos[src] = a;
+	vHeap.push_back({ fHeuristic(a), 0.f, src });
+	std::push_heap(vHeap.begin(), vHeap.end(), fCmp);
+
+	while (!vHeap.empty())
+	{
+		std::pop_heap(vHeap.begin(), vHeap.end(), fCmp);
+		const NavV2PathHeapEntry_t cur = vHeap.back();
+		vHeap.pop_back();
+		if (cur.m_flF >= flFoundCost)
+			break;
+		const uint32_t n = cur.m_uId;
+		if (tScratch.m_vStamp[n] != uGen || cur.m_flG != tScratch.m_vCost[n])
+			continue;
+		const Vector p = vNodePos[n];
+		const float flSrcScale = tri(n).m_iArea == kNavV2AreaCrouch ? 1.5f : 1.f;
+		for (size_t ti = vGoalHead[n]; ti != SIZE_MAX; ti = vGoalNext[ti])
+		{
+			const float flCand = cur.m_flG + (p - vTargets[ti].m_vPos).Length() * flSrcScale;
+			if (flCand < flFoundCost)
+			{
+				flFoundCost = flCand;
+				uFoundGoal = vTargets[ti].m_uIndex;
+			}
+		}
+		if (cur.m_flF >= flFoundCost)
+			break;
+		NavV2ForEachOutgoingArc(n, uNodes, graph.m_offsets, graph.m_arcs, graph.m_pAttachedRuntime.get(),
+			[&](uint32_t, const Arc& arc) -> bool
+			{
+				if (arc.to >= uNodes || !graph.m_vNodeKeep[arc.to])
+					return true;
+				if (!graph.DoorArcAllowed(arc, m_doorAccess))
+					return true;
+				const Vector enter = arc.action ? arc.left : (arc.left + arc.right) * 0.5f;
+				const Vector exit = arc.action ? arc.right : enter;
+				const float penalty = arc.action == kNavV2LinkDuckJump ? 60.f
+					: arc.action == kNavV2LinkJump ? 48.f
+					: (arc.action == kNavV2LinkDrop ? 16.f : 0.f);
+				const float flStep = arc.action ? (exit - enter).Length() : 0.f;
+				const float ngBase = cur.m_flG + (p - enter).Length() * flSrcScale + flStep + penalty;
+				if (tScratch.m_vStamp[arc.to] == uGen && ngBase >= tScratch.m_vCost[arc.to])
+					return true;
+				float ng = ngBase;
+				if (bHasHazards)
+				{
+					const auto& tDest = tri(arc.to);
+					const Vector vDestCenter = (tDest.m_vA + tDest.m_vB + tDest.m_vC) / 3.f;
+					const float flHazard = NavV2HazardCost(m_vStaticHazards, m_vDynamicHazards, m_iLocalTeam, vDestCenter);
+					if (!std::isfinite(flHazard))
+						return true;
+					ng = ngBase + std::min(flHazard * 0.25f, 2000.f);
+					if (tScratch.m_vStamp[arc.to] == uGen && ng >= tScratch.m_vCost[arc.to])
+						return true;
+				}
+				tScratch.m_vStamp[arc.to] = uGen;
+				tScratch.m_vCost[arc.to] = ng;
+				vNodePos[arc.to] = exit;
+				vHeap.push_back({ ng + fHeuristic(exit), ng, arc.to });
+				std::push_heap(vHeap.begin(), vHeap.end(), fCmp);
+				return true;
+			});
+	}
+	if (uFoundGoal == SIZE_MAX)
+		return false;
+	uOutGoalIndex = uFoundGoal;
+	flOutCost = flFoundCost;
+	return FindPath(vStart, vGoals[uFoundGoal], vOutPath);
+}
+
 bool CNavEngineV2::FindPath(const Vector& start, const Vector& goal, std::vector<NavV2Waypoint_t>& path) const
 {
 	if (!DoorTopologyUsable())

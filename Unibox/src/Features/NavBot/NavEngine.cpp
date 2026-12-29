@@ -3353,9 +3353,30 @@ void CNavEngine::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 
 	if (v2 && !m_vCrumbs.empty() && s_v2RouteRevision != F::NavEngineV2.Revision() && pLocal->OnSolid())
 	{
-		ClearPathState(true);
-		m_bRepathRequested = true;
-		m_iNextRepathTick = 0;
+		// Only invalidate the active route when a door/cut/hard-hazard actually
+		// affects the remaining corridor; ignore unrelated map-wide revision bumps.
+		static thread_local std::vector<NavV2Waypoint_t> vRemaining;
+		vRemaining.clear();
+		vRemaining.reserve(m_vCrumbs.size());
+		for (const auto& c : m_vCrumbs)
+		{
+			NavV2Waypoint_t wp{};
+			wp.pos = c.m_vPos;
+			wp.landing = c.m_vLanding;
+			wp.action = uint8_t(c.m_iLinkType);
+			wp.crouch = c.m_bRequiresCrouch;
+			wp.m_uPosHandle = c.m_uPosHandle;
+			wp.m_uLandingHandle = c.m_uLandingHandle;
+			vRemaining.push_back(wp);
+		}
+		if (F::NavEngineV2.ValidateCorridor(pLocal->GetAbsOrigin(), vRemaining))
+			s_v2RouteRevision = F::NavEngineV2.Revision();
+		else
+		{
+			ClearPathState(true);
+			m_bRepathRequested = true;
+			m_iNextRepathTick = 0;
+		}
 	}
 	if (v2 && !RefreshV2MovingCrumbs(pLocal))
 		return;

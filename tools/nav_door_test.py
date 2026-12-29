@@ -202,7 +202,14 @@ std::vector<ParentedVisual> g_vParentedDoorVisuals;
     source += excerpt(HEADER, '\tstatic constexpr uint64_t kDoorLifecycleWake', '\tCNavEngineV2();')
     source += excerpt(HEADER, "\tstruct NavV2HazardBox_t", "\tvoid ParseHazards(")
     source += excerpt(HEADER, "\tbool TriggerTeamMatches(", "\tvoid RefreshDynamicHazards();")
-    source += excerpt(HEADER, "\tbool FindPathImpl(", "\tstd::shared_ptr<CNavEngineV2> m_cutGraph;")
+    source += excerpt(HEADER, "\tbool ComputeCostFieldImpl(", "\tstd::shared_ptr<CNavEngineV2> m_cutGraph;")
+    source += r'''
+ bool ComputeCostField(const Vector& vStart, std::vector<float>& vOutCosts, uint32_t& uOutRevision, float flMaxCost = FLT_MAX) const;
+ bool SampleCostField(const std::vector<float>& vCosts, const Vector& vGoal, uint32_t uRevision, float& flOutCost) const;
+ bool FindNearestPath(const Vector& vStart, std::span<const Vector> vGoals, size_t& uOutGoalIndex,
+     std::vector<NavV2Waypoint_t>& vOutPath, float& flOutCost) const;
+ bool ValidateCorridor(const Vector& vStart, std::span<const NavV2Waypoint_t> vWaypoints) const;
+'''
     source += '};\n'
     source += excerpt(CUTS, 'bool CNavEngineV2::ApplyDoorCutPolicy(', 'std::unique_ptr<CNavEngineV2> CNavEngineV2::CutGraph(')
     source += excerpt(ENGINE, 'namespace\n{\n\t// Process-lifetime storage: lifecycle', 'void CNavEngineV2::NotifyEntityChanged(')

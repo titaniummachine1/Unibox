@@ -456,6 +456,10 @@ private:
 	void RefreshDynamicHazards();
 	bool RefreshDynamicCutEntity(int iIndex, int iTeam, bool& bFloorsChanged);
 	bool RefreshDynamicMeshTopEntity(int iIndex, bool& bMeshTopsChanged);
+	bool ComputeCostFieldImpl(const Vector& vStart, std::vector<float>& vOutCosts,
+		const std::vector<NavV2HazardBox_t>& vStatic, const std::vector<NavV2HazardBox_t>& vDynamic,
+		int iLocalTeam, const std::vector<DoorAccess_t>& access, float flMaxCost = FLT_MAX,
+		const std::atomic<bool>* pCancel = nullptr) const;
 	bool FindPathImpl(const Vector& start, const Vector& goal, std::vector<NavV2Waypoint_t>& path,
 		const std::vector<NavV2HazardBox_t>& vStatic, const std::vector<NavV2HazardBox_t>& vDynamic, int iLocalTeam,
 		const std::vector<DoorAccess_t>& access, const std::atomic<bool>* pCancel = nullptr) const;
@@ -649,6 +653,24 @@ public:
 		int iPriority, bool bRepathOnFail, bool bIgnoreTraces);
 	bool PollPath(V2PathResult_t& outResult);
 	void CancelPathQueries();
+	struct V2ReachResult_t
+	{
+		uint32_t m_uRequestId = 0;
+		uint32_t m_uRevision = 0;
+		Vector m_vStart = {};
+		std::vector<uint8_t> m_vReachable;
+		bool m_bOk = false;
+	};
+	bool ComputeCostField(const Vector& vStart, std::vector<float>& vOutCosts, uint32_t& uOutRevision, float flMaxCost = FLT_MAX) const;
+	bool SampleCostField(const std::vector<float>& vCosts, const Vector& vGoal, uint32_t uRevision, float& flOutCost) const;
+	// Admissible multi-target A*: heuristic is min distance across all snapped
+	// goals, including the final leg inside the goal triangle, returning the
+	// exact closest reachable goal and its path.
+	bool FindNearestPath(const Vector& vStart, std::span<const Vector> vGoals, size_t& uOutGoalIndex,
+		std::vector<NavV2Waypoint_t>& vOutPath, float& flOutCost) const;
+	bool SubmitReachability(const Vector& vStart, const std::vector<Vector>& vGoals, uint32_t uRequestId = 0);
+	bool PollReachability(V2ReachResult_t& outResult);
+	bool ValidateCorridor(const Vector& vStart, std::span<const NavV2Waypoint_t> vWaypoints) const;
 	bool FindPath(const Vector& start, const Vector& goal, std::vector<NavV2Waypoint_t>& path) const;
 	bool CrossesDoor(const Vector& a, const Vector& b) const;
 	bool ResolveAttachedPoint(uint32_t uHandle, const Vector& vLocal, Vector& vWorld) const;
