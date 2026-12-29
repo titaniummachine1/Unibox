@@ -554,8 +554,30 @@ bool CNavEngine::NavTo(const Vector& vDestination, PriorityListEnum::PriorityLis
 
 	if (Vars::Misc::Movement::NavEngineV2::Enabled.Value)
 	{
-		std::vector<NavV2Waypoint_t> route;
 		const Vector vStart = pLocal->GetAbsOrigin();
+		if (!F::NavEngineV2.HasActiveAttachedPads())
+		{
+			const bool bHadActive = !m_vCrumbs.empty();
+			const uint64_t uRequestId = (++m_uNextRequestId == 0) ? ++m_uNextRequestId : m_uNextRequestId;
+			if (!F::NavEngineV2.SubmitPath(uRequestId, m_uWorldGeneration, vStart, vDestination,
+				static_cast<int>(ePriority), bShouldRepath, bIgnoreTraces))
+				return Fail("V2 path worker unavailable");
+			m_bHadActivePathBeforePending = bHadActive;
+			m_ePriorityBeforePending = m_eCurrentPriority;
+			m_bRepathBeforePending = m_bRepathOnFail;
+			m_bIgnoreTracesBeforePending = m_bIgnoreTraces;
+			m_vDestinationBeforePending = m_vLastDestination;
+			s_tDestinationTicks.m_iBeforePendingTick = s_tDestinationTicks.m_iLastUpdateTick;
+			m_uPendingRequestId = uRequestId;
+			m_ePendingPriority = ePriority;
+			m_vPendingDestination = vDestination;
+			m_bPendingRepathOnFail = bShouldRepath;
+			m_bPendingIgnoreTraces = bIgnoreTraces;
+			s_tDestinationTicks.m_iPendingTick = iNowTick;
+			m_sLastFailureReason.clear();
+			return true;
+		}
+		std::vector<NavV2Waypoint_t> route;
 		if (!F::NavEngineV2.FindPath(vStart, vDestination, route) || route.empty())
 			return Fail("No reachable V2 corridor");
 		std::deque<Crumb_t> crumbs;
@@ -810,6 +832,132 @@ bool CNavEngine::StoreValidatedCrumbs(const std::vector<CachedPathCrumb_t>& vCru
 
 void CNavEngine::PollPathWorker(CTFPlayer* pLocal)
 {
+	if (Vars::Misc::Movement::NavEngineV2::Enabled.Value)
+	{
+		CNavEngineV2::V2PathResult_t tRes;
+		while (F::NavEngineV2.PollPath(tRes))
+		{
+			if (tRes.m_uWorldGeneration != m_uWorldGeneration) continue;
+			if (tRes.m_uRequestId != m_uPendingRequestId) continue;
+			m_uPendingRequestId = 0;
+			m_ePendingPriority = PriorityListEnum::None;
+
+			auto RestoreV2Pending = [&]()
+			{
+				if (!m_bHadActivePathBeforePending)
+				{
+					m_eCurrentPriority = PriorityListEnum::None;
+					m_bRepathOnFail = false;
+					m_bIgnoreTraces = false;
+					return;
+				}
+				m_eCurrentPriority = m_ePriorityBeforePending;
+				m_bRepathOnFail = m_bRepathBeforePending;
+				m_bIgnoreTraces = m_bIgnoreTracesBeforePending;
+				m_vLastDestination = m_vDestinationBeforePending;
+				s_tDestinationTicks.m_iLastUpdateTick = s_tDestinationTicks.m_iBeforePendingTick;
+			};
+
+			if (tRes.m_bCancelled)
+			{
+				m_sLastFailureReason = "Path cancelled";
+				RestoreV2Pending();
+				m_bHadActivePathBeforePending = false;
+				continue;
+			}
+			if (tRes.m_uRevision != F::NavEngineV2.Revision())
+			{
+				RestoreV2Pending();
+				m_bHadActivePathBeforePending = false;
+				m_vLastDestination = tRes.m_vDestination;
+				m_eCurrentPriority = static_cast<PriorityListEnum::PriorityListEnum>(tRes.m_iPriority);
+				m_bRepathOnFail = tRes.m_bRepathOnFail;
+				m_bIgnoreTraces = tRes.m_bIgnoreTraces;
+				m_bRepathRequested = true;
+				m_iNextRepathTick = 0;
+				continue;
+			}
+			if (!tRes.m_bOk || tRes.m_vPath.empty())
+			{
+				m_sLastFailureReason = "No reachable V2 corridor";
+				m_iNoSolutionCount = m_vFailedDestination.DistToSqr(tRes.m_vDestination) <= 160.f * 160.f ? m_iNoSolutionCount + 1 : 1;
+				const float flCooldown = std::min(0.25f * static_cast<float>(1 << std::min(m_iNoSolutionCount - 1, 5)), 5.f);
+				m_iFailedDestinationTick = TICKCOUNT_TIMESTAMP(flCooldown);
+				m_vFailedDestination = tRes.m_vDestination;
+				RestoreV2Pending();
+				if (!m_bHadActivePathBeforePending)
+					ClearPathState();
+				m_bHadActivePathBeforePending = false;
+				continue;
+			}
+			std::deque<Crumb_t> crumbs;
+			uint32_t uAnchoredWaypoints = 0;
+			for (const auto& point : tRes.m_vPath)
+			{
+				Crumb_t c;
+				c.m_vPos = point.pos;
+				c.m_uPosHandle = point.m_uPosHandle;
+				c.m_vPosLocal = point.m_vPosLocal;
+				c.m_uLandingHandle = point.m_uLandingHandle;
+				c.m_vLandingLocal = point.m_vLandingLocal;
+				if (c.m_uPosHandle || c.m_uLandingHandle)
+					++uAnchoredWaypoints;
+				c.m_pNavArea = c.m_uPosHandle ? nullptr : FindClosestNavArea(point.pos, false);
+				c.m_iLinkType = point.action;
+				c.m_bRequiresJump = point.action == kNavV2LinkJump || point.action == kNavV2LinkDuckJump;
+				c.m_bRequiresDrop = point.action == kNavV2LinkDrop;
+				c.m_bRequiresCrouch = point.crouch && !c.m_bRequiresJump;
+				if (point.action)
+				{
+					c.m_vLanding = point.landing;
+					c.m_pTargetArea = c.m_uLandingHandle ? nullptr : FindClosestNavArea(point.landing, false);
+					RefreshCrumbTransition(c, pLocal);
+				}
+				crumbs.push_back(c);
+			}
+			const auto ePriority = static_cast<PriorityListEnum::PriorityListEnum>(tRes.m_iPriority);
+			const bool bKeepProgress = !m_vCrumbs.empty() && ePriority == m_eCurrentPriority;
+			const int iSavedDoorWaitStart = m_iDoorWaitStartTick;
+			const int iSavedDoorWaitEnt = m_iDoorWaitEntIndex;
+			const Vector vSavedDoorOrigin = m_vDoorWaitLastOrigin;
+			const Vector vSavedDoorAngles = m_vDoorWaitLastAngles;
+			const Vector vSavedStuckPos = m_vLastStuckSamplePos;
+			const float flSavedLastDist = m_flLastDistToCrumb;
+			CNavArea* pSavedProgressArea = m_pLastProgressArea;
+			const int iSavedStuckJumps = m_iStuckJumps;
+			const Timer tSavedStuckTimer = m_tStuckSampleTimer;
+			const Timer tSavedProgressTimer = m_tLastProgressTimer;
+			ClearPathState();
+			if (bKeepProgress)
+			{
+				m_iDoorWaitStartTick = iSavedDoorWaitStart;
+				m_iDoorWaitEntIndex = iSavedDoorWaitEnt;
+				m_vDoorWaitLastOrigin = vSavedDoorOrigin;
+				m_vDoorWaitLastAngles = vSavedDoorAngles;
+				m_vLastStuckSamplePos = vSavedStuckPos;
+				m_flLastDistToCrumb = flSavedLastDist;
+				m_pLastProgressArea = pSavedProgressArea;
+				m_iStuckJumps = iSavedStuckJumps;
+				m_tStuckSampleTimer = tSavedStuckTimer;
+				m_tLastProgressTimer = tSavedProgressTimer;
+			}
+			m_vCrumbs.swap(crumbs);
+			m_uDestinationAnchorHandle = m_vCrumbs.back().m_uPosHandle;
+			m_vDestinationAnchorLocal = m_vCrumbs.back().m_vPosLocal;
+			m_uAnchoredWaypointCount = uAnchoredWaypoints;
+			m_tLastCrumb.m_vPos = m_vLastFollowOrigin = pLocal ? pLocal->GetAbsOrigin() : tRes.m_vStart;
+			s_v2RouteRevision = tRes.m_uRevision;
+			m_bRepathRequested = false;
+			m_bRepathOnFail = tRes.m_bRepathOnFail;
+			m_bIgnoreTraces = tRes.m_bIgnoreTraces;
+			m_vLastDestination = m_uDestinationAnchorHandle ? m_vCrumbs.back().m_vPos : tRes.m_vDestination;
+			s_tDestinationTicks.m_iLastUpdateTick = s_tDestinationTicks.m_iPendingTick ? s_tDestinationTicks.m_iPendingTick : NavRuntime::CurrentTick();
+			m_eCurrentPriority = ePriority;
+			m_bHadActivePathBeforePending = false;
+			m_sLastFailureReason.clear();
+		}
+		return;
+	}
 	if (!m_pPathWorker) return;
 
 	auto RestorePendingState = [&]()
@@ -1644,6 +1792,7 @@ void CNavEngine::Reset(bool bForced)
 
 	m_uWorldGeneration++;
 	if (m_pPathWorker) m_pPathWorker->CancelAll();
+	F::NavEngineV2.CancelPathQueries();
 	NavPolicy::Reset();
 
 	if (m_pMap) m_pMap->Reset();
@@ -2389,6 +2538,7 @@ void CNavEngine::AbandonPath(const char* sReason, bool bStuck)
 	ClearPathState(!bGiveUp && (bStuck || m_bRepathOnFail));
 	m_uPendingRequestId = 0;
 	if (m_pPathWorker) m_pPathWorker->CancelAll();
+	F::NavEngineV2.CancelPathQueries();
 	if (bGiveUp)
 	{
 		m_sLastFailureReason = "Repeated stuck failures";
@@ -2830,6 +2980,7 @@ void CNavEngine::CancelPath()
 	ClearFailedDestination();
 	m_bStartAreaCacheValid = false;
 	if (m_pPathWorker) m_pPathWorker->CancelAll();
+	F::NavEngineV2.CancelPathQueries();
 }
 
 void CNavEngine::UpdateRespawnRooms()
@@ -3186,7 +3337,7 @@ void CNavEngine::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 	if (!m_bUpdatedRespawnRooms) UpdateRespawnRooms();
 
 	UpdateBlockedDoors();
-	if (!v2) PollPathWorker(pLocal);
+	PollPathWorker(pLocal);
 
 	if (!pLocal->IsAlive() || F::FollowBot.m_bActive)
 	{

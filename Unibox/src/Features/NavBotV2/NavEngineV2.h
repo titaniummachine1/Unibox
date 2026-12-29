@@ -427,7 +427,6 @@ private:
 	std::array<uint8_t, 4096> m_aScriptPending{};
 	bool m_bCutsDirty = true;
 	std::vector<NavV2Floor_t> m_floors;
-	int m_iCutScanSerial = 0;
 	int m_iTrackedTeam = -1;
 	struct NavV2HazardBox_t
 	{
@@ -459,10 +458,15 @@ private:
 	bool RefreshDynamicMeshTopEntity(int iIndex, bool& bMeshTopsChanged);
 	bool FindPathImpl(const Vector& start, const Vector& goal, std::vector<NavV2Waypoint_t>& path,
 		const std::vector<NavV2HazardBox_t>& vStatic, const std::vector<NavV2HazardBox_t>& vDynamic, int iLocalTeam,
-		const std::vector<DoorAccess_t>& access) const;
+		const std::vector<DoorAccess_t>& access, const std::atomic<bool>* pCancel = nullptr) const;
 	bool SnapToRoutingSurface(const Vector& p, uint32_t& node, Vector& point, float flDrop = 72.f,
 		uint32_t uOnlyComp = UINT32_MAX, int iAllowPad = -1, bool bDestination = false) const;
-	std::unique_ptr<CNavEngineV2> m_cutGraph;
+	std::shared_ptr<CNavEngineV2> m_cutGraph;
+	struct V2PathWorker_t;
+	std::unique_ptr<V2PathWorker_t> m_pPathWorker;
+	bool m_bReleaseBaseDeferred = false;
+	bool IsPathWorkerBusyOnBase() const;
+	void StopPathWorker();
 	std::future<std::unique_ptr<CNavEngineV2>> m_cutWorker;
 	std::unique_ptr<NavV2AttachedRoot_t> m_pAttachedRoot;
 	std::unique_ptr<NavV2AttachedRuntime_t> m_pAttachedRuntime;
@@ -626,6 +630,25 @@ public:
 	// entity's transform/collision/network state changes. Fast rejects
 	// non-watched entities without touching wake lists.
 	void NotifyEntityChanged(CBaseEntity* pEntity, bool bForce = false);
+	struct V2PathResult_t
+	{
+		uint64_t m_uRequestId = 0;
+		uint64_t m_uWorldGeneration = 0;
+		uint32_t m_uRevision = 0;
+		int m_iPriority = 0;
+		bool m_bRepathOnFail = false;
+		bool m_bIgnoreTraces = false;
+		bool m_bCancelled = false;
+		bool m_bOk = false;
+		Vector m_vStart = {};
+		Vector m_vDestination = {};
+		std::vector<NavV2Waypoint_t> m_vPath;
+	};
+	bool HasActiveAttachedPads() const;
+	bool SubmitPath(uint64_t uRequestId, uint64_t uWorldGeneration, const Vector& vStart, const Vector& vGoal,
+		int iPriority, bool bRepathOnFail, bool bIgnoreTraces);
+	bool PollPath(V2PathResult_t& outResult);
+	void CancelPathQueries();
 	bool FindPath(const Vector& start, const Vector& goal, std::vector<NavV2Waypoint_t>& path) const;
 	bool CrossesDoor(const Vector& a, const Vector& b) const;
 	bool ResolveAttachedPoint(uint32_t uHandle, const Vector& vLocal, Vector& vWorld) const;

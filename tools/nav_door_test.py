@@ -154,7 +154,9 @@ std::vector<ParentedVisual> g_vParentedDoorVisuals;
  void BuildEdgeData();
  void ReleaseBaseRouting();
  void EnsureBaseRouting();
- std::unique_ptr<CNavEngineV2> m_cutGraph;
+ std::shared_ptr<CNavEngineV2> m_cutGraph;
+ bool m_bReleaseBaseDeferred = false;
+ bool IsPathWorkerBusyOnBase() const { return false; }
  bool IsDirectNeighbor(uint32_t,uint32_t) const;
  enum class EPhase { Ready }; EPhase m_ePhase=EPhase::Ready;
  bool m_bSnapshotDirty=false;
@@ -200,7 +202,7 @@ std::vector<ParentedVisual> g_vParentedDoorVisuals;
     source += excerpt(HEADER, '\tstatic constexpr uint64_t kDoorLifecycleWake', '\tCNavEngineV2();')
     source += excerpt(HEADER, "\tstruct NavV2HazardBox_t", "\tvoid ParseHazards(")
     source += excerpt(HEADER, "\tbool TriggerTeamMatches(", "\tvoid RefreshDynamicHazards();")
-    source += excerpt(HEADER, "\tbool FindPathImpl(", "\tstd::unique_ptr<CNavEngineV2> m_cutGraph;")
+    source += excerpt(HEADER, "\tbool FindPathImpl(", "\tstd::shared_ptr<CNavEngineV2> m_cutGraph;")
     source += '};\n'
     source += excerpt(CUTS, 'bool CNavEngineV2::ApplyDoorCutPolicy(', 'std::unique_ptr<CNavEngineV2> CNavEngineV2::CutGraph(')
     source += excerpt(ENGINE, 'namespace\n{\n\t// Process-lifetime storage: lifecycle', 'void CNavEngineV2::NotifyEntityChanged(')

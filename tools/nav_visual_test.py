@@ -238,7 +238,7 @@ static void AssertGhostsEqual(const std::vector<NavV2RenderTri_t>& a, const std:
 }
 int main() {
     CNavEngineV2 g, cutA, cutB;
-    g.m_cutGraph.reset(&cutA);
+    g.m_cutGraph.reset(&cutA, [](CNavEngineV2*){});
     g.m_revision = 1;
     NavV2Tile_t tile;
     tile.m_iTx = 0; tile.m_iTy = 0; tile.m_uNodeBase = 0;
@@ -290,8 +290,7 @@ int main() {
     assert(cachedFloor.size() > cachedCut.size());
 
     // 4. Graph replacement invalidates cache even with identical revision and cuts.
-    (void)g.m_cutGraph.release();
-    g.m_cutGraph.reset(&cutB);
+    g.m_cutGraph.reset(&cutB, [](CNavEngineV2*){});
     g.m_vTiles[0].m_vTris[0] = {{0,0,4},{400,0,4},{0,400,4},kNavV2AreaStand};
     g.PublishVisualSnapshot(g);
     const auto cachedGraphSwap = ExtractGhosts(g);
@@ -319,7 +318,7 @@ int main() {
     g.ClearVisualEntries();
     assert(!c.m_bGhostCacheValid && c.m_vCachedGhosts.empty());
 
-    (void)g.m_cutGraph.release();
+    g.m_cutGraph.reset();
     std::cout << "PASS PublishVisualSnapshot ghost cache: exact geometry/boundary match vs fresh rebuild" << std::endl;
     return 0;
 }

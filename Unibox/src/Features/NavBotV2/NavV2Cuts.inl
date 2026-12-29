@@ -981,6 +981,8 @@ void CNavEngineV2::SetDoorBlocked(int index, bool blocked)
 
 void CNavEngineV2::UpdateCuts(CTFPlayer* local)
 {
+	if (m_bReleaseBaseDeferred && m_cutGraph)
+		ReleaseBaseRouting();
 	ConsumeDoorLifecycle();
 	const bool bTeamChanged = local && local->m_iTeamNum() != m_iLocalTeam;
 	if (local)
@@ -1046,6 +1048,24 @@ void CNavEngineV2::UpdateCuts(CTFPlayer* local)
 		def.m_iArea = kNavV2AreaStand;
 		def.m_vLocalTris[0] = { x0, y0, vMaxs.z }; def.m_vLocalTris[1] = { x1, y0, vMaxs.z }; def.m_vLocalTris[2] = { x1, y1, vMaxs.z };
 		def.m_vLocalTris[3] = { x0, y0, vMaxs.z }; def.m_vLocalTris[4] = { x1, y1, vMaxs.z }; def.m_vLocalTris[5] = { x0, y1, vMaxs.z };
+		std::memcpy(outXt.m, &mat, sizeof(mat));
+		return true;
+	};
+	auto fReadAttachedTransform = [&](CBaseEntity* ent, int iIndex,
+		uint32_t uExpectedHandle, NavV2Transform_t& outXt) -> bool
+	{
+		if (!ent || iIndex <= 0 || ent->GetClassID() != ETFClassID::CFuncTrackTrain || ent->IsDormant())
+			return false;
+		if (uint32_t(ent->GetRefEHandle().ToInt()) != uExpectedHandle)
+			return false;
+		ICollideable* pCol = ent->GetCollideable();
+		if (!pCol || !pCol->IsSolid() || (pCol->GetSolidFlags() & FSOLID_TRIGGER))
+			return false;
+		const matrix3x4& mat = pCol->CollisionToWorldTransform();
+		for (int r = 0; r < 3; ++r)
+			for (int cc = 0; cc < 4; ++cc)
+				if (!std::isfinite(mat[r][cc]))
+					return false;
 		std::memcpy(outXt.m, &mat, sizeof(mat));
 		return true;
 	};
@@ -1174,9 +1194,8 @@ void CNavEngineV2::UpdateCuts(CTFPlayer* local)
 				continue;
 			++tAttachedState.m_uReconcileReads;
 			CBaseEntity* ent = fAttachedEntityAt(iIndex);
-			NavV2AttachedPadDef_t cur{};
 			NavV2Transform_t xt{};
-			const bool bValid = fBuildAttachedDef(ent, iIndex, cur, xt) && cur.m_uHandle == def.m_uHandle;
+			const bool bValid = fReadAttachedTransform(ent, iIndex, def.m_uHandle, xt);
 			if (bValid)
 				fSetAttachedPose(di, true, xt);
 			else

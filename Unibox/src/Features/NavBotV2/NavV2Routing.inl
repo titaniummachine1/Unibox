@@ -247,6 +247,12 @@ void CNavEngineV2::ReleaseBaseRouting()
 {
 	if (!m_cutGraph)
 		return;
+	if (IsPathWorkerBusyOnBase())
+	{
+		m_bReleaseBaseDeferred = true;
+		return;
+	}
+	m_bReleaseBaseDeferred = false;
 	std::vector<Arc>().swap(m_arcs);
 	std::vector<uint32_t>().swap(m_offsets);
 	std::vector<NavV2Edge_t>().swap(m_vEdges);
@@ -382,7 +388,7 @@ bool CNavEngineV2::SnapToRoutingSurface(const Vector& p, uint32_t& node, Vector&
 
 bool CNavEngineV2::FindPathImpl(const Vector& start, const Vector& goal, std::vector<NavV2Waypoint_t>& path,
 	const std::vector<NavV2HazardBox_t>& vStaticHazards, const std::vector<NavV2HazardBox_t>& vDynamicHazards, int iLocalTeam,
-	const std::vector<DoorAccess_t>& access) const
+	const std::vector<DoorAccess_t>& access, const std::atomic<bool>* pCancel) const
 {
 	path.clear();
 	if (access.size() != m_uDoorRegistryCount) return false;
@@ -475,8 +481,11 @@ bool CNavEngineV2::FindPathImpl(const Vector& start, const Vector& goal, std::ve
 	fPush((a-b).Length(), 0.f, root);
 	const bool bHasHazards = !vStaticHazards.empty() || !vDynamicHazards.empty();
 	uint32_t last = kNavV2NoNode;
+	uint32_t uPops = 0;
 	while (!vHeap.empty())
 	{
+		if (pCancel && (uPops++ & 63u) == 0 && pCancel->load(std::memory_order_relaxed))
+			return false;
 		std::pop_heap(vHeap.begin(), vHeap.end(), fHeapCmp);
 		const NavV2PathHeapEntry_t tEntry = vHeap.back();
 		vHeap.pop_back();
