@@ -534,9 +534,8 @@ bool CNavEngine::NavTo(const Vector& vDestination, PriorityListEnum::PriorityLis
 	}
 
 	const float flDestinationReuseRadius = GetDestinationReuseRadius(iNowTick, s_tDestinationTicks.m_iLastUpdateTick);
-	const bool bCanReuse = !bForceRepath
+	const bool bMatchesActiveDest = !bForceRepath
 		&& IsPathing()
-		&& (!Vars::Misc::Movement::NavEngineV2::Enabled.Value || s_v2RouteRevision == F::NavEngineV2.Revision())
 		&& !m_bRepathRequested
 		&& !m_bBypassFailedDestination
 		&& m_uPendingRequestId == 0
@@ -545,6 +544,31 @@ bool CNavEngine::NavTo(const Vector& vDestination, PriorityListEnum::PriorityLis
 		&& (bV2Reuse
 			? m_vLastDestination.DistToSqr(vDestination) <= flDestinationReuseRadius * flDestinationReuseRadius
 			: m_vLastDestination.DistTo(vDestination) <= flRepathRadius);
+	bool bV2CorridorCurrent = !Vars::Misc::Movement::NavEngineV2::Enabled.Value
+		|| s_v2RouteRevision == F::NavEngineV2.Revision();
+	if (bMatchesActiveDest && !bV2CorridorCurrent && pLocal->OnSolid())
+	{
+		static thread_local std::vector<NavV2Waypoint_t> vRemaining;
+		vRemaining.clear();
+		vRemaining.reserve(m_vCrumbs.size());
+		for (const auto& c : m_vCrumbs)
+		{
+			NavV2Waypoint_t wp{};
+			wp.pos = c.m_vPos;
+			wp.landing = c.m_vLanding;
+			wp.action = uint8_t(c.m_iLinkType);
+			wp.crouch = c.m_bRequiresCrouch;
+			wp.m_uPosHandle = c.m_uPosHandle;
+			wp.m_uLandingHandle = c.m_uLandingHandle;
+			vRemaining.push_back(wp);
+		}
+		if (F::NavEngineV2.ValidateCorridor(pLocal->GetAbsOrigin(), vRemaining))
+		{
+			s_v2RouteRevision = F::NavEngineV2.Revision();
+			bV2CorridorCurrent = true;
+		}
+	}
+	const bool bCanReuse = bMatchesActiveDest && bV2CorridorCurrent;
 	if (bCanReuse)
 	{
 		m_bRepathOnFail = bShouldRepath;

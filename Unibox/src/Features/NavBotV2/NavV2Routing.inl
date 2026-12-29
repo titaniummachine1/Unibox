@@ -648,17 +648,33 @@ bool CNavEngineV2::FindNearestPath(const Vector& vStart, std::span<const Vector>
 	const bool bUseNodeHazards = pNodeHazards && pNodeHazards->size() == uNodes;
 	const bool bHasHazards = bUseNodeHazards;
 
-	// Intrusive per-node target lists so multiple goals on one triangle are all
-	// evaluated using their exact final leg (portal exit -> snapped goal point).
-	std::vector<size_t> vGoalHead(uNodes, SIZE_MAX);
-	std::vector<size_t> vGoalNext(vTargets.size(), SIZE_MAX);
+	// Generation-stamped intrusive per-node target lists (zero per-call allocs)
+	// so multiple goals on one triangle are evaluated using their exact final leg.
+	static thread_local std::vector<size_t> vGoalHead;
+	static thread_local std::vector<uint32_t> vGoalStamp;
+	static thread_local std::vector<size_t> vGoalNext;
+	static thread_local uint32_t uGoalGen = 0;
+	if (vGoalStamp.size() < uNodes)
+	{
+		const size_t uOld = vGoalStamp.size();
+		vGoalHead.resize(uNodes, SIZE_MAX);
+		vGoalStamp.resize(uNodes, 0u);
+		std::fill(vGoalStamp.begin() + ptrdiff_t(uOld), vGoalStamp.end(), 0u);
+	}
+	if (++uGoalGen == 0)
+	{
+		std::fill(vGoalStamp.begin(), vGoalStamp.end(), 0u);
+		uGoalGen = 1;
+	}
+	vGoalNext.resize(vTargets.size());
 	for (size_t ti = 0; ti < vTargets.size(); ++ti)
 	{
 		const uint32_t n = vTargets[ti].m_uNode;
 		if (n < uNodes)
 		{
-			vGoalNext[ti] = vGoalHead[n];
+			vGoalNext[ti] = (vGoalStamp[n] == uGoalGen) ? vGoalHead[n] : SIZE_MAX;
 			vGoalHead[n] = ti;
+			vGoalStamp[n] = uGoalGen;
 		}
 	}
 
@@ -682,7 +698,7 @@ bool CNavEngineV2::FindNearestPath(const Vector& vStart, std::span<const Vector>
 			continue;
 		const Vector p = vNodePos[n];
 		const float flSrcScale = tri(n).m_iArea == kNavV2AreaCrouch ? 1.5f : 1.f;
-		for (size_t ti = vGoalHead[n]; ti != SIZE_MAX; ti = vGoalNext[ti])
+		for (size_t ti = (vGoalStamp[n] == uGoalGen ? vGoalHead[n] : SIZE_MAX); ti != SIZE_MAX; ti = vGoalNext[ti])
 		{
 			const float flCand = cur.m_flG + (p - vTargets[ti].m_vPos).Length() * flSrcScale;
 			if (flCand < flFoundCost)
