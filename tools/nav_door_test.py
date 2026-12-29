@@ -1407,6 +1407,173 @@ int main() {
 '''
         fundamentals.ProductionExcerptTests.compile_and_run(source)
 
+    def test_incremental_watch_reconciliation(self):
+        engine = (ROOT / "Unibox/src/Features/NavBotV2/NavEngineV2.cpp").read_text()
+        cuts = (ROOT / "Unibox/src/Features/NavBotV2/NavV2Cuts.inl").read_text()
+        clear_one = fundamentals.excerpt(engine, "void NavV2ClearMailboxWatches(", "void NavV2ResetAttachedMailbox(")
+        clear_all = fundamentals.excerpt(engine, "void NavV2ClearEntityWatches()", "void NavV2PublishAttachedWatches(")
+        start = cuts.index("// Reconcile watched[] incrementally")
+        end = cuts.index("\n\t}\n\n\tif (bAttachedDefsChanged)", start)
+        block = cuts[start:end]
+        source = r'''#include <array>
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <iostream>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+
+struct Handle_t { uint32_t v = 0; uint32_t ToInt() const { return v; } };
+struct CBaseEntity {
+    int idx = 0;
+    uint32_t handle = 0;
+    CBaseEntity* parent = nullptr;
+    int entindex() const { return idx; }
+    Handle_t GetRefEHandle() const { return { handle }; }
+    CBaseEntity* GetMoveParent() const { return parent; }
+};
+struct TrackedCut_t { uint32_t m_uHandle = 0; };
+struct MeshCache_t { uint32_t m_uHandle = 0; };
+struct ScriptOb_t { int m_iEntIndex = 0; uint32_t m_uEntHandle = 0; };
+struct AttachedDef_t { int m_iEntIndex = 0; };
+struct AttachedState_t { std::vector<AttachedDef_t> m_vDefs; };
+struct NavV2EntityMailbox_t { std::array<std::atomic<uint32_t>, 4096> watched{}; };
+NavV2EntityMailbox_t g_attachedMailbox, g_dynamicMailbox, g_scriptMailbox;
+std::vector<int> g_vActiveDynWatches, g_vActiveScrWatches;
+std::unordered_map<int, MeshCache_t> g_mDynamicMeshTops;
+std::array<CBaseEntity*, 4096> g_ents{};
+CBaseEntity* fAttachedEntityAt(int i) { return (i > 0 && i < 4096) ? g_ents[size_t(i)] : nullptr; }
+
+''' + clear_one + clear_all + r'''
+
+struct Harness {
+    std::unordered_map<int, TrackedCut_t> m_trackedCutEnts;
+    std::array<uint8_t, 4096> m_aMeshTopActive{};
+    std::unordered_map<int, int> m_mScriptEntToObstacle;
+    std::vector<ScriptOb_t> m_vScriptObstacles;
+    AttachedState_t tAttachedState;
+    void Reconcile() {
+''' + block + r'''
+    }
+};
+
+int main() {
+    Harness h;
+    CBaseEntity parent{100, 1001, nullptr};
+    CBaseEntity childA{10, 101, &parent};
+    CBaseEntity childB{11, 102, &parent};
+    CBaseEntity cycA{20, 201, nullptr};
+    CBaseEntity cycB{21, 202, &cycA};
+    cycA.parent = &cycB;
+    g_ents[100] = &parent;
+    g_ents[10] = &childA;
+    g_ents[11] = &childB;
+    g_ents[20] = &cycA;
+    g_ents[21] = &cycB;
+
+    // 1. Initial populate: two children share parent, plus mesh top + script obstacle + cycle.
+    h.m_trackedCutEnts[10] = {101};
+    h.m_trackedCutEnts[11] = {102};
+    h.m_trackedCutEnts[20] = {201};
+    h.m_aMeshTopActive[30] = 1;
+    g_mDynamicMeshTops[30] = {301};
+    h.m_vScriptObstacles.push_back({40, 401});
+    h.m_mScriptEntToObstacle[40] = 0;
+    h.Reconcile();
+    assert(g_dynamicMailbox.watched[10].load() == 101);
+    assert(g_dynamicMailbox.watched[11].load() == 102);
+    assert(g_dynamicMailbox.watched[100].load() == 1001);
+    assert(g_dynamicMailbox.watched[20].load() == 201);
+    assert(g_dynamicMailbox.watched[21].load() == 202);
+    assert(g_dynamicMailbox.watched[30].load() == 301);
+    assert(g_scriptMailbox.watched[40].load() == 401);
+
+    // 2. Concurrent reader interleaved with reconciliation: synchronize startup and
+    // require observed reader progress during active writer iterations.
+    std::atomic<bool> readerReady{false};
+    std::atomic<bool> writerStarted{false};
+    std::atomic<bool> stop{false};
+    std::atomic<int> sawZero{0};
+    std::atomic<uint64_t> readerIters{0};
+    std::atomic<uint64_t> overlapIters{0};
+    std::thread reader([&] {
+        readerReady.store(true, std::memory_order_release);
+        while (!stop.load(std::memory_order_relaxed)) {
+            if (g_dynamicMailbox.watched[30].load(std::memory_order_acquire) != 301) sawZero.fetch_add(1);
+            if (g_dynamicMailbox.watched[100].load(std::memory_order_acquire) != 1001) sawZero.fetch_add(1);
+            if (g_scriptMailbox.watched[40].load(std::memory_order_acquire) != 401) sawZero.fetch_add(1);
+            readerIters.fetch_add(1, std::memory_order_relaxed);
+            if (writerStarted.load(std::memory_order_relaxed))
+                overlapIters.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+    while (!readerReady.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    writerStarted.store(true, std::memory_order_release);
+    int iter = 0;
+    while (iter < 500 || overlapIters.load(std::memory_order_relaxed) == 0) {
+        // Toggle childA/childB/cycle while keeping 30, 40, and at least one dependent of 100 active.
+        if (iter % 2 == 0) { h.m_trackedCutEnts.erase(10); } else { h.m_trackedCutEnts[10] = {101}; }
+        if (iter % 3 == 0) { h.m_trackedCutEnts.erase(20); } else { h.m_trackedCutEnts[20] = {201}; }
+        h.Reconcile();
+        ++iter;
+    }
+    stop.store(true, std::memory_order_relaxed);
+    reader.join();
+    assert(readerIters.load() > 0 && overlapIters.load() > 0);
+    assert(sawZero.load() == 0);
+
+    // 3. Remove childA only: shared parent remains watched.
+    h.m_trackedCutEnts.erase(10);
+    h.Reconcile();
+    assert(g_dynamicMailbox.watched[10].load() == 0);
+    assert(g_dynamicMailbox.watched[11].load() == 102);
+    assert(g_dynamicMailbox.watched[100].load() == 1001);
+
+    // 4. Same-index handle replacement updates directly to new handle (no clear needed).
+    h.m_trackedCutEnts[11] = {199};
+    h.Reconcile();
+    assert(g_dynamicMailbox.watched[11].load() == 199);
+
+    // 5. Remove last dependent of parent (childB) + cycle + mesh top + script obstacle: all clear.
+    h.m_trackedCutEnts.erase(11);
+    h.m_trackedCutEnts.erase(20);
+    h.m_aMeshTopActive[30] = 0;
+    h.m_mScriptEntToObstacle.clear();
+    h.Reconcile();
+    assert(g_dynamicMailbox.watched[100].load() == 0);
+    assert(g_dynamicMailbox.watched[11].load() == 0);
+    assert(g_dynamicMailbox.watched[20].load() == 0);
+    assert(g_dynamicMailbox.watched[21].load() == 0);
+    assert(g_dynamicMailbox.watched[30].load() == 0);
+    assert(g_scriptMailbox.watched[40].load() == 0);
+
+    // 6. Reset (production NavV2ClearEntityWatches) and repopulate cleanly.
+    h.m_trackedCutEnts[10] = {101};
+    h.m_vScriptObstacles[0] = {40, 405};
+    h.m_mScriptEntToObstacle[40] = 0;
+    h.Reconcile();
+    assert(g_dynamicMailbox.watched[10].load() == 101 && g_dynamicMailbox.watched[100].load() == 1001);
+    assert(g_scriptMailbox.watched[40].load() == 405);
+    NavV2ClearEntityWatches();
+    assert(g_dynamicMailbox.watched[10].load() == 0 && g_dynamicMailbox.watched[100].load() == 0);
+    assert(g_scriptMailbox.watched[40].load() == 0);
+    assert(g_vActiveDynWatches.empty() && g_vActiveScrWatches.empty());
+    h.Reconcile();
+    assert(g_dynamicMailbox.watched[10].load() == 101 && g_dynamicMailbox.watched[100].load() == 1001);
+    assert(g_scriptMailbox.watched[40].load() == 405);
+
+    std::cout << "PASS incremental watch reconciler: readerIters=" << readerIters.load()
+              << " overlapIters=" << overlapIters.load()
+              << " writerIters=" << iter
+              << " (zero-flash concurrent, shared ancestor, replace, clear, production reset/repopulate, cycle)"
+              << std::endl;
+    return 0;
+}
+'''
+        fundamentals.ProductionExcerptTests.compile_and_run(source)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

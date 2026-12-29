@@ -37,21 +37,30 @@ namespace
 		const auto& vAdj = pAttached->m_vOverlayAdj;
 		if (iFrom >= int(vAdj.size()) || iTo >= int(vAdj.size()))
 			return false;
-		std::vector<uint8_t> vSeen(vAdj.size(), 0);
-		std::vector<uint32_t> vQ;
+		static thread_local std::vector<uint32_t> vSeenStamp;
+		static thread_local uint32_t uSeenGen = 0;
+		static thread_local std::vector<uint32_t> vQ;
+		if (vSeenStamp.size() < vAdj.size())
+			vSeenStamp.resize(vAdj.size(), 0u);
+		if (++uSeenGen == 0)
+		{
+			std::fill(vSeenStamp.begin(), vSeenStamp.end(), 0u);
+			uSeenGen = 1;
+		}
+		vQ.clear();
 		vQ.reserve(vAdj.size());
 		vQ.push_back(uint32_t(iFrom));
-		vSeen[size_t(iFrom)] = 1;
+		vSeenStamp[size_t(iFrom)] = uSeenGen;
 		for (size_t qi = 0; qi < vQ.size(); ++qi)
 		{
 			const uint32_t u = vQ[qi];
 			for (uint32_t v : vAdj[size_t(u)])
 			{
-				if (v >= vSeen.size() || vSeen[v])
+				if (v >= vAdj.size() || vSeenStamp[v] == uSeenGen)
 					continue;
 				if (int(v) == iTo)
 					return true;
-				vSeen[v] = 1;
+				vSeenStamp[v] = uSeenGen;
 				vQ.push_back(v);
 			}
 		}
@@ -464,6 +473,7 @@ bool CNavEngineV2::FindPathImpl(const Vector& start, const Vector& goal, std::ve
 	};
 	fSet(root, 0.f, kNavV2NoNode);
 	fPush((a-b).Length(), 0.f, root);
+	const bool bHasHazards = !vStaticHazards.empty() || !vDynamicHazards.empty();
 	uint32_t last = kNavV2NoNode;
 	while (!vHeap.empty())
 	{
@@ -476,21 +486,28 @@ bool CNavEngineV2::FindPathImpl(const Vector& start, const Vector& goal, std::ve
 		const uint32_t n = id == root ? src : m_arcs[id].to;
 		if (n == dst) { last = id; break; }
 		const Vector p = id == root ? a : (m_arcs[id].action ? m_arcs[id].right : (m_arcs[id].left + m_arcs[id].right) * .5f);
+		const float flSrcScale = tri(n).m_iArea == kNavV2AreaCrouch ? 1.5f : 1.f;
 		auto fVisitArc = [&](uint32_t i)
 		{
 			const auto& arc = m_arcs[i];
 			if (!DoorArcAllowed(arc, access)) return;
-			const auto& tDest = tri(arc.to);
-			const Vector vDestCenter = (tDest.m_vA + tDest.m_vB + tDest.m_vC) / 3.f;
-			const float flHazard = NavV2HazardCost(vStaticHazards, vDynamicHazards, iLocalTeam, vDestCenter);
-			if (!std::isfinite(flHazard))
-				return;
 			const Vector enter = arc.action ? arc.left : (arc.left + arc.right) * 0.5f;
 			const Vector exit = arc.action ? arc.right : enter;
 			const float penalty = arc.action == kNavV2LinkDuckJump ? 60.f : arc.action == kNavV2LinkJump ? 48.f : (arc.action == kNavV2LinkDrop ? 16.f : 0.f);
-			const float ng = g + (p-enter).Length() * (tri(n).m_iArea == kNavV2AreaCrouch ? 1.5f : 1.f)
-				+ (exit-enter).Length() + penalty + std::min(flHazard * 0.25f, 2000.f);
-			if (fSeen(i) && ng >= tScratch.m_vCost[i]) return;
+			const float flStep = arc.action ? (exit - enter).Length() : 0.f;
+			const float ngBase = g + (p - enter).Length() * flSrcScale + flStep + penalty;
+			if (fSeen(i) && ngBase >= tScratch.m_vCost[i]) return;
+			float ng = ngBase;
+			if (bHasHazards)
+			{
+				const auto& tDest = tri(arc.to);
+				const Vector vDestCenter = (tDest.m_vA + tDest.m_vB + tDest.m_vC) / 3.f;
+				const float flHazard = NavV2HazardCost(vStaticHazards, vDynamicHazards, iLocalTeam, vDestCenter);
+				if (!std::isfinite(flHazard))
+					return;
+				ng = ngBase + std::min(flHazard * 0.25f, 2000.f);
+				if (fSeen(i) && ng >= tScratch.m_vCost[i]) return;
+			}
 			fSet(i, ng, id);
 			fPush(ng + (exit-b).Length(), ng, i);
 		};

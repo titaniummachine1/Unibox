@@ -18,7 +18,7 @@ namespace UniboxFastBuild
     {
         private static readonly HashSet<string> Exts = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
-            ".cpp", ".c", ".h", ".hpp", ".vcxproj", ".props", ".targets"
+            ".cpp", ".c", ".h", ".hpp", ".inl", ".vcxproj", ".props", ".targets"
         };
 
         private static string Hex(byte[] b)

@@ -398,6 +398,7 @@ CCore::UnloadResult_t CCore::Unload()
 #endif
 	U::BytePatches.Unload();
 	F::NavEngine.Shutdown();
+	F::NavEngineV2.Reset();
 	F::AutoParty.Shutdown();
 	F::Commands.ShutdownSteamFriendAdd();
 #ifdef _DEBUG

@@ -134,6 +134,8 @@ static_assert(std::atomic<uint64_t>::is_always_lock_free);
 NavV2EntityMailbox_t g_attachedMailbox;
 NavV2EntityMailbox_t g_dynamicMailbox;
 NavV2EntityMailbox_t g_scriptMailbox;
+std::vector<int> g_vActiveDynWatches;
+std::vector<int> g_vActiveScrWatches;
 
 void NavV2MarkMailboxBits(std::array<std::atomic<uint64_t>, 64>& bits,
 	std::atomic<uint64_t>& summary, int iIndex)
@@ -174,12 +176,16 @@ void NavV2ResetEntityMailboxes()
 	NavV2ResetMailbox(g_attachedMailbox);
 	NavV2ResetMailbox(g_dynamicMailbox);
 	NavV2ResetMailbox(g_scriptMailbox);
+	g_vActiveDynWatches.clear();
+	g_vActiveScrWatches.clear();
 }
 void NavV2ClearEntityWatches()
 {
 	NavV2ClearMailboxWatches(g_attachedMailbox);
 	NavV2ClearMailboxWatches(g_dynamicMailbox);
 	NavV2ClearMailboxWatches(g_scriptMailbox);
+	g_vActiveDynWatches.clear();
+	g_vActiveScrWatches.clear();
 }
 
 void NavV2PublishAttachedWatches(const std::vector<NavV2AttachedPadDef_t>& vDefs)
@@ -318,8 +324,22 @@ struct CNavEngineV2::VisualCache_t
 	std::unordered_map<uint32_t, Entry_t> m_mEntries;
 	std::vector<Selection_t> m_vSelection;
 	std::vector<std::pair<Vector, Vector>> m_vLinkEdges;
-	std::vector<uint32_t> m_vLinkIndex;
 	std::vector<std::pair<uint32_t, uint32_t>> m_vLinkLookup;
+	struct GhostTri_t
+	{
+		Vector m_vA = {};
+		Vector m_vB = {};
+		Vector m_vC = {};
+		uint8_t m_iBoundary = 7;
+	};
+	std::vector<GhostTri_t> m_vCachedGhosts;
+	const CNavEngineV2* m_pGhostCutGraph = nullptr;
+	uint32_t m_uGhostRevision = 0;
+	size_t m_uGhostCutCount = 0;
+	uint64_t m_uGhostCutsHash = 0;
+	Vector m_vGhostMin{};
+	Vector m_vGhostMax{};
+	bool m_bGhostCacheValid = false;
 
 	std::vector<float> m_vStateDist;
 	std::vector<uint32_t> m_vStateStamp;
@@ -341,7 +361,6 @@ struct CNavEngineV2::VisualCache_t
 	bool m_bNeedPublish = true;
 	bool m_bLinksDirty = true;
 	bool m_bLinkLookupValid = false;
-	bool m_bRefreshGeometry = false;
 	double m_dLastUpdateTime = 0.0;
 	double m_dSnapLostSince = 0.0;
 
@@ -1546,7 +1565,6 @@ void CNavEngineV2::CancelBakeAndJoin()
 	m_bCutsDirty = true;
 	m_floors.clear();
 	m_iTrackedTeam = -1;
-	m_iCutScanSerial = 0;
 	m_vStaticHazards.clear();
 	m_vDynamicHazards.clear();
 	m_vHardHazardCanonical.clear();
@@ -3644,7 +3662,10 @@ void CNavEngineV2::ParseHazards(const std::string& sEntities, const std::string&
 
 void CNavEngineV2::UpdateHardHazardRevision()
 {
-	std::vector<NavV2HazardBox_t> vHard;
+	if (m_vStaticHazards.empty() && m_vDynamicHazards.empty() && m_vHardHazardCanonical.empty())
+		return;
+	static thread_local std::vector<NavV2HazardBox_t> vHard;
+	vHard.clear();
 	auto fAdd = [&](const std::vector<NavV2HazardBox_t>& list)
 	{
 		for (const auto& box : list)
@@ -3684,15 +3705,27 @@ void CNavEngineV2::UpdateHardHazardRevision()
 
 void CNavEngineV2::RefreshDynamicHazards()
 {
-	m_vDynamicHazards.clear();
-	static std::unordered_map<CNavArea*, float> mCosts;
-	F::Hazards.SnapshotCosts(mCosts);
-	if (mCosts.empty())
+	if (F::Hazards.GetHazardMap().empty())
 	{
+		if (m_vDynamicHazards.empty())
+			return;
+		m_vDynamicHazards.clear();
 		UpdateHardHazardRevision();
 		return;
 	}
-	m_vDynamicHazards.reserve(mCosts.size());
+	static thread_local std::unordered_map<CNavArea*, float> mCosts;
+	F::Hazards.SnapshotCosts(mCosts);
+	if (mCosts.empty())
+	{
+		if (m_vDynamicHazards.empty())
+			return;
+		m_vDynamicHazards.clear();
+		UpdateHardHazardRevision();
+		return;
+	}
+	static thread_local std::vector<NavV2HazardBox_t> vNext;
+	vNext.clear();
+	vNext.reserve(mCosts.size());
 	for (const auto& [pArea, flCost] : mCosts)
 	{
 		if (!pArea || !(flCost > 0.f))
@@ -3710,8 +3743,19 @@ void CNavEngineV2::RefreshDynamicHazards()
 		box.m_vMaxs = { flMaxX, flMaxY, pArea->m_flMaxZ };
 		box.m_flCost = flCost;
 		box.m_iTeamMask = 0;
-		m_vDynamicHazards.push_back(box);
+		vNext.push_back(box);
 	}
+	const bool bSame = vNext.size() == m_vDynamicHazards.size()
+		&& std::equal(vNext.begin(), vNext.end(), m_vDynamicHazards.begin(),
+			[](const NavV2HazardBox_t& a, const NavV2HazardBox_t& b)
+			{
+				return a.m_vMins.x == b.m_vMins.x && a.m_vMins.y == b.m_vMins.y && a.m_vMins.z == b.m_vMins.z
+					&& a.m_vMaxs.x == b.m_vMaxs.x && a.m_vMaxs.y == b.m_vMaxs.y && a.m_vMaxs.z == b.m_vMaxs.z
+					&& a.m_flCost == b.m_flCost && a.m_iTeamMask == b.m_iTeamMask;
+			});
+	if (bSame)
+		return;
+	m_vDynamicHazards.swap(vNext);
 	UpdateHardHazardRevision();
 }
 
@@ -7351,7 +7395,8 @@ void CNavEngineV2::ClearVisualEntries()
 	c.m_vLinkLookup.clear();
 	c.m_bLinkLookupValid = false;
 	c.m_bLinksDirty = true;
-	c.m_bRefreshGeometry = false;
+	c.m_vCachedGhosts.clear();
+	c.m_bGhostCacheValid = false;
 	c.m_bNeedPublish = true;
 	c.m_dSnapLostSince = 0.0;
 }
@@ -7420,6 +7465,7 @@ void CNavEngineV2::BuildVisualSelection(const CNavEngineV2& graph, uint32_t uSou
 		return;
 	}
 	const uint32_t uRootState = uint32_t(graph.m_arcs.size());
+	const bool bHasHazards = !m_vStaticHazards.empty() || !m_vDynamicHazards.empty();
 	auto fCmp = [](const VisualCache_t::HeapItem_t& a, const VisualCache_t::HeapItem_t& b)
 	{
 		return a.m_flDistance > b.m_flDistance;
@@ -7498,23 +7544,27 @@ void CNavEngineV2::BuildVisualSelection(const CNavEngineV2& graph, uint32_t uSou
 					return true;
 				if (arc.to >= graph.m_vNodeTile.size() || arc.to >= graph.m_vNodeTri.size())
 					return true;
-				const uint32_t uToTile = graph.m_vNodeTile[arc.to];
-				const uint32_t uToTri = graph.m_vNodeTri[arc.to];
-				if (uToTile >= graph.m_vTiles.size() || uToTri >= graph.m_vTiles[uToTile].m_vTris.size())
-					return true;
-				const auto& tDest = graph.m_vTiles[uToTile].m_vTris[uToTri];
-				const Vector vDestCenter = (tDest.m_vA + tDest.m_vB + tDest.m_vC) / 3.f;
-				if (!std::isfinite(NavV2HazardCost(m_vStaticHazards, m_vDynamicHazards, m_iLocalTeam, vDestCenter)))
-					return true;
 				const Vector enter = arc.action ? arc.left : (arc.left + arc.right) * 0.5f;
 				const Vector exit = arc.action ? arc.right : enter;
-				const float flNext = flDistance + (vPoint - enter).Length() + (exit - enter).Length();
+				const float flStep = arc.action ? (exit - enter).Length() : 0.f;
+				const float flNext = flDistance + (vPoint - enter).Length() + flStep;
 				if (!std::isfinite(flNext) || (flDrawDistance > 0.f && flNext > flDrawDistance + 1e-3f))
 					return true;
 				if (uArcId >= c.m_vStateStamp.size())
 					return true;
 				if (c.m_vStateStamp[uArcId] == uGen && flNext >= c.m_vStateDist[uArcId])
 					return true;
+				if (bHasHazards)
+				{
+					const uint32_t uToTile = graph.m_vNodeTile[arc.to];
+					const uint32_t uToTri = graph.m_vNodeTri[arc.to];
+					if (uToTile >= graph.m_vTiles.size() || uToTri >= graph.m_vTiles[uToTile].m_vTris.size())
+						return true;
+					const auto& tDest = graph.m_vTiles[uToTile].m_vTris[uToTri];
+					const Vector vDestCenter = (tDest.m_vA + tDest.m_vB + tDest.m_vC) / 3.f;
+					if (!std::isfinite(NavV2HazardCost(m_vStaticHazards, m_vDynamicHazards, m_iLocalTeam, vDestCenter)))
+						return true;
+				}
 				c.m_vStateStamp[uArcId] = uGen;
 				c.m_vStateDist[uArcId] = flNext;
 				fPush(flNext, uArcId);
@@ -7572,8 +7622,8 @@ void CNavEngineV2::UpdateVisualCache(const CNavEngineV2& graph, CTFPlayer* local
 	m_bVisualOverlayDirty = false;
 	if (bOverlayDirty)
 	{
-		c.m_bRefreshGeometry = true;
 		c.m_bNeedFlood = true;
+		c.m_bGhostCacheValid = false;
 	}
 
 	uint32_t uSourceNode = kNavV2NoNode;
@@ -7785,86 +7835,149 @@ void CNavEngineV2::PublishVisualSnapshot(const CNavEngineV2& graph)
 		LiftFloorTriangles(tris, floor);
 
 	// Local ghosts: only base triangles near the selected neighbourhood are
-	// tested against active cuts. Never reconstruct the whole map here.
+	// tested against active cuts. Memoize by (cutGraph, revision, cuts, base
+	// selection AABB) so animation ticks do not rerun Clipper2 every frame.
 	if (m_cutGraph && !m_cuts.empty() && !tris.empty())
 	{
 		float flMinX = FLT_MAX, flMinY = FLT_MAX, flMinZ = FLT_MAX;
 		float flMaxX = -FLT_MAX, flMaxY = -FLT_MAX, flMaxZ = -FLT_MAX;
-		for (const auto& rt : tris)
+		for (const auto& [uNode, e] : c.m_mEntries)
 		{
-			flMinX = std::min({ flMinX, rt.m_vA.x, rt.m_vB.x, rt.m_vC.x });
-			flMaxX = std::max({ flMaxX, rt.m_vA.x, rt.m_vB.x, rt.m_vC.x });
-			flMinY = std::min({ flMinY, rt.m_vA.y, rt.m_vB.y, rt.m_vC.y });
-			flMaxY = std::max({ flMaxY, rt.m_vA.y, rt.m_vB.y, rt.m_vC.y });
-			flMinZ = std::min({ flMinZ, rt.m_vA.z, rt.m_vB.z, rt.m_vC.z });
-			flMaxZ = std::max({ flMaxZ, rt.m_vA.z, rt.m_vB.z, rt.m_vC.z });
+			if (e.m_flProgress <= 0.f && e.m_flTarget <= 0.f)
+				continue;
+			const auto& b = e.m_tBase;
+			flMinX = std::min({ flMinX, b.m_vA.x, b.m_vB.x, b.m_vC.x });
+			flMaxX = std::max({ flMaxX, b.m_vA.x, b.m_vB.x, b.m_vC.x });
+			flMinY = std::min({ flMinY, b.m_vA.y, b.m_vB.y, b.m_vC.y });
+			flMaxY = std::max({ flMaxY, b.m_vA.y, b.m_vB.y, b.m_vC.y });
+			flMinZ = std::min({ flMinZ, b.m_vA.z, b.m_vB.z, b.m_vC.z });
+			flMaxZ = std::max({ flMaxZ, b.m_vA.z, b.m_vB.z, b.m_vC.z });
 		}
-		constexpr float kGhostMargin = 384.f;
-		flMinX -= kGhostMargin; flMaxX += kGhostMargin;
-		flMinY -= kGhostMargin; flMaxY += kGhostMargin;
-		flMinZ -= kGhostMargin; flMaxZ += kGhostMargin;
-		using namespace Clipper2Lib;
-		constexpr double scale = 64.;
-		auto point = [](const Vector& p) { return Point64(std::llround(p.x * scale), std::llround(p.y * scale)); };
-		std::vector<NavV2RenderTri_t> ghosts;
-		for (const auto& tile : m_vTiles)
+		if (flMinX <= flMaxX)
 		{
-			if (tile.m_iTx >= kAttachedPadTileTx)
-				continue;
-			const float flTileMinX = float(tile.m_iTx) * kTileWorld, flTileMaxX = float(tile.m_iTx + 1) * kTileWorld;
-			const float flTileMinY = float(tile.m_iTy) * kTileWorld, flTileMaxY = float(tile.m_iTy + 1) * kTileWorld;
-			if (flTileMaxX < flMinX || flTileMinX > flMaxX || flTileMaxY < flMinY || flTileMinY > flMaxY)
-				continue;
-			for (const auto& t : tile.m_vTris)
+			constexpr float kGhostMargin = 384.f;
+			flMinX -= kGhostMargin; flMaxX += kGhostMargin;
+			flMinY -= kGhostMargin; flMaxY += kGhostMargin;
+			flMinZ -= kGhostMargin; flMaxZ += kGhostMargin;
+			const Vector vGhostMin{ flMinX, flMinY, flMinZ };
+			const Vector vGhostMax{ flMaxX, flMaxY, flMaxZ };
+			uint64_t uCutsHash = 1469598103934665603ull;
+			for (const auto& cut : m_cuts)
 			{
-				const Vector& a = t.m_vA; const Vector& b = t.m_vB; const Vector& c = t.m_vC;
-				const float flTriMinX = std::min({ a.x, b.x, c.x }), flTriMaxX = std::max({ a.x, b.x, c.x });
-				const float flTriMinY = std::min({ a.y, b.y, c.y }), flTriMaxY = std::max({ a.y, b.y, c.y });
-				const float flTriMinZ = std::min({ a.z, b.z, c.z }), flTriMaxZ = std::max({ a.z, b.z, c.z });
-				if (flTriMaxX < flMinX || flTriMinX > flMaxX || flTriMaxY < flMinY || flTriMinY > flMaxY
-					|| flTriMaxZ < flMinZ || flTriMinZ > flMaxZ)
-					continue;
-				Paths64 clips;
+				uCutsHash = HashCombine(uCutsHash, std::bit_cast<uint32_t>(cut.mins.x));
+				uCutsHash = HashCombine(uCutsHash, std::bit_cast<uint32_t>(cut.mins.y));
+				uCutsHash = HashCombine(uCutsHash, std::bit_cast<uint32_t>(cut.mins.z));
+				uCutsHash = HashCombine(uCutsHash, std::bit_cast<uint32_t>(cut.maxs.x));
+				uCutsHash = HashCombine(uCutsHash, std::bit_cast<uint32_t>(cut.maxs.y));
+				uCutsHash = HashCombine(uCutsHash, std::bit_cast<uint32_t>(cut.maxs.z));
+			}
+			const bool bCacheHit = c.m_bGhostCacheValid
+				&& c.m_pGhostCutGraph == m_cutGraph.get()
+				&& c.m_uGhostRevision == m_revision
+				&& c.m_uGhostCutCount == m_cuts.size()
+				&& c.m_uGhostCutsHash == uCutsHash
+				&& c.m_vGhostMin.x == vGhostMin.x && c.m_vGhostMin.y == vGhostMin.y && c.m_vGhostMin.z == vGhostMin.z
+				&& c.m_vGhostMax.x == vGhostMax.x && c.m_vGhostMax.y == vGhostMax.y && c.m_vGhostMax.z == vGhostMax.z;
+			if (!bCacheHit)
+			{
+				c.m_vCachedGhosts.clear();
+				std::vector<const Pane_t*> vLocalCuts;
 				for (const auto& cut : m_cuts)
 				{
-					if (flTriMaxX <= cut.mins.x || flTriMinX >= cut.maxs.x
-						|| flTriMaxY <= cut.mins.y || flTriMinY >= cut.maxs.y
-						|| flTriMaxZ <= cut.mins.z || flTriMinZ >= cut.maxs.z)
+					if (flMaxX <= cut.mins.x || flMinX >= cut.maxs.x
+						|| flMaxY <= cut.mins.y || flMinY >= cut.maxs.y
+						|| flMaxZ <= cut.mins.z || flMinZ >= cut.maxs.z)
 						continue;
-					const auto l = point(cut.mins), h = point(cut.maxs);
-					clips.push_back({ l, Point64(h.x, l.y), h, Point64(l.x, h.y) });
+					vLocalCuts.push_back(&cut);
 				}
-				if (clips.empty())
-					continue;
-				const Paths64 overlap = Intersect(Paths64{ { point(a), point(b), point(c) } }, clips, FillRule::NonZero);
-				if (overlap.empty())
-					continue;
-				Paths64 faces;
-				if (Triangulate(overlap, faces) != TriangulateResult::success)
-					continue;
-				const Vector normal = (b - a).Cross(c - a);
-				if (std::fabs(normal.z) < 1e-5f)
-					continue;
-				auto lift = [&](const Point64& p)
+				if (!vLocalCuts.empty())
 				{
-					const float x = float(p.x / scale), y = float(p.y / scale);
-					return Vector{ x, y, a.z - (normal.x * (x - a.x) + normal.y * (y - a.y)) / normal.z };
-				};
-				for (const auto& face : faces)
-				{
-					if (face.size() != 3)
-						continue;
-					NavV2RenderTri_t rt;
-					rt.m_vA = lift(face[0]); rt.m_vB = lift(face[1]); rt.m_vC = lift(face[2]);
-					rt.m_iArea = kRenderCutGhost;
-					rt.m_iBoundary = 7;
-					ghosts.push_back(rt);
+					using namespace Clipper2Lib;
+					constexpr double scale = 64.;
+					auto point = [](const Vector& p) { return Point64(std::llround(p.x * scale), std::llround(p.y * scale)); };
+					for (const auto& tile : m_vTiles)
+					{
+						if (tile.m_iTx >= kAttachedPadTileTx)
+							continue;
+						const float flTileMinX = float(tile.m_iTx) * kTileWorld, flTileMaxX = float(tile.m_iTx + 1) * kTileWorld;
+						const float flTileMinY = float(tile.m_iTy) * kTileWorld, flTileMaxY = float(tile.m_iTy + 1) * kTileWorld;
+						if (flTileMaxX < flMinX || flTileMinX > flMaxX || flTileMaxY < flMinY || flTileMinY > flMaxY)
+							continue;
+						for (const auto& t : tile.m_vTris)
+						{
+							const Vector& a = t.m_vA; const Vector& b = t.m_vB; const Vector& cc = t.m_vC;
+							const float flTriMinX = std::min({ a.x, b.x, cc.x }), flTriMaxX = std::max({ a.x, b.x, cc.x });
+							const float flTriMinY = std::min({ a.y, b.y, cc.y }), flTriMaxY = std::max({ a.y, b.y, cc.y });
+							const float flTriMinZ = std::min({ a.z, b.z, cc.z }), flTriMaxZ = std::max({ a.z, b.z, cc.z });
+							if (flTriMaxX < flMinX || flTriMinX > flMaxX || flTriMaxY < flMinY || flTriMinY > flMaxY
+								|| flTriMaxZ < flMinZ || flTriMinZ > flMaxZ)
+								continue;
+							Paths64 clips;
+							for (const Pane_t* pCut : vLocalCuts)
+							{
+								const auto& cut = *pCut;
+								if (flTriMaxX <= cut.mins.x || flTriMinX >= cut.maxs.x
+									|| flTriMaxY <= cut.mins.y || flTriMinY >= cut.maxs.y
+									|| flTriMaxZ <= cut.mins.z || flTriMinZ >= cut.maxs.z)
+									continue;
+								const auto l = point(cut.mins), h = point(cut.maxs);
+								clips.push_back({ l, Point64(h.x, l.y), h, Point64(l.x, h.y) });
+							}
+							if (clips.empty())
+								continue;
+							const Paths64 overlap = Intersect(Paths64{ { point(a), point(b), point(cc) } }, clips, FillRule::NonZero);
+							if (overlap.empty())
+								continue;
+							Paths64 faces;
+							if (Triangulate(overlap, faces) != TriangulateResult::success)
+								continue;
+							const Vector normal = (b - a).Cross(cc - a);
+							if (std::fabs(normal.z) < 1e-5f)
+								continue;
+							auto lift = [&](const Point64& p)
+							{
+								const float x = float(p.x / scale), y = float(p.y / scale);
+								return Vector{ x, y, a.z - (normal.x * (x - a.x) + normal.y * (y - a.y)) / normal.z };
+							};
+							for (const auto& face : faces)
+							{
+								if (face.size() != 3)
+									continue;
+								c.m_vCachedGhosts.push_back({ lift(face[0]), lift(face[1]), lift(face[2]), 7 });
+							}
+						}
+					}
+					if (!m_floors.empty() && !c.m_vCachedGhosts.empty())
+					{
+						std::vector<NavV2RenderTri_t> lifted;
+						lifted.reserve(c.m_vCachedGhosts.size());
+						for (const auto& gt : c.m_vCachedGhosts)
+							lifted.push_back({ gt.m_vA, gt.m_vB, gt.m_vC, kRenderCutGhost, gt.m_iBoundary });
+						for (const auto& floor : m_floors)
+							LiftFloorTriangles(lifted, floor);
+						c.m_vCachedGhosts.clear();
+						c.m_vCachedGhosts.reserve(lifted.size());
+						for (const auto& rt : lifted)
+							c.m_vCachedGhosts.push_back({ rt.m_vA, rt.m_vB, rt.m_vC, rt.m_iBoundary });
+					}
 				}
+				c.m_pGhostCutGraph = m_cutGraph.get();
+				c.m_uGhostRevision = m_revision;
+				c.m_uGhostCutCount = m_cuts.size();
+				c.m_uGhostCutsHash = uCutsHash;
+				c.m_vGhostMin = vGhostMin;
+				c.m_vGhostMax = vGhostMax;
+				c.m_bGhostCacheValid = true;
 			}
+			tris.reserve(tris.size() + c.m_vCachedGhosts.size());
+			for (const auto& gt : c.m_vCachedGhosts)
+				tris.push_back({ gt.m_vA, gt.m_vB, gt.m_vC, kRenderCutGhost, gt.m_iBoundary });
 		}
-		for (const auto& floor : m_floors)
-			LiftFloorTriangles(ghosts, floor);
-		tris.insert(tris.end(), ghosts.begin(), ghosts.end());
+	}
+	else if (c.m_bGhostCacheValid)
+	{
+		c.m_vCachedGhosts.clear();
+		c.m_bGhostCacheValid = false;
 	}
 
 	pSnap->m_vTris = std::move(tris);

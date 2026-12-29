@@ -151,7 +151,7 @@ function Get-InputFingerprint {
     $list = New-Object System.Collections.Generic.List[System.IO.FileInfo]
     foreach ($f in [IO.Directory]::EnumerateFiles($uniboxDir, '*', [IO.SearchOption]::AllDirectories)) {
         $ext = [IO.Path]::GetExtension($f).ToLowerInvariant()
-        if ($ext -eq '.cpp' -or $ext -eq '.c' -or $ext -eq '.h' -or $ext -eq '.hpp' -or
+        if ($ext -eq '.cpp' -or $ext -eq '.c' -or $ext -eq '.h' -or $ext -eq '.hpp' -or $ext -eq '.inl' -or
             $ext -eq '.vcxproj' -or $ext -eq '.props' -or $ext -eq '.targets') {
             $list.Add([IO.FileInfo]::new($f))
         }

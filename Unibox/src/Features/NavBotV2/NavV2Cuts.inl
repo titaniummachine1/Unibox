@@ -1492,26 +1492,59 @@ void CNavEngineV2::UpdateCuts(CTFPlayer* local)
 		}
 		if (bMeshTopsChangedEvent)
 			m_bCutsDirty = true;
-		NavV2ClearMailboxWatches(g_dynamicMailbox);
-		for (const auto& [iIndex, tr] : m_trackedCutEnts)
-			if (iIndex > 0 && iIndex < 4096 && tr.m_uHandle)
-				g_dynamicMailbox.watched[size_t(iIndex)].store(tr.m_uHandle, std::memory_order_release);
-		for (int i = 1; i < 4096; ++i)
+		// Reconcile watched[] incrementally with zero-allocation generation-stamped
+		// arrays so active entities never flash to 0 (closing the clear-then-fill
+		// race window with mutation hooks) and avoiding both hash-node allocation
+		// churn and scanning all 4096 entity slots every tick.
+		static thread_local std::array<uint32_t, 4096> aDesiredDynHandle{};
+		static thread_local std::array<uint32_t, 4096> aDesiredDynStamp{};
+		static thread_local std::array<uint32_t, 4096> aDesiredScrHandle{};
+		static thread_local std::array<uint32_t, 4096> aDesiredScrStamp{};
+		static thread_local uint32_t uWatchGen = 0;
+		static thread_local std::vector<int> vNewDynWatches;
+		static thread_local std::vector<int> vNewScrWatches;
+		if (++uWatchGen == 0)
 		{
-			if (!m_aMeshTopActive[size_t(i)])
-				continue;
-			const auto it = g_mDynamicMeshTops.find(i);
-			if (it != g_mDynamicMeshTops.end() && it->second.m_uHandle)
-				g_dynamicMailbox.watched[size_t(i)].store(it->second.m_uHandle, std::memory_order_release);
+			aDesiredDynStamp.fill(0);
+			aDesiredScrStamp.fill(0);
+			uWatchGen = 1;
 		}
-		NavV2ClearMailboxWatches(g_scriptMailbox);
+		vNewDynWatches.clear();
+		vNewScrWatches.clear();
+		auto fSetDesiredDyn = [&](int iIndex, uint32_t uHandle)
+		{
+			if (iIndex <= 0 || iIndex >= 4096 || !uHandle)
+				return;
+			if (aDesiredDynStamp[size_t(iIndex)] != uWatchGen)
+			{
+				aDesiredDynStamp[size_t(iIndex)] = uWatchGen;
+				vNewDynWatches.push_back(iIndex);
+			}
+			aDesiredDynHandle[size_t(iIndex)] = uHandle;
+		};
+		auto fSetDesiredScr = [&](int iIndex, uint32_t uHandle)
+		{
+			if (iIndex <= 0 || iIndex >= 4096 || !uHandle)
+				return;
+			if (aDesiredScrStamp[size_t(iIndex)] != uWatchGen)
+			{
+				aDesiredScrStamp[size_t(iIndex)] = uWatchGen;
+				vNewScrWatches.push_back(iIndex);
+			}
+			aDesiredScrHandle[size_t(iIndex)] = uHandle;
+		};
+		for (const auto& [iIndex, tr] : m_trackedCutEnts)
+			fSetDesiredDyn(iIndex, tr.m_uHandle);
+		for (const auto& [iIndex, cache] : g_mDynamicMeshTops)
+			if (iIndex > 0 && iIndex < 4096 && m_aMeshTopActive[size_t(iIndex)])
+				fSetDesiredDyn(iIndex, cache.m_uHandle);
 		for (const auto& [iIndex, iObstacle] : m_mScriptEntToObstacle)
 		{
 			if (iIndex <= 0 || iIndex >= 4096 || iObstacle < 0 || size_t(iObstacle) >= m_vScriptObstacles.size())
 				continue;
 			const auto& ob = m_vScriptObstacles[size_t(iObstacle)];
 			if (ob.m_iEntIndex == iIndex && ob.m_uEntHandle)
-				g_scriptMailbox.watched[size_t(iIndex)].store(ob.m_uEntHandle, std::memory_order_release);
+				fSetDesiredScr(iIndex, ob.m_uEntHandle);
 		}
 		auto fWatchParentChain = [&](int iStart)
 		{
@@ -1538,20 +1571,40 @@ void CNavEngineV2::UpdateCuts(CTFPlayer* local)
 				const uint32_t uHandle = uint32_t(parent->GetRefEHandle().ToInt());
 				if (!uHandle)
 					break;
+				fSetDesiredDyn(iParent, uHandle);
 				if (g_dynamicMailbox.watched[size_t(iParent)].load(std::memory_order_acquire) != uHandle)
 					g_dynamicMailbox.watched[size_t(iParent)].store(uHandle, std::memory_order_release);
 				iCurrent = iParent;
 			}
 		};
-		for (int i = 1; i < 4096; ++i)
-			if (g_dynamicMailbox.watched[size_t(i)].load(std::memory_order_acquire))
-				fWatchParentChain(i);
+		const size_t nDynSeeds = vNewDynWatches.size();
+		for (size_t k = 0; k < nDynSeeds; ++k)
+			fWatchParentChain(vNewDynWatches[k]);
 		for (const auto& def : tAttachedState.m_vDefs)
 			if (def.m_iEntIndex > 0 && def.m_iEntIndex < 4096)
 				fWatchParentChain(def.m_iEntIndex);
-		for (const auto& [iIndex, iObstacle] : m_mScriptEntToObstacle)
-			if (iIndex > 0 && iIndex < 4096)
-				fWatchParentChain(iIndex);
+		for (int iIndex : vNewScrWatches)
+			fWatchParentChain(iIndex);
+		for (int iIndex : vNewDynWatches)
+		{
+			const uint32_t uHandle = aDesiredDynHandle[size_t(iIndex)];
+			if (g_dynamicMailbox.watched[size_t(iIndex)].load(std::memory_order_relaxed) != uHandle)
+				g_dynamicMailbox.watched[size_t(iIndex)].store(uHandle, std::memory_order_release);
+		}
+		for (int iOld : g_vActiveDynWatches)
+			if (iOld > 0 && iOld < 4096 && aDesiredDynStamp[size_t(iOld)] != uWatchGen)
+				g_dynamicMailbox.watched[size_t(iOld)].store(0, std::memory_order_release);
+		g_vActiveDynWatches.swap(vNewDynWatches);
+		for (int iIndex : vNewScrWatches)
+		{
+			const uint32_t uHandle = aDesiredScrHandle[size_t(iIndex)];
+			if (g_scriptMailbox.watched[size_t(iIndex)].load(std::memory_order_relaxed) != uHandle)
+				g_scriptMailbox.watched[size_t(iIndex)].store(uHandle, std::memory_order_release);
+		}
+		for (int iOld : g_vActiveScrWatches)
+			if (iOld > 0 && iOld < 4096 && aDesiredScrStamp[size_t(iOld)] != uWatchGen)
+				g_scriptMailbox.watched[size_t(iOld)].store(0, std::memory_order_release);
+		g_vActiveScrWatches.swap(vNewScrWatches);
 	}
 
 	if (bAttachedDefsChanged)
