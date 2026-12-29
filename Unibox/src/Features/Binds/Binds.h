@@ -35,13 +35,13 @@ class CBinds
 {
 	friend class CRadio;
 	bool WasTriggered(const ConfigVar<bool>& tVar) const;
-	int GetAppliedBind(const BaseVar* pVar) const;
 
 public:
 	void Run();
 	void SetVars(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, bool bManage = true);
 
 	bool GetBind(int iID, Bind_t* pBind);
+	int GetAppliedBind(const BaseVar* pVar) const;
 
 	void AddBind(int iBind, Bind_t& tCond);
 	void RemoveBind(int iBind, bool bForce = true);
