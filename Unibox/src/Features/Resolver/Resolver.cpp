@@ -77,6 +77,8 @@ void CResolver::Decide(CTFPlayer* pPlayer, ResolverEntry_t& tEntry)
 	auto pLocal = H::Entities.GetLocal();
 	const float flViewerYaw = pLocal ? Math::CalcAngle(pPlayer->m_vecOrigin(), pLocal->m_vecOrigin()).y : tEntry.m_tModel.m_tLast.m_flEyeYaw;
 	tEntry.m_tDecision = tEntry.m_tModel.Resolve(flViewerYaw, true, true);
+	tEntry.m_tDecision.m_iUserID = tEntry.m_iUserID;
+	tEntry.m_tDecision.m_iSpawnCounter = pPlayer->m_iSpawnCounter();
 }
 
 void CResolver::Refresh(CTFPlayer* pPlayer, ResolverEntry_t& tEntry)
@@ -125,6 +127,8 @@ void CResolver::FrameStageNotify()
 			continue;
 		}
 
+		if (pEntry->m_tDecision.m_iSpawnCounter != pPlayer->m_iSpawnCounter())
+			pEntry->m_tModel.ClearHistory();
 		const auto flDotPitch = GetPitchForSniperDot(pPlayer, iEntIndex);
 		pEntry->m_tModel.m_bSniperDot = flDotPitch.has_value();
 		pEntry->m_tModel.m_flSniperDotPitch = flDotPitch.value_or(0.f);
@@ -183,27 +187,39 @@ bool CResolver::CycleReady(bool bEnabled, float& flLast)
 
 void CResolver::CreateMove()
 {
-	const float flCurTime = I::GlobalVars->curtime;
+	const float flCurTime = I::GlobalVars->realtime;
 	for (auto& tShot : m_aPendingShots)
 	{
-		if (!tShot.m_bActive || tShot.m_flExpireTime > flCurTime)
+		if (!tShot.m_bActive)
+			continue;
+		if (flCurTime < tShot.m_flFireTime || !Vars::Resolver::Enabled.Value || !Vars::Resolver::AutoResolve.Value)
+		{
+			tShot.m_bActive = false;
+			continue;
+		}
+		if (flCurTime <= tShot.m_flExpireTime)
 			continue;
 
 		tShot.m_bActive = false;
-		if (tShot.m_bImpactOccluded || !Vars::Resolver::Enabled.Value || !Vars::Resolver::AutoResolve.Value)
+		if (!tShot.m_bImpactSeen || tShot.m_bImpactOccluded)
 			continue;
 
 		if (tShot.m_iEntIndex <= 0 || tShot.m_iEntIndex >= kMaxPlayers)
 			continue;
 
 		auto& tEntry = m_aEntries[tShot.m_iEntIndex];
-		if (tEntry.m_iUserID != tShot.m_iUserID)
+		auto pPlayer = GetPlayerForUserID(tShot.m_iUserID);
+		if (tEntry.m_iUserID != tShot.m_iUserID || !pPlayer || pPlayer->entindex() != tShot.m_iEntIndex
+			|| pPlayer->m_iSpawnCounter() != tShot.m_tDecision.m_iSpawnCounter
+			|| pPlayer->IsDormant() || !pPlayer->IsAlive() || pPlayer->IsAGhost() || pPlayer->IsInvulnerable())
 			continue;
 
 		const int iOldYaw = tEntry.m_tModel.m_iYawGuess;
 		const int iOldPitch = tEntry.m_tModel.m_iPitchGuess;
 		tEntry.m_tModel.Result(tShot.m_tDecision, false);
-		Refresh(GetPlayerForUserID(tShot.m_iUserID), tEntry);
+		if (tEntry.m_tModel.m_iYawGuess == iOldYaw && tEntry.m_tModel.m_iPitchGuess == iOldPitch)
+			continue;
+		Refresh(pPlayer, tEntry);
 		ReportChanges(tShot.m_iEntIndex, tEntry, iOldYaw, iOldPitch);
 	}
 
@@ -262,13 +278,13 @@ void CResolver::CreateMove()
 	Refresh(pTarget, *pEntry);
 }
 
-void CResolver::HitscanRan(CTFPlayer* pLocal, CTFPlayer* pTarget, CTFWeaponBase* pWeapon, int nHitbox, const Vec3& vShootPos, const Vec3& vTargetPos)
+void CResolver::HitscanRan(CTFPlayer* pLocal, CTFPlayer* pTarget, CTFWeaponBase* pWeapon, const ResolverCore::Decision_t& tDecision, int nHitbox, const Vec3& vShootPos, const Vec3& vTargetPos)
 {
 	if (!Vars::Resolver::Enabled.Value || !Vars::Resolver::AutoResolve.Value
 		|| Vars::Aimbot::General::AimType.Value == Vars::Aimbot::General::AimTypeEnum::Smooth
 		|| Vars::Aimbot::General::AimType.Value == Vars::Aimbot::General::AimTypeEnum::SmoothVelocity
 		|| Vars::Aimbot::General::AimType.Value == Vars::Aimbot::General::AimTypeEnum::LegitForBots
-		|| pLocal->m_iTeamNum() == pTarget->m_iTeamNum())
+		|| pLocal->m_iTeamNum() == pTarget->m_iTeamNum() || pTarget->IsInvulnerable())
 		return;
 
 	if (Vars::Resolver::AutoResolveCheatersOnly.Value && !F::PlayerUtils.HasTag(pTarget->entindex(), CHEATER_TAG))
@@ -289,8 +305,8 @@ void CResolver::HitscanRan(CTFPlayer* pLocal, CTFPlayer* pTarget, CTFWeaponBase*
 		return;
 
 	const auto& tEntry = m_aEntries[iEntIndex];
-	const auto& tDecision = tEntry.m_tDecision;
-	if (!tDecision.m_bYawOpen && !tDecision.m_bPitchOpen)
+	if (tDecision.m_iUserID <= 0 || tEntry.m_iUserID != tDecision.m_iUserID || tDecision.m_iSpawnCounter != pTarget->m_iSpawnCounter()
+		|| (!tDecision.m_bYawOpen && !tDecision.m_bPitchOpen))
 		return;
 
 	PendingShot_t& tShot = m_aPendingShots[m_iPendingHead];
@@ -299,8 +315,11 @@ void CResolver::HitscanRan(CTFPlayer* pLocal, CTFPlayer* pTarget, CTFWeaponBase*
 	tShot = PendingShot_t{};
 	tShot.m_iUserID = tEntry.m_iUserID;
 	tShot.m_iEntIndex = iEntIndex;
-	tShot.m_flFireTime = I::GlobalVars->curtime;
-	tShot.m_flExpireTime = I::GlobalVars->curtime + F::Backtrack.GetReal(MAX_FLOWS, false) * 1.5f + 0.1f;
+	tShot.m_iWeaponID = pWeapon->GetWeaponID();
+	const float flLatency = std::max(F::Backtrack.GetReal(), 0.f);
+	tShot.m_flFireTime = I::GlobalVars->realtime;
+	tShot.m_flFeedbackTime = tShot.m_flFireTime + flLatency;
+	tShot.m_flExpireTime = tShot.m_flFeedbackTime + flLatency * 0.5f + 0.1f;
 	tShot.m_tDecision = tDecision;
 	tShot.m_vShootPos = vShootPos;
 	tShot.m_vTargetPos = vTargetPos;
@@ -327,7 +346,7 @@ bool CResolver::HasPendingHitscan() const
 
 	for (const auto& tShot : m_aPendingShots)
 	{
-		if (tShot.m_bActive && !tShot.m_bImpactSeen && tShot.m_vTargetPos.LengthSqr() > 0.f)
+		if (tShot.m_bActive && !tShot.m_bImpactSeen && I::GlobalVars->realtime <= tShot.m_flExpireTime)
 			return true;
 	}
 	return false;
@@ -338,17 +357,26 @@ void CResolver::BulletImpact(const Vec3& vImpact)
 	if (!Vars::Resolver::Enabled.Value)
 		return;
 
-	const float flCurTime = I::GlobalVars->curtime;
+	const auto pWeapon = H::Entities.GetWeapon();
+	if (!pWeapon)
+		return;
+	const int iWeaponID = pWeapon->GetWeaponID();
+	const float flCurTime = I::GlobalVars->realtime;
 
 	PendingShot_t* pBestShot = nullptr;
 	float flBestDelta = std::numeric_limits<float>::max();
 
 	for (auto& tShot : m_aPendingShots)
 	{
-		if (!tShot.m_bActive || tShot.m_bImpactSeen || tShot.m_vTargetPos.LengthSqr() <= 0.f)
+		if (!tShot.m_bActive || tShot.m_bImpactSeen || tShot.m_iWeaponID != iWeaponID
+			|| flCurTime < tShot.m_flFireTime || flCurTime > tShot.m_flExpireTime)
 			continue;
 
-		const float flDelta = fabsf(flCurTime - tShot.m_flFireTime);
+		const Vec3 vRay = vImpact - tShot.m_vShootPos;
+		const Vec3 vTarget = tShot.m_vTargetPos - tShot.m_vShootPos;
+		if (!(vRay.Dot(vTarget) > 0.999f * vRay.Length() * vTarget.Length()))
+			continue;
+		const float flDelta = flCurTime - tShot.m_flFireTime;
 		if (flDelta < flBestDelta)
 		{
 			flBestDelta = flDelta;
@@ -398,14 +426,28 @@ void CResolver::PlayerHurt(IGameEvent* pEvent)
 		HintAttacker(iAttacker);
 		return;
 	}
-	if (iAttacker != iLocal)
+	if (iAttacker != iLocal || !Vars::Resolver::AutoResolve.Value)
 		return;
 
+	auto pVictim = GetPlayerForUserID(iVictimUserID);
+	if (!pVictim)
+		return;
+	const int iSpawn = pVictim->m_iSpawnCounter();
+	const int iWeaponID = pEvent->GetInt("weaponid");
+	const float flNow = I::GlobalVars->realtime;
+	float flBestDelta = std::numeric_limits<float>::max();
 	PendingShot_t* pBestShot = nullptr;
 	for (auto& tShot : m_aPendingShots)
 	{
-		if (tShot.m_bActive && tShot.m_iUserID == iVictimUserID && (!pBestShot || tShot.m_flFireTime > pBestShot->m_flFireTime))
+		if (!tShot.m_bActive || tShot.m_iUserID != iVictimUserID || tShot.m_iWeaponID != iWeaponID
+			|| tShot.m_tDecision.m_iSpawnCounter != iSpawn || flNow < tShot.m_flFireTime || flNow > tShot.m_flExpireTime)
+			continue;
+		const float flDelta = fabsf(flNow - tShot.m_flFeedbackTime);
+		if (flDelta < flBestDelta || (flDelta == flBestDelta && pBestShot && tShot.m_flFireTime < pBestShot->m_flFireTime))
+		{
+			flBestDelta = flDelta;
 			pBestShot = &tShot;
+		}
 	}
 
 	if (!pBestShot)
@@ -423,11 +465,15 @@ void CResolver::PlayerHurt(IGameEvent* pEvent)
 
 	const int iOldYaw = tEntry.m_tModel.m_iYawGuess;
 	const int iOldPitch = tEntry.m_tModel.m_iPitchGuess;
-	tEntry.m_tModel.Result(pBestShot->m_tDecision, bConfirmed);
+	// Body contact alone cannot rule out the captured yaw.
+	auto tDecision = pBestShot->m_tDecision;
+	if (!bConfirmed)
+		tDecision.m_bYawOpen = false;
+	tEntry.m_tModel.Result(tDecision, bConfirmed);
 	if (tEntry.m_tModel.m_iYawGuess == iOldYaw && tEntry.m_tModel.m_iPitchGuess == iOldPitch)
 		return;
 
-	Refresh(GetPlayerForUserID(iVictimUserID), tEntry);
+	Refresh(pVictim, tEntry);
 	ReportChanges(pBestShot->m_iEntIndex, tEntry, iOldYaw, iOldPitch);
 }
 
@@ -487,7 +533,7 @@ void CResolver::SetView(int iUserID, bool bValue)
 	Refresh(GetPlayerForUserID(iUserID), *pEntry);
 }
 
-const ResolverCore::Decision_t* CResolver::GetDecision(CTFPlayer* pPlayer) const
+const ResolverCore::Decision_t* CResolver::GetDecision(CTFPlayer* pPlayer, bool bIncludeNatural) const
 {
 	if (!Vars::Resolver::Enabled.Value || !pPlayer || I::EngineClient->IsPlayingDemo())
 		return nullptr;
@@ -498,11 +544,15 @@ const ResolverCore::Decision_t* CResolver::GetDecision(CTFPlayer* pPlayer) const
 		return nullptr;
 
 	const auto& tDecision = m_aEntries[iEntIndex].m_tDecision;
-	return tDecision.m_bPitch || tDecision.m_bFeet ? &tDecision : nullptr;
+	if (tDecision.m_iSpawnCounter != pPlayer->m_iSpawnCounter())
+		return nullptr;
+	return tDecision.m_bPitch || tDecision.m_bFeet || (bIncludeNatural && tDecision.m_bYawOpen) ? &tDecision : nullptr;
 }
 
-Vec3 CResolver::GetBoneAngles(CTFPlayer* pPlayer) const
+Vec3 CResolver::GetBoneAngles(CTFPlayer* pPlayer, ResolverCore::Decision_t* pCaptured) const
 {
-	const auto pDecision = GetDecision(pPlayer);
+	const auto pDecision = GetDecision(pPlayer, true);
+	if (pCaptured)
+		*pCaptured = pDecision ? *pDecision : ResolverCore::Decision_t{};
 	return pDecision && pDecision->m_bFeet ? Vec3(0.f, pDecision->m_flFeetYaw, 0.f) : pPlayer->m_angRotation();
 }

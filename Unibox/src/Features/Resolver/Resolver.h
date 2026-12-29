@@ -6,7 +6,9 @@ struct PendingShot_t
 {
 	int m_iUserID = -1;
 	int m_iEntIndex = -1;
+	int m_iWeaponID = 0;
 	float m_flFireTime = 0.f;
+	float m_flFeedbackTime = 0.f;
 	float m_flExpireTime = 0.f;
 	bool m_bHeadshotWeapon = false;
 	ResolverCore::Decision_t m_tDecision = {};
@@ -54,15 +56,15 @@ private:
 public:
 	void FrameStageNotify();
 	void CreateMove();
-	void HitscanRan(CTFPlayer* pLocal, CTFPlayer* pTarget, CTFWeaponBase* pWeapon, int nHitbox = HITBOX_MAX, const Vec3& vShootPos = {}, const Vec3& vTargetPos = {});
+	void HitscanRan(CTFPlayer* pLocal, CTFPlayer* pTarget, CTFWeaponBase* pWeapon, const ResolverCore::Decision_t& tDecision, int nHitbox, const Vec3& vShootPos, const Vec3& vTargetPos);
 	bool HasPendingHitscan() const;
 	void BulletImpact(const Vec3& vImpact);
 	void PlayerHurt(IGameEvent* pEvent);
 	void SetYaw(int iUserID, float flValue, bool bAuto = false);
 	void SetPitch(int iUserID, float flValue, bool bInverse = false, bool bAuto = false);
 	void SetView(int iUserID, bool bValue);
-	const ResolverCore::Decision_t* GetDecision(CTFPlayer* pPlayer) const;
-	Vec3 GetBoneAngles(CTFPlayer* pPlayer) const;
+	const ResolverCore::Decision_t* GetDecision(CTFPlayer* pPlayer, bool bIncludeNatural = false) const;
+	Vec3 GetBoneAngles(CTFPlayer* pPlayer, ResolverCore::Decision_t* pCaptured = nullptr) const;
 	void Reset();
 };
 

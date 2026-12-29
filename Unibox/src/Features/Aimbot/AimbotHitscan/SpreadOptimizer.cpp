@@ -165,13 +165,10 @@ Vec3 CSpreadOptimizer::Point(float flI, float flJ) const
 bool CSpreadOptimizer::SetupMask(CBaseEntity* pTarget, const matrix3x4* aBones, float flModelScale, const Vec3& vHullMins, const Vec3& vHullMaxs, const Vec3& vEye)
 {
 	auto pSet = pTarget->As<CBaseAnimating>()->GetAimHitboxSet();
-	if (!pSet || pSet->numhitboxes <= 0 || !aBones)
+	if (!pSet || pSet->numhitboxes <= 0 || !aBones || !std::isfinite(flModelScale) || flModelScale <= 0.f)
 		return false;
 
-	m_aBones = aBones;
-	m_pSet = pSet;
 	m_iHitboxes = std::min(pSet->numhitboxes, MaxHitboxes);
-	m_flModelScale = flModelScale;
 
 	m_vEye = vEye;
 	m_vHullMins = vHullMins;
@@ -195,10 +192,13 @@ bool CSpreadOptimizer::SetupMask(CBaseEntity* pTarget, const matrix3x4* aBones, 
 	{
 		auto pBox = pSet->pHitbox(nHitbox);
 		Rect_t& tRect = m_aRects[nHitbox];
-		tRect.m_bValid = pBox && pBox->bone >= 0 && pBox->bone < MAXSTUDIOBONES;
+		Vec3 vScale;
+		tRect.m_bValid = pBox && pBox->bone >= 0 && pBox->bone < MAXSTUDIOBONES && tRect.m_tAxes.Prepare(aBones[pBox->bone], &vScale);
 		if (!tRect.m_bValid)
 			continue;
 
+		tRect.m_vMins = pBox->bbmin * vScale;
+		tRect.m_vMaxs = pBox->bbmax * vScale;
 		tRect.m_flLowU = tRect.m_flLowV = FLT_MAX;
 		tRect.m_flHighU = tRect.m_flHighV = -FLT_MAX;
 		for (int iCorner = 0; iCorner < 8; iCorner++)
@@ -235,9 +235,8 @@ CSpreadOptimizer::Cell_t CSpreadOptimizer::Ray(const Vec3& vDirection, float flU
 		if (!tRect.m_bValid || flU < tRect.m_flLowU || flU > tRect.m_flHighU || flV < tRect.m_flLowV || flV > tRect.m_flHighV)
 			continue;
 
-		auto pBox = m_pSet->pHitbox(nHitbox);
 		float flDistance = 0.f;
-		if (Math::RayToOBB(m_vEye, vDirection, pBox->bbmin, pBox->bbmax, m_aBones[pBox->bone], m_flModelScale, &flDistance))
+		if (Math::RayToOBB(m_vEye, vDirection, tRect.m_vMins, tRect.m_vMaxs, tRect.m_tAxes, &flDistance))
 			flNearest = std::min(flNearest, flDistance);
 	}
 

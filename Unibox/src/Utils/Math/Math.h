@@ -282,29 +282,40 @@ namespace Math
 		return vOut;
 	}
 
-	inline bool RayToOBB(const Vec3& vOrigin, const Vec3& vDirection, const Vec3& vMins, const Vec3& vMaxs, const matrix3x4& mMatrix, float flScale = 1.f, float* pDist = nullptr)
+	struct OBBAxes_t
 	{
-		if (!std::isfinite(flScale) || flScale <= 0.f)
-			return false;
+		Vec3 m_vOrigin, m_vAxis[3];
 
-		const float flDirectionLength = vDirection.Length();
-		if (!std::isfinite(flDirectionLength) || flDirectionLength <= 0.000001f)
-			return false;
+		bool Prepare(const matrix3x4& mMatrix, Vec3* pScale = nullptr)
+		{
+			m_vOrigin = { mMatrix[0][3], mMatrix[1][3], mMatrix[2][3] };
+			for (int i = 0; i < 3; ++i)
+			{
+				const Vec3 vAxis = { mMatrix[0][i], mMatrix[1][i], mMatrix[2][i] };
+				const float flLength = vAxis.Length();
+				if (!std::isfinite(m_vOrigin[i]) || !std::isfinite(flLength) || flLength <= 0.000001f)
+					return false;
+				m_vAxis[i] = vAxis / flLength;
+				if (pScale)
+					(*pScale)[i] = flLength;
+			}
+			return true;
+		}
+	};
 
-		const Vec3 vRayDirection = vDirection / flDirectionLength;
-		const Vec3 vDelta = vOrigin - Vec3(mMatrix[0][3], mMatrix[1][3], mMatrix[2][3]);
-		float flTMin = -FLT_MAX, flTMax = FLT_MAX;
+	// Bounds are in world units along the bone's axes. A unit ray gives distance in world units.
+	inline bool RayToOBB(const Vec3& vOrigin, const Vec3& vUnitRay, const Vec3& vMins, const Vec3& vMaxs, const OBBAxes_t& tAxes, float* pDist = nullptr)
+	{
+		const Vec3 vDelta = vOrigin - tAxes.m_vOrigin;
+		float flTMin = 0.f, flTMax = FLT_MAX;
 
 		for (int i = 0; i < 3; i++)
 		{
-			const Vec3 vAxis = { mMatrix[0][i], mMatrix[1][i], mMatrix[2][i] };
-			const float flAxisLength = vAxis.Length();
-			if (!std::isfinite(flAxisLength) || flAxisLength <= 0.000001f)
+			if (!std::isfinite(vMins[i]) || !std::isfinite(vMaxs[i]) || vMins[i] > vMaxs[i])
 				return false;
 
-			const Vec3 vUnitAxis = vAxis / flAxisLength;
-			const float flLocalOrigin = vUnitAxis.Dot(vDelta) / flScale;
-			const float flLocalDirection = vUnitAxis.Dot(vRayDirection) / flScale;
+			const float flLocalOrigin = tAxes.m_vAxis[i].Dot(vDelta);
+			const float flLocalDirection = tAxes.m_vAxis[i].Dot(vUnitRay);
 			if (!std::isfinite(flLocalOrigin) || !std::isfinite(flLocalDirection))
 				return false;
 
@@ -326,12 +337,17 @@ namespace Math
 				return false;
 		}
 
-		if (flTMax < 0.f)
-			return false;
-
 		if (pDist)
-			*pDist = std::max(flTMin, 0.f);
+			*pDist = flTMin;
 		return true;
+	}
+
+	inline bool RayToOBB(const Vec3& vOrigin, const Vec3& vDirection, const Vec3& vMins, const Vec3& vMaxs, const matrix3x4& mMatrix, float flScale = 1.f, float* pDist = nullptr)
+	{
+		const float flLength = vDirection.Length();
+		OBBAxes_t tAxes;
+		return std::isfinite(flScale) && flScale > 0.f && std::isfinite(flLength) && flLength > 0.000001f
+			&& tAxes.Prepare(mMatrix) && RayToOBB(vOrigin, vDirection / flLength, vMins * flScale, vMaxs * flScale, tAxes, pDist);
 	}
 
 	inline void VectorRotate(const Vec3& vIn, const matrix3x4& mMatrix, Vec3& vOut)

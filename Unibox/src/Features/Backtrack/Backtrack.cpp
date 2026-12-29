@@ -46,24 +46,20 @@ PlayerTrack_t* CBacktrack::FindTrack(CBaseEntity* pEntity)
 	return it != m_mExtraTracks.end() ? &it->second : nullptr;
 }
 
-PlayerTrack_t& CBacktrack::GetOrCreateTrack(CBaseEntity* pEntity)
+PlayerTrack_t& CBacktrack::GetOrCreateTrack(CTFPlayer* pPlayer)
 {
-	const int iIndex = pEntity->entindex();
-	if (iIndex >= 0 && iIndex < MAX_TRACK_PLAYERS)
+	const int iIndex = pPlayer->entindex();
+	auto& tTrack = iIndex >= 0 && iIndex < MAX_TRACK_PLAYERS ? m_aTracks[iIndex] : m_mExtraTracks[pPlayer];
+	const int iHandle = pPlayer->GetRefEHandle().ToInt();
+	const int iSpawn = pPlayer->m_iSpawnCounter();
+	if (tTrack.m_pEntity != pPlayer || tTrack.m_iHandle != iHandle || tTrack.m_iSpawnCounter != iSpawn)
 	{
-		auto& tTrack = m_aTracks[iIndex];
-		if (tTrack.m_pEntity != pEntity)
-		{
-			tTrack.Clear();
-			tTrack.m_pEntity = pEntity;
-			tTrack.m_iEntIndex = iIndex;
-		}
-		return tTrack;
+		tTrack.Clear();
+		tTrack.m_pEntity = pPlayer;
+		tTrack.m_iEntIndex = iIndex;
+		tTrack.m_iHandle = iHandle;
+		tTrack.m_iSpawnCounter = iSpawn;
 	}
-
-	auto& tTrack = m_mExtraTracks[pEntity];
-	tTrack.m_pEntity = pEntity;
-	tTrack.m_iEntIndex = iIndex;
 	return tTrack;
 }
 
@@ -106,7 +102,18 @@ float CBacktrack::GetFakeInterp()
 
 float CBacktrack::GetWindow()
 {
-	return Vars::Backtrack::Window.Value / 1000.f;
+	return std::clamp(Vars::Backtrack::Window.Value / 1000.f, 0.f, RewindTolerance);
+}
+
+float CBacktrack::GetCorrection()
+{
+	return std::clamp(GetReal(MAX_FLOWS, false) + ROUND_TO_TICKS(GetFakeInterp()), 0.f, m_flMaxUnlag);
+}
+
+bool CBacktrack::CanRewind(int iTick)
+{
+	const float flAge = TICKS_TO_TIME(GetServerTick() + Vars::Backtrack::Offset.Value - iTick);
+	return flAge >= 0.f && flAge <= m_flMaxUnlag && fabsf(GetCorrection() - flAge) <= RewindTolerance;
 }
 
 int CBacktrack::GetAnticipatedChoke(int iMethod)
@@ -126,8 +133,7 @@ int CBacktrack::GetServerTick()
 
 int CBacktrack::GetRewindTick(float flTimeMod)
 {
-	float flCorrect = std::clamp(GetReal(MAX_FLOWS, false) + ROUND_TO_TICKS(GetFakeInterp()), 0.f, m_flMaxUnlag) + flTimeMod;
-	return GetServerTick() + Vars::Backtrack::Offset.Value - TIME_TO_TICKS(flCorrect);
+	return GetServerTick() + Vars::Backtrack::Offset.Value - TIME_TO_TICKS(GetCorrection() + flTimeMod);
 }
 
 void CBacktrack::CreateMove(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
@@ -185,55 +191,46 @@ bool CBacktrack::GetRecords(CBaseEntity* pEntity, std::vector<TickRecord*>& vRet
 	return true;
 }
 
-void CBacktrack::GetValidRecords(const std::vector<TickRecord*>& vRecords, std::vector<TickRecord*>& vReturn, CTFPlayer* pLocal, bool bDistance, float flTimeMod)
+template<class At> TickRecord* CBacktrack::SelectRecords(int iCount, At at, std::vector<TickRecord*>* pOut, CTFPlayer* pLocal, bool bDistance, float flTimeMod)
 {
-	vReturn.clear();
-	if (vRecords.empty())
-		return;
+	if (pOut)
+		pOut->clear();
+	if (!iCount || !I::EngineClient->GetNetChannelInfo())
+		return nullptr;
 
-	auto pNetChan = I::EngineClient->GetNetChannelInfo();
-	if (!pNetChan)
-		return;
-
-	const float flCorrect = std::clamp(GetReal(MAX_FLOWS, false) + ROUND_TO_TICKS(GetFakeInterp()), 0.f, m_flMaxUnlag) + flTimeMod;
+	const float flCorrect = GetCorrection() + flTimeMod;
 	const int iServerTick = GetServerTick() + Vars::Backtrack::Offset.Value;
-	const float flWindow = GetWindow();
-
-	if (!F::AntiCheatCompatibility.Active() && flWindow)
+	const float flWindow = F::AntiCheatCompatibility.Active() ? 0.f : GetWindow();
+	if (pOut && flWindow > 0.f)
+		pOut->reserve(iCount);
+	TickRecord* pBest = nullptr;
+	float flMinDelta = RewindTolerance;
+	for (int i = 0; i < iCount; ++i)
 	{
-		vReturn.reserve(vRecords.size());
-		for (auto pRecord : vRecords)
+		auto pRecord = at(i);
+		if (!pRecord || pRecord->m_bInvalid || !std::isfinite(pRecord->m_flSimTime))
+			continue;
+		const float flAge = TICKS_TO_TIME(iServerTick - TIME_TO_TICKS(pRecord->m_flSimTime));
+		if (flAge < flTimeMod || flAge - flTimeMod > m_flMaxUnlag)
+			continue;
+		const float flDelta = fabsf(flCorrect - flAge);
+		if (flWindow > 0.f && flDelta <= flWindow)
 		{
-			if (pRecord->m_bInvalid)
-				continue;
-
-			const float flDelta = flCorrect - TICKS_TO_TIME(iServerTick - TIME_TO_TICKS(pRecord->m_flSimTime));
-			if (fabsf(flDelta) > flWindow)
-				continue;
-
-			vReturn.push_back(pRecord);
+			if (!pOut)
+				return pRecord;
+			pOut->push_back(pRecord);
 		}
-	}
-
-	if (vReturn.empty())
-	{
-		TickRecord* pBest = nullptr;
-		float flMinDelta = 0.2f;
-		for (auto pRecord : vRecords)
+		else if (flDelta <= flMinDelta && (!pBest || flDelta < flMinDelta || pRecord->m_flSimTime > pBest->m_flSimTime))
 		{
-			if (pRecord->m_bInvalid)
-				continue;
-
-			const float flDelta = fabsf(flCorrect - TICKS_TO_TIME(iServerTick - TIME_TO_TICKS(pRecord->m_flSimTime)));
-			if (flDelta > flMinDelta)
-				continue;
-
 			flMinDelta = flDelta;
 			pBest = pRecord;
 		}
-		if (pBest)
-			vReturn.push_back(pBest);
 	}
+	if (!pOut)
+		return pBest;
+	auto& vReturn = *pOut;
+	if (vReturn.empty() && pBest)
+		vReturn.push_back(pBest);
 	else if (pLocal && vReturn.size() > 1)
 	{
 		const bool bPreferOnShot = Vars::Backtrack::PreferOnShot.Value;
@@ -261,88 +258,18 @@ void CBacktrack::GetValidRecords(const std::vector<TickRecord*>& vRecords, std::
 			});
 		}
 	}
+	return vReturn.empty() ? nullptr : vReturn.front();
+}
+
+void CBacktrack::GetValidRecords(const std::vector<TickRecord*>& vRecords, std::vector<TickRecord*>& vReturn, CTFPlayer* pLocal, bool bDistance, float flTimeMod)
+{
+	SelectRecords(static_cast<int>(vRecords.size()), [&](int i) { return vRecords[i]; }, &vReturn, pLocal, bDistance, flTimeMod);
 }
 
 void CBacktrack::GetValidRecords(CBaseEntity* pEntity, std::vector<TickRecord*>& vReturn, CTFPlayer* pLocal, bool bDistance, float flTimeMod)
 {
-	vReturn.clear();
 	auto pTrack = FindTrack(pEntity);
-	if (!pTrack || pTrack->Empty())
-		return;
-
-	auto pNetChan = I::EngineClient->GetNetChannelInfo();
-	if (!pNetChan)
-		return;
-
-	const float flCorrect = std::clamp(GetReal(MAX_FLOWS, false) + ROUND_TO_TICKS(GetFakeInterp()), 0.f, m_flMaxUnlag) + flTimeMod;
-	const int iServerTick = GetServerTick() + Vars::Backtrack::Offset.Value;
-	const float flWindow = GetWindow();
-	const int nCount = pTrack->Size();
-
-	if (!F::AntiCheatCompatibility.Active() && flWindow)
-	{
-		vReturn.reserve(nCount);
-		for (int i = 0; i < nCount; i++)
-		{
-			auto& tRecord = pTrack->At(i);
-			if (tRecord.m_bInvalid)
-				continue;
-
-			const float flDelta = flCorrect - TICKS_TO_TIME(iServerTick - TIME_TO_TICKS(tRecord.m_flSimTime));
-			if (fabsf(flDelta) > flWindow)
-				continue;
-
-			vReturn.push_back(&tRecord);
-		}
-	}
-
-	if (vReturn.empty())
-	{
-		TickRecord* pBest = nullptr;
-		float flMinDelta = 0.2f;
-		for (int i = 0; i < nCount; i++)
-		{
-			auto& tRecord = pTrack->At(i);
-			if (tRecord.m_bInvalid)
-				continue;
-
-			const float flDelta = fabsf(flCorrect - TICKS_TO_TIME(iServerTick - TIME_TO_TICKS(tRecord.m_flSimTime)));
-			if (flDelta > flMinDelta)
-				continue;
-
-			flMinDelta = flDelta;
-			pBest = &tRecord;
-		}
-		if (pBest)
-			vReturn.push_back(pBest);
-	}
-	else if (pLocal && vReturn.size() > 1)
-	{
-		const bool bPreferOnShot = Vars::Backtrack::PreferOnShot.Value;
-		if (bDistance)
-		{
-			const Vec3 vLocalOrigin = pLocal->m_vecOrigin();
-			std::sort(vReturn.begin(), vReturn.end(), [bPreferOnShot, vLocalOrigin](const TickRecord* a, const TickRecord* b) -> bool
-			{
-				if (bPreferOnShot && a->m_bOnShot != b->m_bOnShot)
-					return a->m_bOnShot > b->m_bOnShot;
-
-				return vLocalOrigin.DistToSqr(a->m_vOrigin) < vLocalOrigin.DistToSqr(b->m_vOrigin);
-			});
-		}
-		else
-		{
-			std::sort(vReturn.begin(), vReturn.end(), [bPreferOnShot, flCorrect, iServerTick](const TickRecord* a, const TickRecord* b) -> bool
-			{
-				if (bPreferOnShot && a->m_bOnShot != b->m_bOnShot)
-					return a->m_bOnShot > b->m_bOnShot;
-
-				const float flADelta = flCorrect - TICKS_TO_TIME(iServerTick - TIME_TO_TICKS(a->m_flSimTime));
-				const float flBDelta = flCorrect - TICKS_TO_TIME(iServerTick - TIME_TO_TICKS(b->m_flSimTime));
-				return fabsf(flADelta) < fabsf(flBDelta);
-			});
-		}
-	}
+	SelectRecords(pTrack ? pTrack->Size() : 0, [pTrack](int i) { return &pTrack->At(i); }, &vReturn, pLocal, bDistance, flTimeMod);
 }
 
 std::vector<TickRecord*> CBacktrack::GetValidRecords(std::vector<TickRecord*>& vRecords, CTFPlayer* pLocal, bool bDistance, float flTimeMod)
@@ -355,57 +282,13 @@ std::vector<TickRecord*> CBacktrack::GetValidRecords(std::vector<TickRecord*>& v
 TickRecord* CBacktrack::GetFirstValidRecord(CBaseEntity* pEntity)
 {
 	auto pTrack = FindTrack(pEntity);
-	if (!pTrack || pTrack->Empty())
-		return nullptr;
-
-	auto pNetChan = I::EngineClient->GetNetChannelInfo();
-	if (!pNetChan)
-		return nullptr;
-
-	const float flCorrect = std::clamp(GetReal(MAX_FLOWS, false) + ROUND_TO_TICKS(GetFakeInterp()), 0.f, m_flMaxUnlag);
-	const int iServerTick = GetServerTick() + Vars::Backtrack::Offset.Value;
-	const int nCount = pTrack->Size();
-
-	if (!F::AntiCheatCompatibility.Active() && GetWindow())
-	{
-		const float flWindow = GetWindow();
-		for (int i = 0; i < nCount; i++)
-		{
-			auto& tRecord = pTrack->At(i);
-			if (tRecord.m_bInvalid)
-				continue;
-
-			const float flDelta = flCorrect - TICKS_TO_TIME(iServerTick - TIME_TO_TICKS(tRecord.m_flSimTime));
-			if (fabsf(flDelta) > flWindow)
-				continue;
-
-			return &tRecord;
-		}
-	}
-
-	TickRecord* pBest = nullptr;
-	float flMinDelta = 0.2f;
-	for (int i = 0; i < nCount; i++)
-	{
-		auto& tRecord = pTrack->At(i);
-		if (tRecord.m_bInvalid)
-			continue;
-
-		const float flDelta = fabsf(flCorrect - TICKS_TO_TIME(iServerTick - TIME_TO_TICKS(tRecord.m_flSimTime)));
-		if (flDelta > flMinDelta)
-			continue;
-
-		flMinDelta = flDelta;
-		pBest = &tRecord;
-	}
-
-	return pBest;
+	return SelectRecords(pTrack ? pTrack->Size() : 0, [pTrack](int i) { return &pTrack->At(i); });
 }
 
 TickRecord* CBacktrack::GetLatestRecord(CBaseEntity* pEntity)
 {
 	auto pTrack = FindTrack(pEntity);
-	if (!pTrack || pTrack->Empty())
+	if (!pTrack || pTrack->Empty() || pTrack->Front().m_bInvalid)
 		return nullptr;
 
 	return &pTrack->Front();
@@ -422,7 +305,7 @@ static bool SetupFallbackHitboxBones(CBaseEntity* pEntity, TickRecord& tRecord)
 	const Vec3 vOldAbsOrigin = pPlayer->GetAbsOrigin();
 	const Vec3 vOldAbsAngles = pPlayer->GetAbsAngles();
 	pPlayer->SetAbsOrigin(pPlayer->m_vecOrigin());
-	pPlayer->SetAbsAngles(F::Resolver.GetBoneAngles(pPlayer));
+	pPlayer->SetAbsAngles(F::Resolver.GetBoneAngles(pPlayer, &tRecord.m_tDecision));
 
 	F::Backtrack.SetSettingUpBones(true);
 	bool bSetup = false;
@@ -441,10 +324,7 @@ static bool SetupFallbackHitboxBones(CBaseEntity* pEntity, TickRecord& tRecord)
 
 matrix3x4* CBacktrack::GetBones(CBaseEntity* pEntity)
 {
-	if (auto pTrack = FindTrack(pEntity); pTrack && !pTrack->Empty())
-		return pTrack->Front().m_aBones;
-
-	return SetupFallbackHitboxBones(pEntity, m_tRecord) ? m_tRecord.m_aBones : nullptr;
+	return GetBones(pEntity, FLT_MAX, 0.f);
 }
 
 matrix3x4* CBacktrack::GetBones(CBaseEntity* pEntity, float flOldCurrentTime, float flLerp)
@@ -453,15 +333,23 @@ matrix3x4* CBacktrack::GetBones(CBaseEntity* pEntity, float flOldCurrentTime, fl
 	if (!pTrack || pTrack->Empty())
 		return SetupFallbackHitboxBones(pEntity, m_tRecord) ? m_tRecord.m_aBones : nullptr;
 
+	const auto pSet = pEntity->As<CTFPlayer>()->GetAimHitboxSet();
+	if (!pSet)
+		return nullptr;
+	matrix3x4* pNewest = nullptr;
 	for (int i = 0; i < pTrack->Size(); i++)
 	{
 		auto& tRecord = pTrack->At(i);
-		if (tRecord.m_bInvalid)
+		if (tRecord.m_bInvalid || tRecord.m_pHitboxSet != pSet)
 			continue;
+		if (!pNewest)
+			pNewest = tRecord.m_aBones;
 		if (flOldCurrentTime - tRecord.m_flSimTime > flLerp)
 			return tRecord.m_aBones;
 	}
-	return pTrack->Front().m_aBones;
+	if (pNewest)
+		return pNewest;
+	return SetupFallbackHitboxBones(pEntity, m_tRecord) ? m_tRecord.m_aBones : nullptr;
 }
 
 void CBacktrack::MakeRecords(bool bBacktrackVisuals, bool bTeamBacktrackVisuals)
@@ -491,15 +379,21 @@ void CBacktrack::MakeRecords(bool bBacktrackVisuals, bool bTeamBacktrackVisuals)
 	{
 		auto pPlayer = pEntity->As<CTFPlayer>();
 		if (pPlayer->entindex() == iLocalIdx ||
-			pPlayer->IsDormant() || !pPlayer->IsAlive() || pPlayer->IsAGhost() ||
-			!H::Entities.GetDeltaTime(pPlayer->entindex()))
+			pPlayer->IsDormant() || !pPlayer->IsAlive() || pPlayer->IsAGhost())
 			continue;
 
 		if (!bNeedTeam && pPlayer->m_iTeamNum() == iLocalTeam)
 			continue;
 
 		auto& tTrack = GetOrCreateTrack(pPlayer);
+		if (!H::Entities.GetDeltaTime(pPlayer->entindex()))
+			continue;
+		const auto pSet = pPlayer->GetAimHitboxSet();
+		if (!tTrack.Empty() && tTrack.Front().m_pHitboxSet != pSet)
+			tTrack.Clear();
 		const float flSimTime = pPlayer->m_flSimulationTime();
+		if (!pSet || !std::isfinite(flSimTime))
+			continue;
 		if (!tTrack.Empty() && tTrack.Front().m_flSimTime >= flSimTime)
 		{
 			if ((pPlayer->m_vecOrigin() - tTrack.Front().m_vOrigin).Length2DSqr() > flTeleportDistSqr)
@@ -518,7 +412,8 @@ void CBacktrack::MakeRecords(bool bBacktrackVisuals, bool bTeamBacktrackVisuals)
 		const Vec3 vOldAbsOrigin = pPlayer->GetAbsOrigin();
 		const Vec3 vOldAbsAngles = pPlayer->GetAbsAngles();
 		const Vec3 vOrigin = pPlayer->m_vecOrigin();
-		const Vec3 vAngles = F::Resolver.GetBoneAngles(pPlayer);
+		const Vec3 vAngles = F::Resolver.GetBoneAngles(pPlayer, &tCurRecord.m_tDecision);
+		tCurRecord.m_pHitboxSet = pSet;
 		const bool bOriginDiff = vOldAbsOrigin != vOrigin;
 		const bool bAnglesDiff = vOldAbsAngles != vAngles;
 		if (bOriginDiff)
@@ -633,7 +528,7 @@ void CBacktrack::CleanRecords()
 		}
 
 		auto pPlayer = tTrack.m_pEntity->As<CTFPlayer>();
-		if (!pPlayer->IsPlayer() || !pPlayer->IsAlive() || pPlayer->IsAGhost())
+		if (!pPlayer->IsPlayer() || pPlayer->IsDormant() || !pPlayer->IsAlive() || pPlayer->IsAGhost())
 		{
 			tTrack.Clear();
 			return;
@@ -707,7 +602,7 @@ void CBacktrack::Store()
 	m_bAnyConsumer = bNeedHistory || Vars::Debug::DrawHitboxes.Value;
 
 	if (bNeedHistory)
-		m_flKeepWindow = std::min(m_flMaxUnlag, std::max(GetReal(MAX_FLOWS, false) + ROUND_TO_TICKS(GetFakeInterp()) + std::max(GetWindow(), 0.2f), G::Lerp) + 4.f * TICK_INTERVAL);
+		m_flKeepWindow = std::min(m_flMaxUnlag, std::max(GetCorrection() + RewindTolerance, G::Lerp) + 4.f * TICK_INTERVAL);
 	else
 		m_flKeepWindow = std::min(m_flMaxUnlag, std::max(G::Lerp + 4.f * TICK_INTERVAL, 0.1f));
 
@@ -726,6 +621,8 @@ void CBacktrack::ResolverUpdate(CBaseEntity* pEntity)
 		return;
 
 	TickRecord& tFront = pTrack->Front();
+	if (tFront.m_bInvalid || tFront.m_flSimTime != pPlayer->m_flSimulationTime() || tFront.m_pHitboxSet != pPlayer->GetAimHitboxSet())
+		return;
 
 	const bool bOldUpdating = G::UpdatingAnims;
 	const float flOldCurTime = I::GlobalVars->curtime;
@@ -741,7 +638,7 @@ void CBacktrack::ResolverUpdate(CBaseEntity* pEntity)
 	const Vec3 vOldAbsOrigin = pPlayer->GetAbsOrigin();
 	const Vec3 vOldAbsAngles = pPlayer->GetAbsAngles();
 	pPlayer->SetAbsOrigin(tFront.m_vOrigin);
-	pPlayer->SetAbsAngles(F::Resolver.GetBoneAngles(pPlayer));
+	pPlayer->SetAbsAngles(F::Resolver.GetBoneAngles(pPlayer, &tFront.m_tDecision));
 	pPlayer->InvalidateBoneCache();
 
 	const int iBoneMask = BONE_USED_BY_HITBOX | BONE_USED_BY_VERTEX_MASK;

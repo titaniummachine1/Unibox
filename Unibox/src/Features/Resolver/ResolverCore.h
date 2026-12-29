@@ -93,6 +93,8 @@ namespace ResolverCore
 		bool m_bPitchOpen = false;
 		EYawGuess m_eYaw = EYawGuess::Natural;
 		EPitchGuess m_ePitch = EPitchGuess::Flipped;
+		int m_iUserID = -1;
+		int m_iSpawnCounter = -1;
 	};
 
 	struct Player_t
@@ -147,7 +149,7 @@ namespace ResolverCore
 		}
 
 		bool YawOpen() const { return !m_bManualYaw && m_tLast.m_flSpeed <= kMovingSpeed && Choking(); }
-		bool PitchOpen() const { return !m_bManualPitch && !m_bSniperDot && IsFakePitch(m_tLast.m_flEyePitch); }
+		bool PitchOpen() const { return !m_bManualPitch && !m_bManualPitchInverse && !m_bSniperDot && IsFakePitch(m_tLast.m_flEyePitch); }
 
 		Decision_t Resolve(float flViewerYaw, bool bResolveYaw, bool bResolvePitch) const
 		{
@@ -194,26 +196,28 @@ namespace ResolverCore
 
 		void Result(const Decision_t& tShot, bool bHit)
 		{
+			const bool bPitch = tShot.m_bPitchOpen && !m_bManualPitch && !m_bManualPitchInverse && !m_bSniperDot;
+			const bool bYaw = tShot.m_bYawOpen && !m_bManualYaw;
 			if (bHit)
 			{
-				if (tShot.m_bPitchOpen)
+				if (bPitch)
 					Confirm(m_aPitchScore, m_iPitchGuess, m_bPitchLocked, m_iPitchStrikes, static_cast<int>(tShot.m_ePitch));
-				if (tShot.m_bYawOpen)
+				if (bYaw)
 					Confirm(m_aYawScore, m_iYawGuess, m_bYawLocked, m_iYawStrikes, static_cast<int>(tShot.m_eYaw));
 				return;
 			}
 
-			if (tShot.m_bPitchOpen)
+			if (bPitch)
 			{
 				if (static_cast<int>(tShot.m_ePitch) != m_iPitchGuess)
 					return;
 				if (!Reject(m_aPitchScore, m_iPitchGuess, m_bPitchLocked, m_iPitchStrikes))
 					return;
-				if (tShot.m_bYawOpen && !RoundComplete(m_aPitchScore))
+				if (bYaw && !RoundComplete(m_aPitchScore))
 					return;
 			}
 
-			if (tShot.m_bYawOpen && static_cast<int>(tShot.m_eYaw) == m_iYawGuess)
+			if (bYaw && static_cast<int>(tShot.m_eYaw) == m_iYawGuess)
 				Reject(m_aYawScore, m_iYawGuess, m_bYawLocked, m_iYawStrikes);
 		}
 
@@ -229,6 +233,8 @@ namespace ResolverCore
 		template <size_t N> static void Confirm(std::array<int, N>& aScore, int& iGuess, bool& bLocked, int& iStrikes, int iHitGuess)
 		{
 			aScore[iHitGuess] = std::min(aScore[iHitGuess] + 2, kScoreLimit);
+			if (bLocked && iGuess != iHitGuess)
+				return;
 			iGuess = iHitGuess;
 			bLocked = true;
 			iStrikes = 0;

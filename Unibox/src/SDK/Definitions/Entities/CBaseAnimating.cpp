@@ -420,10 +420,11 @@ mstudiohitboxset_t* CBaseAnimating::GetAimHitboxSet()
 		if (pSpyHDR)
 			pHDR = pSpyHDR;
 	}
-	if (!pHDR)
+	const int iSet = m_nHitboxSet();
+	if (!pHDR || iSet < 0 || iSet >= pHDR->numhitboxsets)
 		return nullptr;
 
-	return pHDR->pHitboxSet(m_nHitboxSet());
+	return pHDR->pHitboxSet(iSet);
 }
 
 int CBaseAnimating::GetHitboxGroup(int nHitbox)

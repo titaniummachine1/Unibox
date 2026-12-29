@@ -2,6 +2,7 @@
 #include "../../SDK/SDK.h"
 #include "../ImGui/IndicatorCache.h"
 #include "../BoneReconst/BoneReconst.h"
+#include "../Resolver/ResolverCore.h"
 #include <optional>
 
 struct PacketRecord_t
@@ -85,6 +86,8 @@ struct TickRecord
 	float m_flModelScale = 1.f;
 	matrix3x4 m_aBones[MAXSTUDIOBONES];
 	BoneReconst::Pose_t m_tPose = {};
+	ResolverCore::Decision_t m_tDecision = {};
+	const mstudiohitboxset_t* m_pHitboxSet = nullptr;
 	std::shared_ptr<std::array<matrix3x4, MAXSTUDIOBONES>> m_pRenderBones = {};
 
 	matrix3x4* GetRenderBones() { return m_pRenderBones ? m_pRenderBones->data() : m_aBones; }
@@ -94,6 +97,8 @@ struct PlayerTrack_t
 {
 	CBaseEntity* m_pEntity = nullptr;
 	int m_iEntIndex = -1;
+	int m_iHandle = -1;
+	int m_iSpawnCounter = -1;
 	std::vector<TickRecord> m_vRing = {};
 	int m_iHead = 0;
 	int m_iCount = 0;
@@ -188,7 +193,9 @@ private:
 	static constexpr int MAX_TRACK_PLAYERS = 102;
 
 	PlayerTrack_t* FindTrack(CBaseEntity* pEntity);
-	PlayerTrack_t& GetOrCreateTrack(CBaseEntity* pEntity);
+	PlayerTrack_t& GetOrCreateTrack(CTFPlayer* pPlayer);
+	template<class At> TickRecord* SelectRecords(int iCount, At at, std::vector<TickRecord*>* pOut = nullptr,
+		CTFPlayer* pLocal = nullptr, bool bDistance = false, float flTimeMod = 0.f);
 
 	void MakeRecords(bool bBacktrackVisuals, bool bTeamBacktrackVisuals);
 	void CleanRecords();
@@ -247,6 +254,9 @@ public:
 	float GetFakeLatency();
 	float GetFakeInterp();
 	float GetWindow();
+	static constexpr float RewindTolerance = 0.2f;
+	float GetCorrection();
+	bool CanRewind(int iTick);
 	void SetLerp();
 	int GetServerTick();
 	int GetRewindTick(float flTimeMod = 0.f);

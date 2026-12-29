@@ -39,7 +39,8 @@ CrosshairRecord_t CAimbotGlobal::GetCrosshairRecord(CTFPlayer* pLocal, CBaseEnti
 
 	for (auto pRecord : vRecords)
 	{
-		if (!pRecord || !std::isfinite(pRecord->m_flModelScale) || pRecord->m_flModelScale <= 0.f)
+		if (!pRecord || pRecord->m_bInvalid || pRecord->m_pHitboxSet != pSet
+			|| !std::isfinite(pRecord->m_flModelScale) || pRecord->m_flModelScale <= 0.f)
 			continue;
 
 		for (int i = 0; i < pSet->numhitboxes; i++)
@@ -48,8 +49,11 @@ CrosshairRecord_t CAimbotGlobal::GetCrosshairRecord(CTFPlayer* pLocal, CBaseEnti
 			if (!pBox || pBox->bone < 0 || pBox->bone >= MAXSTUDIOBONES)
 				continue;
 
+			Math::OBBAxes_t tAxes;
+			Vec3 vScale;
 			float flDist = 0.f;
-			if (!Math::RayToOBB(vOrigin, vUnitDirection, pBox->bbmin, pBox->bbmax, pRecord->m_aBones[pBox->bone], pRecord->m_flModelScale, &flDist)
+			if (!tAxes.Prepare(pRecord->m_aBones[pBox->bone], &vScale)
+				|| !Math::RayToOBB(vOrigin, vUnitDirection, pBox->bbmin * vScale, pBox->bbmax * vScale, tAxes, &flDist)
 				|| flDist > flRange || flDist >= tBest.m_flDist)
 				continue;
 
@@ -228,14 +232,16 @@ bool CAimbotGlobal::PlayerBoneInFOV(CTFPlayer* pTarget, const Vec3& vLocalPos, c
 			continue;
 
 		auto pBox = pSet->pHitbox(nHitbox);
-		if (!pBox)
+		if (!pBox || pBox->bone < 0 || pBox->bone >= MAXSTUDIOBONES)
 			continue;
 
 		Vec3 vCurPos;
 		Math::VectorTransform((pBox->bbmin + pBox->bbmax) * 0.5f, aBones[pBox->bone], vCurPos);
 		const Vec3 vDelta = vCurPos - vLocalPos;
 		const float flDistSqr = vDelta.LengthSqr();
-		const float flDot = flDistSqr > 0.f ? vLocalForward.Dot(vDelta) / sqrtf(flDistSqr) : 1.f;
+		if (!std::isfinite(flDistSqr) || flDistSqr <= 0.f)
+			continue;
+		const float flDot = vLocalForward.Dot(vDelta) / sqrtf(flDistSqr);
 
 		if (flDot > flBestDot)
 		{

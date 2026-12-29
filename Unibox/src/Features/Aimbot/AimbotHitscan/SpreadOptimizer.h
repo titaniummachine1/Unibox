@@ -17,6 +17,8 @@ private:
 
 	struct Rect_t
 	{
+		Math::OBBAxes_t m_tAxes = {};
+		Vec3 m_vMins = {}, m_vMaxs = {};
 		float m_flLowU = 0.f, m_flLowV = 0.f;
 		float m_flHighU = 0.f, m_flHighV = 0.f;
 		bool m_bValid = false;
@@ -56,10 +58,7 @@ private:
 	bool m_bPrior = false;
 
 	ITraceFilter* m_pTraceFilter = nullptr;
-	const matrix3x4* m_aBones = nullptr;
-	const mstudiohitboxset_t* m_pSet = nullptr;
 	int m_iHitboxes = 0;
-	float m_flModelScale = 1.f;
 
 	Vec3 m_vEye = {};
 	Vec3 m_vCentre = {};
