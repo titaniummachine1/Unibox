@@ -169,12 +169,14 @@ int main() {
         assert(g.m_vNodeKeep[hitNode] == 1);
     }
 
-    // 6. Off-mesh destination clips cleanly to closest kept point within 128 hu fallback, rejects 500 hu outside.
+    // 6. Tight XY snap (48 hu): a goal just past the eroded edge clips cleanly;
+    //    a point far past a cut/edge (110+ hu) fails closed so blocked regions stay unreachable.
     {
         g.m_activeDoors.clear();
         std::vector<NavV2Waypoint_t> clipPath;
-        assert(g.FindPath({30,30,0}, {280,30,0}, clipPath) && !clipPath.empty()); // 110 hu past east tri diagonal -> clips!
+        assert(g.FindPath({30,30,0}, {210,30,0}, clipPath) && !clipPath.empty()); // ~28 hu from hypotenuse (190,10) -> clips!
         assert(clipPath.back().pos.x <= 200.1f);
+        assert(!g.FindPath({30,30,0}, {280,30,0}, clipPath)); // 110 hu past edge/cut -> fails closed!
         assert(!g.FindPath({30,30,0}, {700,30,0}, clipPath)); // 500+ hu outside -> rejected!
     }
 

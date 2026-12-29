@@ -887,13 +887,14 @@ bool CNavEngineV2::FindPathImpl(const Vector& start, const Vector& goal, std::ve
 	uint32_t src, dst;
 	Vector a, b;
 	// Goal positions can be model centers above their walkable floor (e.g. a
-	// payload cart origin ~97hu above the track) or slightly outside the 24hu
-	// eroded navmesh border. Try the tight snap first, then wider fallbacks.
+	// payload cart origin ~97hu above the track). Try the normal drop window
+	// first, then a downward-only fallback for elevated world objectives.
+	// Keep XY snap tight (48hu) so cut-away/blocked regions fail closed instead
+	// of silently snapping onto an adjacent floor across a cut gap.
 	if (!snap(start, src, a)) return false;
 	const int iStartPad = fPadIndexForNavNode(src);
 	if (!snap(goal, dst, b, 72.f, UINT32_MAX, iStartPad, true)
-		&& !snap(goal, dst, b, 256.f, UINT32_MAX, iStartPad, true)
-		&& !snap(goal, dst, b, 256.f, UINT32_MAX, iStartPad, true, 128.f))
+		&& !snap(goal, dst, b, 256.f, UINT32_MAX, iStartPad, true))
 		return false;
 	{
 		const bool bStartPad = fPadIndexForNavNode(src) >= 0;
