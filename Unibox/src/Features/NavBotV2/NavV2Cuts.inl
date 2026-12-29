@@ -38,23 +38,27 @@ bool CNavEngineV2::DoorTopologyUsable() const
 		return false;
 	if (!DoorTopologyRevisionCurrent())
 		return false;
-	const auto required = RequiredActiveDoorways();
 	const auto& published = m_cutGraph ? m_cutGraph->m_activeDoors : m_activeDoors;
-	if (required.size() != published.size())
-		return false;
-	for (size_t i = 0; i < required.size(); ++i)
+	size_t uPub = 0;
+	for (size_t i = 0; i < m_doorways.size(); ++i)
 	{
-		const auto& a = required[i];
-		const auto& b = published[i];
-		if (a.doorIndex != b.doorIndex
-			|| (a.geometry.center - b.geometry.center).Length() >= 2.f
-			|| (a.geometry.pane.mins - b.geometry.pane.mins).Length() >= 2.f
-			|| (a.geometry.pane.maxs - b.geometry.pane.maxs).Length() >= 2.f
-			|| (a.geometry.normal - b.geometry.normal).Length() >= 0.01f
-			|| std::fabs(a.geometry.halfWidth - b.geometry.halfWidth) >= 0.5f)
+		const bool bPermittedBoth = m_doorAccess[i].directions
+			== (kNavV2DoorFromNegative | kNavV2DoorFromPositive);
+		if (bPermittedBoth)
+			continue;
+		if (uPub >= published.size())
+			return false;
+		const auto& a = m_doorways[i];
+		const auto& b = published[uPub++];
+		if (uint32_t(i) != b.doorIndex
+			|| (a.center - b.geometry.center).Length() >= 2.f
+			|| (a.pane.mins - b.geometry.pane.mins).Length() >= 2.f
+			|| (a.pane.maxs - b.geometry.pane.maxs).Length() >= 2.f
+			|| (a.normal - b.geometry.normal).Length() >= 0.01f
+			|| std::fabs(a.halfWidth - b.geometry.halfWidth) >= 0.5f)
 			return false;
 	}
-	return true;
+	return uPub == published.size();
 }
 
 std::unique_ptr<CNavEngineV2> CNavEngineV2::CutGraph(const CNavEngineV2* prev,

@@ -1572,6 +1572,7 @@ struct CNavEngineV2::V2PathWorker_t
 		std::vector<NavV2HazardBox_t> m_vDynamicHazards;
 		std::vector<DoorAccess_t> m_vDoorAccess;
 		int m_iLocalTeam = 0;
+		std::shared_ptr<std::atomic<bool>> m_pCancel;
 	};
 
 	std::thread m_tThread;
@@ -1715,6 +1716,8 @@ struct CNavEngineV2::V2PathWorker_t
 				{
 					oReach = std::move(*m_oPendingReach);
 					m_oPendingReach.reset();
+					oReach->m_pCancel = std::make_shared<std::atomic<bool>>(false);
+					m_pActiveCancel = oReach->m_pCancel;
 					m_bBusyOnBase.store(oReach->m_bOnBase, std::memory_order_release);
 				}
 				else
@@ -1772,8 +1775,9 @@ struct CNavEngineV2::V2PathWorker_t
 				tRes.m_uRevision = tReq.m_uRevision;
 				tRes.m_vStart = tReq.m_vStart;
 				tRes.m_vReachable.assign(tReq.m_vGoals.size(), 0);
+				bool bCancelled = tReq.m_pCancel && tReq.m_pCancel->load(std::memory_order_relaxed);
 				const CNavEngineV2* pGraph = tReq.m_pCutSnapshot ? tReq.m_pCutSnapshot.get() : tReq.m_pOwner;
-				if (pGraph && pGraph->IsReady() && pGraph->m_uNodeCount
+				if (!bCancelled && pGraph && pGraph->IsReady() && pGraph->m_uNodeCount
 					&& tReq.m_vDoorAccess.size() == pGraph->m_uDoorRegistryCount)
 				{
 					uint32_t src = kNavV2NoNode;
@@ -1810,7 +1814,7 @@ struct CNavEngineV2::V2PathWorker_t
 							std::vector<float> vCosts;
 							if (pGraph->ComputeCostFieldImpl(tReq.m_vStart, vCosts,
 								tReq.m_vStaticHazards, tReq.m_vDynamicHazards, tReq.m_iLocalTeam,
-								tReq.m_vDoorAccess, FLT_MAX, nullptr, vTargetNodes))
+								tReq.m_vDoorAccess, FLT_MAX, tReq.m_pCancel.get(), vTargetNodes))
 							{
 								for (size_t i = 0; i < vGoalNodes.size(); ++i)
 								{
@@ -1821,6 +1825,7 @@ struct CNavEngineV2::V2PathWorker_t
 							}
 							else
 							{
+								bCancelled = tReq.m_pCancel && tReq.m_pCancel->load(std::memory_order_relaxed);
 								tRes.m_bOk = false;
 							}
 						}
@@ -1828,10 +1833,22 @@ struct CNavEngineV2::V2PathWorker_t
 				}
 				{
 					std::lock_guard<std::mutex> lock(m_tPendingMutex);
+					if (m_pActiveCancel == tReq.m_pCancel)
+						m_pActiveCancel.reset();
 					m_bBusyOnBase.store(false, std::memory_order_release);
+					// Resume a preempted reachability pass after higher-priority path work
+					// unless a newer reachability request or shutdown superseded it.
+					if (bCancelled && m_bRunning.load(std::memory_order_acquire) && !m_oPendingReach)
+					{
+						tReq.m_pCancel.reset();
+						m_oPendingReach = std::move(tReq);
+					}
 				}
-				std::lock_guard<std::mutex> lock(m_tCompletedMutex);
-				m_oCompletedReach = std::move(tRes);
+				if (!bCancelled)
+				{
+					std::lock_guard<std::mutex> lock(m_tCompletedMutex);
+					m_oCompletedReach = std::move(tRes);
+				}
 			}
 		}
 	}
@@ -1882,7 +1899,9 @@ bool CNavEngineV2::SubmitPath(uint64_t uRequestId, uint64_t uWorldGeneration, co
 	}
 	tReq.m_vStaticHazards = m_vStaticHazards;
 	tReq.m_vDynamicHazards = m_vDynamicHazards;
-	tReq.m_vDoorAccess = m_doorAccess;
+	tReq.m_vDoorAccess.resize(m_doorAccess.size());
+	for (size_t i = 0; i < m_doorAccess.size(); ++i)
+		tReq.m_vDoorAccess[i].directions = m_doorAccess[i].directions;
 	tReq.m_vFloors = m_floors;
 	tReq.m_iLocalTeam = m_iLocalTeam;
 	return m_pPathWorker->Submit(std::move(tReq));
@@ -1911,7 +1930,9 @@ bool CNavEngineV2::SubmitReachability(const Vector& vStart, const std::vector<Ve
 	}
 	tReq.m_vStaticHazards = m_vStaticHazards;
 	tReq.m_vDynamicHazards = m_vDynamicHazards;
-	tReq.m_vDoorAccess = m_doorAccess;
+	tReq.m_vDoorAccess.resize(m_doorAccess.size());
+	for (size_t i = 0; i < m_doorAccess.size(); ++i)
+		tReq.m_vDoorAccess[i].directions = m_doorAccess[i].directions;
 	tReq.m_iLocalTeam = m_iLocalTeam;
 	return m_pPathWorker->SubmitReach(std::move(tReq));
 }
