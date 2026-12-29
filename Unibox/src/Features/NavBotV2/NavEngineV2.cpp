@@ -1773,19 +1773,57 @@ struct CNavEngineV2::V2PathWorker_t
 				tRes.m_vStart = tReq.m_vStart;
 				tRes.m_vReachable.assign(tReq.m_vGoals.size(), 0);
 				const CNavEngineV2* pGraph = tReq.m_pCutSnapshot ? tReq.m_pCutSnapshot.get() : tReq.m_pOwner;
-				std::vector<float> vCosts;
-				if (pGraph && pGraph->ComputeCostFieldImpl(tReq.m_vStart, vCosts,
-					tReq.m_vStaticHazards, tReq.m_vDynamicHazards, tReq.m_iLocalTeam, tReq.m_vDoorAccess))
+				if (pGraph && pGraph->IsReady() && pGraph->m_uNodeCount
+					&& tReq.m_vDoorAccess.size() == pGraph->m_uDoorRegistryCount)
 				{
-					tRes.m_bOk = true;
-					for (size_t i = 0; i < tReq.m_vGoals.size(); ++i)
+					uint32_t src = kNavV2NoNode;
+					Vector a{};
+					if (pGraph->SnapToRoutingSurface(tReq.m_vStart, src, a))
 					{
-						uint32_t dst = kNavV2NoNode;
-						Vector b{};
-						if ((pGraph->SnapToRoutingSurface(tReq.m_vGoals[i], dst, b, 72.f, UINT32_MAX, -1, true)
-								|| pGraph->SnapToRoutingSurface(tReq.m_vGoals[i], dst, b, 256.f, UINT32_MAX, -1, true))
-							&& dst < vCosts.size() && std::isfinite(vCosts[dst]))
-							tRes.m_vReachable[i] = 1;
+						tRes.m_bOk = true;
+						std::vector<uint32_t> vGoalNodes(tReq.m_vGoals.size(), kNavV2NoNode);
+						std::vector<uint32_t> vTargetNodes;
+						vTargetNodes.reserve(tReq.m_vGoals.size());
+						const int iStartPad = NavV2AttachedPadOwner(pGraph->m_pAttachedRuntime.get(), src);
+						for (size_t i = 0; i < tReq.m_vGoals.size(); ++i)
+						{
+							uint32_t dst = kNavV2NoNode;
+							Vector b{};
+							if (!pGraph->SnapToRoutingSurface(tReq.m_vGoals[i], dst, b, 72.f, UINT32_MAX, iStartPad, true)
+								&& !pGraph->SnapToRoutingSurface(tReq.m_vGoals[i], dst, b, 256.f, UINT32_MAX, iStartPad, true))
+								continue;
+							const bool bStartPad = iStartPad >= 0;
+							const bool bDstPad = NavV2AttachedPadOwner(pGraph->m_pAttachedRuntime.get(), dst) >= 0;
+							const bool bPotential = (!bStartPad && !bDstPad
+									&& src < pGraph->m_vNodeComp.size() && dst < pGraph->m_vNodeComp.size()
+									&& pGraph->m_vNodeComp[src] == pGraph->m_vNodeComp[dst])
+								|| src == dst
+								|| (pGraph->m_pAttachedRuntime != nullptr);
+							if (!bPotential)
+								continue;
+							vGoalNodes[i] = dst;
+							vTargetNodes.push_back(dst);
+						}
+						// Skip Dijkstra completely if every goal is off-mesh or disconnected.
+						if (!vTargetNodes.empty())
+						{
+							std::vector<float> vCosts;
+							if (pGraph->ComputeCostFieldImpl(tReq.m_vStart, vCosts,
+								tReq.m_vStaticHazards, tReq.m_vDynamicHazards, tReq.m_iLocalTeam,
+								tReq.m_vDoorAccess, FLT_MAX, nullptr, vTargetNodes))
+							{
+								for (size_t i = 0; i < vGoalNodes.size(); ++i)
+								{
+									const uint32_t dst = vGoalNodes[i];
+									if (dst != kNavV2NoNode && dst < vCosts.size() && std::isfinite(vCosts[dst]))
+										tRes.m_vReachable[i] = 1;
+								}
+							}
+							else
+							{
+								tRes.m_bOk = false;
+							}
+						}
 					}
 				}
 				{

@@ -459,7 +459,8 @@ private:
 	bool ComputeCostFieldImpl(const Vector& vStart, std::vector<float>& vOutCosts,
 		const std::vector<NavV2HazardBox_t>& vStatic, const std::vector<NavV2HazardBox_t>& vDynamic,
 		int iLocalTeam, const std::vector<DoorAccess_t>& access, float flMaxCost = FLT_MAX,
-		const std::atomic<bool>* pCancel = nullptr) const;
+		const std::atomic<bool>* pCancel = nullptr,
+		std::span<const uint32_t> vTargetNodes = {}) const;
 	bool FindPathImpl(const Vector& start, const Vector& goal, std::vector<NavV2Waypoint_t>& path,
 		const std::vector<NavV2HazardBox_t>& vStatic, const std::vector<NavV2HazardBox_t>& vDynamic, int iLocalTeam,
 		const std::vector<DoorAccess_t>& access, const std::atomic<bool>* pCancel = nullptr) const;

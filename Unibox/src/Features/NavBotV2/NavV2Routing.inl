@@ -276,7 +276,8 @@ void CNavEngineV2::EnsureBaseRouting()
 bool CNavEngineV2::ComputeCostFieldImpl(const Vector& vStart, std::vector<float>& vOutCosts,
 	const std::vector<NavV2HazardBox_t>& vStaticHazards, const std::vector<NavV2HazardBox_t>& vDynamicHazards,
 	int iLocalTeam, const std::vector<DoorAccess_t>& access, float flMaxCost,
-	const std::atomic<bool>* pCancel) const
+	const std::atomic<bool>* pCancel,
+	std::span<const uint32_t> vTargetNodes) const
 {
 	vOutCosts.clear();
 	if (access.size() != m_uDoorRegistryCount)
@@ -289,6 +290,21 @@ bool CNavEngineV2::ComputeCostFieldImpl(const Vector& vStart, std::vector<float>
 		return false;
 
 	vOutCosts.assign(m_uNodeCount, std::numeric_limits<float>::infinity());
+	// Optional target set: stop Dijkstra as soon as all requested nodes are settled
+	// instead of expanding the rest of the reachable component.
+	const bool bHasTargets = !vTargetNodes.empty();
+	std::vector<uint32_t> vRemaining;
+	if (bHasTargets)
+	{
+		vRemaining.reserve(vTargetNodes.size());
+		for (uint32_t uTarget : vTargetNodes)
+			if (uTarget < m_uNodeCount)
+				vRemaining.push_back(uTarget);
+		std::sort(vRemaining.begin(), vRemaining.end());
+		vRemaining.erase(std::unique(vRemaining.begin(), vRemaining.end()), vRemaining.end());
+		if (vRemaining.empty())
+			return true;
+	}
 	struct NodeHeapItem_t { float m_flCost; uint32_t m_uNode; };
 	static thread_local std::vector<NodeHeapItem_t> vHeap;
 	static thread_local std::vector<Vector> vNodePos;
@@ -315,6 +331,16 @@ bool CNavEngineV2::ComputeCostFieldImpl(const Vector& vStart, std::vector<float>
 			continue;
 		if (cur.m_flCost > flMaxCost)
 			break;
+		if (bHasTargets)
+		{
+			auto it = std::lower_bound(vRemaining.begin(), vRemaining.end(), n);
+			if (it != vRemaining.end() && *it == n)
+			{
+				vRemaining.erase(it);
+				if (vRemaining.empty())
+					break;
+			}
+		}
 		const Vector p = vNodePos[n];
 		const float flSrcScale = tri(n).m_iArea == kNavV2AreaCrouch ? 1.5f : 1.f;
 		NavV2ForEachOutgoingArc(n, m_uNodeCount, m_offsets, m_arcs, m_pAttachedRuntime.get(),
