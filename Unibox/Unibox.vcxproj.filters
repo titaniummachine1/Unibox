@@ -509,6 +509,7 @@
     <ClInclude Include="src\Features\NavBot\NavCheckpoint.h" />
     <ClInclude Include="src\Features\NavBot\NavDoorWake.h" />
     <ClInclude Include="src\Features\NavBot\NavPathOptions.h" />
+    <ClInclude Include="src\Features\NavBot\NavSteering.h" />
     <ClInclude Include="src\Features\NavBot\NavViewControl.h" />
     <ClInclude Include="src\Features\NavBotV2\NavEngineV2.h" />
     <ClInclude Include="src\Features\NavBotV2\NavEngineV2Config.h" />

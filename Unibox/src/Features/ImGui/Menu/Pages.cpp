@@ -1454,7 +1454,7 @@ static void MiscBots()
 		FToggle(NavEngine::PathInSetup);
 		FTooltip("Allow pathing and jobs during setup time; shared by both nav engines.");
 		FToggle(NavEngine::AccurateMovement);
-		FTooltip("Compensate for sideways drift while following a path.");
+		FTooltip("Correct sideways drift, track moving waypoints and brake at stationary destinations.");
 		FColorPicker(Vars::Colors::NavbotPath, FColorPickerEnum::Full);
 		FTooltip("Active route and path marker color.");
 		Subheader("Hazards & stuck");

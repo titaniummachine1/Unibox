@@ -3,8 +3,27 @@
 #include "PathFunnel.h"
 #include "NavPathOptions.h"
 #include "NavCheckpoint.h"
+#include "NavSteering.h"
 #include "NavDoorWake.h"
 #include "../NavBotV2/NavEngineV2.h"
+#include "PathWorker.h"
+#include "Hazards.h"
+#include "Jobs/NavBotJobs.h"
+#include "Objectives.h"
+#include "NavBotCore.h"
+#include "../Configs/Configs.h"
+#include "../Ticks/Ticks.h"
+#include "../Misc/Misc.h"
+#include "BotUtils.h"
+#include "Generator/NavAutogen.h"
+#include "../FollowBot/FollowBot.h"
+#include "../Simulation/MovementSimulation/MovementSimulation.h"
+#include <chrono>
+#include <cstdlib>
+#include <fstream>
+#include <numeric>
+#include <unordered_map>
+
 static uint32_t s_v2RouteRevision = 0;
 
 namespace
@@ -69,22 +88,6 @@ namespace NavPathOptions
 		return F::NavEngine.NavTo(vDestination, ePriority, bShouldRepath, bIgnoreTraces);
 	}
 }
-#include "PathWorker.h"
-#include "Hazards.h"
-#include "Jobs/NavBotJobs.h"
-#include "Objectives.h"
-#include "NavBotCore.h"
-#include "../Configs/Configs.h"
-#include "../Ticks/Ticks.h"
-#include "../Misc/Misc.h"
-#include "BotUtils.h"
-#include "Generator/NavAutogen.h"
-#include "../FollowBot/FollowBot.h"
-#include <chrono>
-#include <cstdlib>
-#include <fstream>
-#include <numeric>
-#include <unordered_map>
 
 static uint32_t GetSeededValue(uint64_t uSeed, uint32_t uDomain)
 {
@@ -232,39 +235,86 @@ static bool DoorPassableByHull(CTFPlayer* pLocal, CBaseEntity* pDoor, const Bloc
 	return fSweep(vA, vB) && fSweep(vB, vA);
 }
 
-// One-tick zero-input coast position for accurate movement: pure math, no
-// traces or simulation storage. Ground uses the engine friction formula; air
-// keeps horizontal velocity (gravity only changes Z, irrelevant for steering).
-static Vector ComputeCoastOrigin(CTFPlayer* pLocal, const Vector& vOrigin, const Vector& vVelocity)
+struct GroundMotion_t
 {
-	if (!pLocal || !Vars::Misc::Movement::NavEngine::AccurateMovement.Value)
-		return vOrigin;
+	Vector drift;
+	float friction, stopSpeed, accel, surface, dt;
+};
 
-	const float flDt = I::GlobalVars ? I::GlobalVars->interval_per_tick : (1.f / 66.f);
-	Vector vVel = vVelocity;
-	vVel.z = 0.f;
-	if (pLocal->OnSolid() && pLocal->m_nWaterLevel() < 2)
-	{
-		static ConVar* pFriction = H::ConVars.FindVar("sv_friction");
-		static ConVar* pStopSpeed = H::ConVars.FindVar("sv_stopspeed");
-		const float flFriction = pFriction ? pFriction->GetFloat() : 4.f;
-		const float flStopSpeed = pStopSpeed ? pStopSpeed->GetFloat() : 100.f;
-		const float flSurface = pLocal->InCond(TF_COND_LOST_FOOTING) ? 0.1f : 1.f;
-		const float flSpeed = vVel.Length();
-		if (flSpeed >= 0.1f)
-		{
-			const float flControl = std::max(flSpeed, flStopSpeed);
-			const float flNewSpeed = std::max(0.f, flSpeed - flControl * flFriction * flSurface * flDt);
-			if (flNewSpeed != flSpeed)
-				vVel *= flNewSpeed / flSpeed;
-		}
-	}
-	return vOrigin + vVel * flDt;
+static GroundMotion_t GroundMotion(CTFPlayer* pLocal)
+{
+	static auto sv_friction = H::ConVars.FindVar("sv_friction");
+	static auto sv_stopspeed = H::ConVars.FindVar("sv_stopspeed");
+	static auto sv_accelerate = H::ConVars.FindVar("sv_accelerate");
+	const float dt = I::GlobalVars->interval_per_tick;
+	const float surface = pLocal->m_surfaceFriction();
+	const float friction = sv_friction ? sv_friction->GetFloat() : 4.f;
+	const float stopSpeed = sv_stopspeed ? sv_stopspeed->GetFloat() : 100.f;
+	const float accel = sv_accelerate ? sv_accelerate->GetFloat() : 10.f;
+	return { NavSteering::GroundVelocity(pLocal->m_vecVelocity(), friction * surface, stopSpeed, dt),
+		friction, stopSpeed, accel, surface, dt };
 }
 
-static void WalkToAccurate(CUserCmd* pCmd, CTFPlayer* pLocal, const Vector& vOrigin, const Vector& vVelocity, const Vector& vTo, float flScale = 1.f)
+static Vector AccurateWalkDirection(CTFPlayer* pLocal, const Vector& vDelta, float flScale, bool bJump,
+	const Vector& vTargetVelocity)
 {
-	SDK::WalkTo(pCmd, pLocal, ComputeCoastOrigin(pLocal, vOrigin, vVelocity), vTo, flScale);
+	const float flDt = I::GlobalVars->interval_per_tick;
+	const float flSurface = pLocal->m_surfaceFriction();
+	const float flWish = std::min(450.f * flScale, pLocal->m_flMaxspeed());
+	if (flWish <= 0.f || flSurface <= 0.f || flDt <= 0.f)
+		return vDelta.Normalized2D();
+	const Vector vVelocity = pLocal->m_vecVelocity();
+	// Solve in the target frame without changing Source's player-relative speed cap.
+	const Vector vBase = pLocal->m_vecBaseVelocity() - vTargetVelocity;
+	if (pLocal->m_nWaterLevel() >= 2)
+	{
+		// WaterMove limits gain by remaining swim speed, not by projection.
+		static auto sv_friction = H::ConVars.FindVar("sv_friction");
+		static auto sv_accelerate = H::ConVars.FindVar("sv_accelerate");
+		const float flFriction = sv_friction ? sv_friction->GetFloat() : 4.f;
+		const float flAccel = sv_accelerate ? sv_accelerate->GetFloat() : 10.f;
+		const Vector vDrift = vVelocity * std::max(0.f, 1.f - flFriction * flSurface * flDt);
+		const float flSwim = flWish * 0.8f;
+		const float flGain = std::min(flAccel * flSwim * flDt * flSurface, flSwim - vDrift.Length());
+		return NavSteering::Align(vDelta, vDrift, flGain, FLT_MAX, vBase);
+	}
+	if (bJump || !pLocal->IsOnGround())
+	{
+		static auto sv_airaccelerate = H::ConVars.FindVar("sv_airaccelerate");
+		static auto tf_movement_aircurrent_aircontrol_mult = H::ConVars.FindVar("tf_movement_aircurrent_aircontrol_mult");
+		float flAirAccel = sv_airaccelerate ? sv_airaccelerate->GetFloat() : 10.f;
+		if (tf_movement_aircurrent_aircontrol_mult && pLocal->InCond(TF_COND_AIR_CURRENT))
+			flAirAccel *= tf_movement_aircurrent_aircontrol_mult->GetFloat();
+		const float flCap = std::min(flWish, CMovementSimulation::GetAirSpeedCap(pLocal));
+		return NavSteering::Align(vDelta, vVelocity, flAirAccel * flWish * flDt * flSurface, flCap, vBase);
+	}
+	auto motion = GroundMotion(pLocal);
+	const float flSpeed = pLocal->IsDucking() ? flWish / 3.f : flWish;
+	if (motion.accel > 0.f && flSpeed * motion.accel < 100.f * motion.friction)
+		motion.accel = std::max(motion.drift.Length2D(), motion.stopSpeed) * motion.friction / flSpeed + 1.f;
+	return NavSteering::Align(vDelta, motion.drift, motion.accel * flSpeed * flDt * flSurface, flSpeed, vBase);
+}
+
+static void WalkToAccurate(CUserCmd* pCmd, CTFPlayer* pLocal, const Vector& vOrigin, const Vector& vTo,
+	float flScale = 1.f, const Vector& vTargetVelocity = {})
+{
+	if (!Vars::Misc::Movement::NavEngine::AccurateMovement.Value)
+		return SDK::WalkTo(pCmd, pLocal, vOrigin, vTo, flScale);
+	const Vector vWish = AccurateWalkDirection(pLocal, vTo - vOrigin, flScale, (pCmd->buttons & IN_JUMP) != 0, vTargetVelocity);
+	SDK::WalkTo(pCmd, pLocal, Vector{}, vWish, flScale);
+}
+
+static bool BrakeAtDestination(CTFPlayer* pLocal, CUserCmd* pCmd)
+{
+	const auto motion = GroundMotion(pLocal);
+	const float crop = pLocal->IsDucking() ? 1.f / 3.f : 1.f;
+	const float maxWish = std::min(450.f, pLocal->m_flMaxspeed()) * crop;
+	const float wish = NavSteering::BrakeInput(motion.drift.Length2D(), maxWish, motion.accel, motion.surface, motion.friction, motion.dt);
+	pCmd->forwardmove = pCmd->sidemove = 0.f;
+	if (wish <= 0.f)
+		return false;
+	SDK::WalkTo(pCmd, pLocal, Vector{}, -motion.drift, wish / (450.f * crop));
+	return true;
 }
 
 static constexpr const char* kDestinationBlacklisted = "Destination blacklisted";
@@ -2510,6 +2560,7 @@ void CNavEngine::ClearPathState(bool keepDestination)
 	}
 	m_vCrumbs.clear();
 	m_uAnchoredWaypointCount = 0;
+	m_iLastFollowTick = -1;
 	m_tCurrentCrumb = {};
 	m_tLastCrumb = {};
 	m_vCurrentPathDir = {};
@@ -3775,7 +3826,6 @@ void CNavEngine::FollowWithoutCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, 
 	}
 
 	m_eCurrentPriority = PriorityListEnum::Patrol;
-	WalkToAccurate(pCmd, pLocal, pLocal->GetAbsOrigin(), pLocal->GetAbsVelocity(), m_vOffMeshTarget);
 	if (!IsPayloadEscortPaceState(pLocal, pLocal->GetAbsOrigin())
 		&& pLocal->OnSolid()
 		&& NavRuntime::CanIssueNavJump(pWeapon, pCmd))
@@ -3785,6 +3835,7 @@ void CNavEngine::FollowWithoutCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, 
 		m_iNavJumpTick = I::GlobalVars->tickcount;
 		m_bUnstucking = true;
 	}
+	WalkToAccurate(pCmd, pLocal, pLocal->GetAbsOrigin(), m_vOffMeshTarget);
 }
 
 void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
@@ -3822,6 +3873,17 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	const bool bV2 = Vars::Misc::Movement::NavEngineV2::Enabled.Value;
 	Vector vSweepStart = m_vLastFollowOrigin;
 	if (bV2) m_vLastFollowOrigin = vLocalOrigin;
+	const bool bAccurate = Vars::Misc::Movement::NavEngine::AccurateMovement.Value;
+	// Pickups, patrol, capture and following are through-routes. Only stop
+	// for jobs that need a stationary endpoint, never on a boarding transition.
+	const bool bStopAtGoal = bAccurate && !m_uPendingRequestId && !m_bRepathRequested && !F::Ticks.m_bWarp && !F::Ticks.m_bDoubletap
+		&& (m_eCurrentPriority == PriorityListEnum::Forced || m_eCurrentPriority == PriorityListEnum::Engineer
+			|| m_eCurrentPriority == PriorityListEnum::MVMSniper || m_eCurrentPriority == PriorityListEnum::BuyBot);
+	bool bBraking = false;
+	const int iTick = NavRuntime::CurrentTick();
+	const bool bPreviousTick = m_iLastFollowTick >= 0 && m_iLastFollowTick == iTick - 1;
+	m_iLastFollowTick = iTick;
+	Vector vTargetVelocity{};
 	bool bApproachingGate = false;
 	constexpr float kMaxShortcutLength = 512.f;
 	constexpr int kMaxShortcutsPerTick = 4;
@@ -3876,6 +3938,13 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		if (uRemaining == 0) break;
 
 		auto& tActive = m_vCrumbs[nConsumed];
+		vTargetVelocity = {};
+		if (bAccurate && bPreviousTick && !nConsumed && tActive.m_uPosHandle
+			&& tActive.m_uPosHandle == m_tCurrentCrumb.m_uPosHandle && tActive.m_vPosLocal == m_tCurrentCrumb.m_vPosLocal
+			&& !HasGroundSupport(pLocal, tActive.m_uPosHandle))
+		{
+			vTargetVelocity = NavSteering::AnchorVelocity(tActive.m_vPos - m_tCurrentCrumb.m_vPos, I::GlobalVars->interval_per_tick);
+		}
 		const bool bCrumbChanged = m_tCurrentCrumb.m_uPosHandle != tActive.m_uPosHandle
 			|| (tActive.m_uPosHandle ? m_tCurrentCrumb.m_vPosLocal.DistToSqr(tActive.m_vPosLocal) > 1.f
 				: m_tCurrentCrumb.m_pNavArea != tActive.m_pNavArea || m_tCurrentCrumb.m_vPos.DistToSqr(tActive.m_vPos) > 1.f);
@@ -3996,11 +4065,21 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			}
 		}
 
+		const bool bStopHere = bStopAtGoal && uRemaining == 1 && !tActive.m_iLinkType && !tActive.m_uPosHandle
+			&& !bDropCrumb && !bJumpCrumb && !(pCmd->buttons & IN_JUMP) && pLocal->m_nWaterLevel() < 2
+			&& !pLocal->InCond(TF_COND_SHIELD_CHARGE) && pLocal->m_flMaxspeed() > 1.f
+			&& pLocal->m_vecBaseVelocity().Length2DSqr() < 1.f && HasGroundSupport(pLocal, 0);
 		if (!bDropCrumb && !bJumpCrumb && vLocalOrigin.DistToSqr(tActive.m_vPos) < kReachRadius * kReachRadius
+			&& (!bStopHere || vLocalOrigin.DistTo2DSqr(tActive.m_vPos) <= kArrivedRadius * kArrivedRadius)
 			&& (uRemaining == 1 || m_vCrumbs[nConsumed + 1].IsTransition() || vLocalOrigin.DistTo2D(tActive.m_vPos) <= kArrivedRadius
 				|| CornerRoute::HasPassed(vLocalOrigin, tActive.m_vPos, tActive.m_vApproachDir)
 				|| !IsWalkBlocked(pLocal, vLocalOrigin, m_vCrumbs[nConsumed + 1].m_vPos, pLocal->IsDucking() || m_vCrumbs[nConsumed + 1].m_bRequiresCrouch)))
 		{
+			if (bStopHere && BrakeAtDestination(pLocal, pCmd))
+			{
+				bBraking = true;
+				break;
+			}
 			m_tLastCrumb = tActive;
 			nConsumed++;
 			continue;
@@ -4065,6 +4144,7 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			{
 				m_vCurrentPathDir = vToLanding.Normalized();
 				vMoveTarget = { tActive.m_vLanding.x, tActive.m_vLanding.y, vLocalOrigin.z };
+				vTargetVelocity = {}; // The takeoff point no longer owns this target.
 				vLookTarget = vMoveTarget;
 			}
 		}
@@ -4091,6 +4171,9 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			return;
 		}
 	}
+
+	if (bBraking)
+		return;
 
 	StuckPhase ePhase = StuckPhase::Idle;
 	if (bPayloadEscortPace)
@@ -4202,14 +4285,7 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	if (bApproachingGate)
 	{
 		DoLookAtPath(pLocal, pCmd, vLookTarget, true);
-		if (Vars::Misc::Movement::NavEngine::AccurateMovement.Value)
-		{
-			static auto pAccelerate = H::ConVars.FindVar("sv_accelerate");
-			const float flAccel = pLocal->OnSolid() ? pLocal->m_flMaxspeed() * (pAccelerate ? pAccelerate->GetFloat() : 10.f) : 0.f;
-			const Vector vCoast = ComputeCoastOrigin(pLocal, vLocalOrigin, vLocalVelocity);
-			vMoveTarget = NavCheckpoint::CorrectDrift(vLocalOrigin, vCoast, vMoveTarget, I::GlobalVars->interval_per_tick, flAccel);
-		}
-		SDK::WalkTo(pCmd, pLocal, vLocalOrigin, vMoveTarget);
+		WalkToAccurate(pCmd, pLocal, vLocalOrigin, vMoveTarget, 1.f, vTargetVelocity);
 		return;
 	}
 	if (bDropCrumb)
@@ -4296,8 +4372,9 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		ApplyFollowVariation(pLocal, m_tCurrentCrumb, pNextCrumb, vLocalOrigin, vMoveTarget);
 
 	DoLookAtPath(pLocal, pCmd, vLookTarget, true);
+	// Compact drops already supply a velocity-corrected direction.
 	if (bCustomMove)
-		WalkToAccurate(pCmd, pLocal, vLocalOrigin, vLocalVelocity, vLocalOrigin + vCustomMoveDir * 100.f, std::clamp(flCustomMoveSpeed, 0.f, 450.f) / 450.f);
+		SDK::WalkTo(pCmd, pLocal, vLocalOrigin, vLocalOrigin + vCustomMoveDir * 100.f, std::clamp(flCustomMoveSpeed, 0.f, 450.f) / 450.f);
 	else
-		WalkToAccurate(pCmd, pLocal, vLocalOrigin, vLocalVelocity, vMoveTarget, std::clamp(flMoveSpeedCap, 0.f, 450.f) / 450.f);
+		WalkToAccurate(pCmd, pLocal, vLocalOrigin, vMoveTarget, std::clamp(flMoveSpeedCap, 0.f, 450.f) / 450.f, vTargetVelocity);
 }

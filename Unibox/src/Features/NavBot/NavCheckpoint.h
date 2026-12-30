@@ -45,16 +45,4 @@ namespace NavCheckpoint
 			return center - normal * 8.f;
 		return center + normal * 8.f;
 	}
-
-	inline Vector CorrectDrift(const Vector& origin, const Vector& coast, const Vector& target,
-		float dt, float acceleration)
-	{
-		const Vector direction = (target - origin).Normalized2D();
-		const Vector drift = (coast - origin).To2D();
-		const Vector lateral = drift - direction * drift.Dot(direction);
-		// Cancel sideways coast and its braking distance (v^2 / 2a). Keep
-		// forward momentum through the plane, even if coast is already beyond it.
-		const float denom = 2.f * acceleration * dt * dt;
-		return target - lateral * (1.f + (denom > 0.f ? lateral.Length2D() / denom : 0.f));
-	}
 }

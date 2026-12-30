@@ -134,6 +134,7 @@ private:
 	std::unique_ptr<CMap> m_pMap;
 	std::deque<Crumb_t> m_vCrumbs;
 	Vector m_vLastFollowOrigin = {};
+	int m_iLastFollowTick = -1;
 	std::vector<RespawnRoom_t> m_vRespawnRooms;
 	std::vector<CNavArea*> m_vRespawnRoomExitAreas;
 	CNavArea* m_pLocalArea = nullptr;
