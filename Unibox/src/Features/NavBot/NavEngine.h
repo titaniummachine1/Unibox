@@ -35,23 +35,48 @@ struct Crumb_t
 	Vector m_vPos = {};
 	Vector m_vApproachDir = {};
 	Vector m_vLanding = {};
+	// Moving-surface anchors: full entity handle + platform-local point.
+	uint32_t m_uPosHandle = 0;
+	uint32_t m_uLandingHandle = 0;
+	Vector m_vPosLocal = {};
+	Vector m_vLandingLocal = {};
+	// Explicit moving-surface graph boundary required at this waypoint.
+	uint8_t m_iLinkType = 0;
 	bool m_bRequiresDrop = false;
 	bool m_bRequiresJump = false;
 	bool m_bRequiresCrouch = false;
 	bool m_bCompactDrop = false;
 	bool m_bWallChecked = false;
 	bool m_bWidthChecked = false;
+	bool m_bDropCommitted = false;
 	float m_flDropHeight = 0.f;
 	float m_flJumpHeight = 0.f;
+	// Recomputed when a transition moves: horizontal hull-center distance
+	// from the jump landing edge at which to leave the ground so the hull front
+	// has cleared the target rise by contact time. 0 = legacy/unplanned jump.
+	float m_flJumpLead = 0.f;
 	float m_flApproachDistance = 0.f;
 
 	bool IsTransition() const { return m_bRequiresDrop || m_bRequiresJump; }
+	bool IsMovingBoundary() const { return m_iLinkType && m_uPosHandle != m_uLandingHandle; }
 };
 
 struct RespawnRoom_t
 {
 	int m_iTeam = 0;
 	TriggerData_t tData = {};
+};
+
+struct NavHidingSpotView
+{
+	CHidingSpot m_tSingle = {};
+	const CHidingSpot* m_pSpots = nullptr;
+	size_t m_nCount = 0;
+
+	const CHidingSpot* begin() const { return m_pSpots ? m_pSpots : &m_tSingle; }
+	const CHidingSpot* end() const { return begin() + m_nCount; }
+	size_t size() const { return m_nCount; }
+	bool empty() const { return m_nCount == 0; }
 };
 
 struct BlockedDoor_t
@@ -101,7 +126,6 @@ struct HullWalkCacheEntry_t
 {
 	int m_iExpireTick = 0;
 	bool m_bCrouch = false;
-	std::vector<Vector> m_vProfile;
 };
 
 class CNavEngine
@@ -109,6 +133,7 @@ class CNavEngine
 private:
 	std::unique_ptr<CMap> m_pMap;
 	std::deque<Crumb_t> m_vCrumbs;
+	Vector m_vLastFollowOrigin = {};
 	std::vector<RespawnRoom_t> m_vRespawnRooms;
 	std::vector<CNavArea*> m_vRespawnRoomExitAreas;
 	CNavArea* m_pLocalArea = nullptr;
@@ -160,6 +185,11 @@ private:
 	bool m_bHoldingCrouch = false;
 	int m_iNavJumpTick = 0;
 	uint64_t m_uRouteSeed = 0;
+	uint32_t m_uAnchoredWaypointCount = 0;
+	uint64_t m_uAnchorResolveFailures = 0;
+	uint64_t m_uLostBoardingReplans = 0;
+	uint32_t m_uDestinationAnchorHandle = 0;
+	Vector m_vDestinationAnchorLocal = {};
 	CNavArea* m_pVariationArea = nullptr;
 	Vector m_vVariationBase = {};
 	Vector m_vVariationDir = {};
@@ -183,6 +213,7 @@ private:
 	std::string m_sNavInstallPath = "";
 	bool m_bNavLoadAttempted = false;
 	bool m_bManualNavGeneration = false;
+	bool m_bV2SyntheticMap = false;
 	bool m_bWasEnabled = false;
 
 	std::array<Vector, 2> m_aPayloadPos = {};
@@ -222,6 +253,8 @@ private:
 	void ResetStuckProgress(const Vector& vLocalOrigin, const Vector& vCrumbTarget);
 	void PollPathWorker(CTFPlayer* pLocal);
 	bool StoreValidatedCrumbs(const std::vector<CachedPathCrumb_t>& vCrumbs, CTFPlayer* pLocal);
+	bool RefreshV2MovingCrumbs(CTFPlayer* pLocal);
+	bool ResolveActiveDestinationAnchor();
 	bool HullCheckCrumbs(CTFPlayer* pLocal, std::deque<Crumb_t>& vCrumbs, float flMaxDistance, size_t& iFailed, bool& bGap, CBaseEntity*& pBlocker);
 	bool CheckCrumbLink(CTFPlayer* pLocal, const Crumb_t& a, Crumb_t& b, bool bHullCheck, int iExpire, bool& bTraced);
 	bool WalkPathSegment(ITraceFilter* pFilter, const Vector& vFrom, const Vector& vTo, bool& bCrouch, PathHullSegment_t& tSegment, CBaseEntity*& pHit);
@@ -234,7 +267,7 @@ private:
 	bool FitSegmentToPlayer(ITraceFilter* pFilter, std::deque<Crumb_t>& vCrumbs, size_t iIndex, bool bCrouch);
 	void KeepCrumbsOffWalls(CTFPlayer* pLocal, std::deque<Crumb_t>& vCrumbs, int iBudget);
 	void UpdateRespawnRooms();
-	void ClearPathState();
+	void ClearPathState(bool keepDestination = false);
 	void RecoverOffMesh(CTFPlayer* pLocal, CNavArea* pArea, const Vector& vLocalOrigin);
 	void SampleFallSpeed(float flVerticalVelocity);
 	bool RecentlyAtRest() const;
@@ -271,6 +304,11 @@ public:
 		unsigned int nMask = MASK_PLAYERSOLID, bool* pbNeedsCrouch = nullptr, CBaseEntity** ppBlocker = nullptr);
 
 	bool IsPathing() { return !m_vCrumbs.empty() || m_uPendingRequestId != 0 || m_bRepathRequested; }
+	uint32_t GetAnchoredWaypointCount() const { return m_uAnchoredWaypointCount; }
+	uint64_t GetAnchorResolveFailures() const { return m_uAnchorResolveFailures; }
+	uint64_t GetLostBoardingReplans() const { return m_uLostBoardingReplans; }
+	uint32_t ActiveDestinationHandle() const;
+	static bool HasGroundSupport(CTFPlayer* pLocal, uint32_t handle);
 	bool IsPriorityAllowed(PriorityListEnum::PriorityListEnum ePriority) const
 	{
 		return !(ePriority < m_eCurrentPriority || (m_uPendingRequestId != 0 && ePriority < m_ePendingPriority));
@@ -293,6 +331,7 @@ public:
 	CNavArea* FindClosestNavArea(const Vector vOrigin, bool bLocalOrigin = true) { return m_pMap ? m_pMap->FindClosestNavArea(vOrigin, bLocalOrigin) : nullptr; }
 	CNavArea* GetLocalNavArea() const { return m_pLocalArea; }
 	CNavArea* GetLocalNavArea(const Vector& vLocalOrigin);
+	NavHidingSpotView GetHidingSpots(const CNavArea* pArea) const;
 	CNavArea* GetPathStartArea(CTFPlayer* pLocal, const Vector& vLocalOrigin);
 	CNavFile* GetNavFile() { return m_pMap ? &m_pMap->m_navfile : nullptr; }
 	CMap* GetNavMap() { return m_pMap.get(); }
@@ -302,6 +341,7 @@ public:
 	const NavStats_t& GetStats() const { return m_tStats; }
 
 	bool IsReady();
+	std::string RunNavBenchmark(int iIterations = 3);
 	bool EnsureMapLoaded(bool bForced = false);
 	void CancelPath();
 	bool IsPathingFor(PriorityListEnum::PriorityListEnum ePriority) { return m_eCurrentPriority == ePriority && IsPathing(); }

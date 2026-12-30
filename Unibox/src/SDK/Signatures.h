@@ -1,6 +1,9 @@
 #pragma once
 #include "../Utils/Signatures/Signatures.h"
 
+MAKE_SIGNATURE(CBaseEntity_NotifyShouldTransmit, "client.dll", "48 89 5C 24 ? 57 48 83 EC ? 48 8B 01 8B DA 48 8B F9 FF 50 48 85 C0 0F 88 ? ? ? ? 85 DB 74 ? 83 FB 01", 0x0);
+MAKE_SIGNATURE(CBaseEntity_Release, "client.dll", "48 89 5C 24 ? 57 48 83 EC ? 41 B0 01 48 8B D9 41 0F B6 D0 48 8D 4C 24 ? E8 ? ? ? ? 48 8D 7B F0", 0x0);
+
 MAKE_SIGNATURE(CBaseEntity_CreateShadow, "client.dll", "48 89 5C 24 ? 57 48 83 EC ? 48 8B 41 ? 48 8B F9 48 83 C1 ? FF 90", 0x0);
 MAKE_SIGNATURE(CBaseEntity_EstimateAbsVelocity, "client.dll", "48 89 5C 24 ? 57 48 83 EC ? 48 8B FA 48 8B D9 E8 ? ? ? ? 48 3B D8", 0x0);
 MAKE_SIGNATURE(CBaseEntity_InvalidateBoneCache, "client.dll", "8B 05 ? ? ? ? FF C8 C7 81", 0x0);

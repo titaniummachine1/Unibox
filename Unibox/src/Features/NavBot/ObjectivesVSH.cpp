@@ -1,5 +1,7 @@
 #include "Objectives.h"
 #include "NavEngine.h"
+#include "../NavBotV2/NavEngineV2Config.h"
+#include "NavViewControl.h"
 #include "BotUtils.h"
 #include "Jobs/NavBotJobs.h"
 #include "../FollowBot/FollowBot.h"
@@ -91,6 +93,8 @@ namespace
 
 	void AimAt(CUserCmd* pCmd, const Vector& vEye, const Vector& vTarget)
 	{
+		if (!NavViewControl::IsEnabled())
+			return;
 		Vec3 vAngles = Math::CalcAngle(vEye, vTarget);
 		Math::ClampAngles(vAngles);
 		pCmd->viewangles = vAngles;
@@ -430,9 +434,12 @@ void CVSHController::TickSlam(CTFPlayer* pLocal, CTFPlayer* pTarget, CUserCmd* p
 	const Vector vTarget = pTarget->GetAbsOrigin();
 	const bool bOnGround = pLocal->IsOnGround();
 
-	Vec3 vAngles = Math::CalcAngle(pLocal->GetEyePosition(), vTarget);
-	vAngles.x = pCmd->viewangles.x;
-	pCmd->viewangles = vAngles;
+	if (NavViewControl::IsEnabled())
+	{
+		Vec3 vAngles = Math::CalcAngle(pLocal->GetEyePosition(), vTarget);
+		vAngles.x = pCmd->viewangles.x;
+		pCmd->viewangles = vAngles;
+	}
 	pCmd->sidemove = 0.f;
 	pCmd->upmove = 0.f;
 	pCmd->buttons &= ~(IN_ATTACK | IN_JUMP | IN_DUCK | IN_BACK | IN_MOVELEFT | IN_MOVERIGHT);
@@ -511,7 +518,8 @@ void CVSHController::RunBoss(CTFPlayer* pLocal, CUserCmd* pCmd)
 {
 	const bool bManualInput = pCmd && (pCmd->buttons & (IN_FORWARD | IN_BACK | IN_MOVERIGHT | IN_MOVELEFT)) && !F::Misc.m_bAntiAFK;
 	if (!m_bLocalBoss || !pLocal || !pCmd || !pLocal->IsAlive() || m_bInSetup || bManualInput
-		|| !Vars::Misc::Movement::NavBot::Enabled.Value || !Vars::Misc::Movement::NavEngine::Enabled.Value
+		|| !Vars::Misc::Movement::NavBot::Enabled.Value
+		|| (!Vars::Misc::Movement::NavEngine::Enabled.Value && !Vars::Misc::Movement::NavEngineV2::Enabled.Value)
 		|| F::FollowBot.m_bActive || F::Ticks.m_bWarp || F::Ticks.m_bDoubletap)
 	{
 		if (m_eAbility != VSHAbilityEnum::None)

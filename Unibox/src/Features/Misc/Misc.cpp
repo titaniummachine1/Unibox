@@ -16,6 +16,7 @@
 #include "../EnginePrediction/EnginePrediction.h"
 #include "../Simulation/MovementSimulation/MovementSimulation.h"
 #include "../NavBot/NavEngine.h"
+#include "../NavBotV2/NavEngineV2Config.h"
 #include "../NavBot/Jobs/NavBotJobs.h"
 #include "../PacketManip/AntiAim/AntiAim.h"
 #ifdef TEXTMODE
@@ -94,7 +95,7 @@ void CMisc::AutoCrouchNavbot(CTFPlayer* pLocal, CUserCmd* pCmd)
 {
 	if (!Vars::Misc::Movement::DuckSpeed.Value
 		|| !Vars::Misc::Movement::NavBot::Enabled.Value
-		|| !Vars::Misc::Movement::NavEngine::Enabled.Value)
+		|| (!Vars::Misc::Movement::NavEngine::Enabled.Value && !Vars::Misc::Movement::NavEngineV2::Enabled.Value))
 		return;
 
 	if (pLocal->IsSwimming() || F::NavEngine.IsUnstucking() || pCmd->buttons & IN_JUMP)

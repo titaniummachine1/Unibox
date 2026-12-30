@@ -134,53 +134,53 @@
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">
     <TargetName>$(ProjectName)$(Platform)$(Configuration)</TargetName>
     <IntDir>$(SolutionDir)build\$(Platform)\$(Configuration)\</IntDir>
-    <IncludePath>$(ProjectDir)include\;$(ProjectDir)include\estra-hook\include;$(IncludePath)</IncludePath>
+    <IncludePath>$(ProjectDir)include\;$(ProjectDir)include\Recast;$(ProjectDir)include\Recast\Source;$(ProjectDir)include\Clipper2\include;$(ProjectDir)include\estra-hook\include;$(IncludePath)</IncludePath>
     <OutDir>$(SolutionDir)output\$(Platform)\$(Configuration)\</OutDir>
     <LinkIncremental>false</LinkIncremental>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='DebugAVX2|x64'">
     <TargetName>$(ProjectName)$(Platform)$(Configuration)</TargetName>
     <IntDir>$(SolutionDir)build\$(Platform)\$(Configuration)\</IntDir>
-    <IncludePath>$(ProjectDir)include\;$(ProjectDir)include\estra-hook\include;$(IncludePath)</IncludePath>
+    <IncludePath>$(ProjectDir)include\;$(ProjectDir)include\Recast;$(ProjectDir)include\Recast\Source;$(ProjectDir)include\Clipper2\include;$(ProjectDir)include\estra-hook\include;$(IncludePath)</IncludePath>
     <OutDir>$(SolutionDir)output\$(Platform)\$(Configuration)\</OutDir>
     <LinkIncremental>false</LinkIncremental>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
-    <IncludePath>$(ProjectDir)include\;$(ProjectDir)include\estra-hook\include;$(IncludePath)</IncludePath>
+    <IncludePath>$(ProjectDir)include\;$(ProjectDir)include\Recast;$(ProjectDir)include\Recast\Source;$(ProjectDir)include\Clipper2\include;$(ProjectDir)include\estra-hook\include;$(IncludePath)</IncludePath>
     <IntDir>$(SolutionDir)build\$(Platform)\$(Configuration)\</IntDir>
     <TargetName>$(ProjectName)$(Platform)$(Configuration)</TargetName>
     <OutDir>$(SolutionDir)output\$(Platform)\$(Configuration)\</OutDir>
     <LinkIncremental>false</LinkIncremental>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='ReleaseLocal|x64'">
-    <IncludePath>$(ProjectDir)include\;$(ProjectDir)include\estra-hook\include;$(IncludePath)</IncludePath>
+    <IncludePath>$(ProjectDir)include\;$(ProjectDir)include\Recast;$(ProjectDir)include\Recast\Source;$(ProjectDir)include\Clipper2\include;$(ProjectDir)include\estra-hook\include;$(IncludePath)</IncludePath>
     <IntDir>$(SolutionDir)build\$(Platform)\$(Configuration)\</IntDir>
     <TargetName>$(ProjectName)$(Platform)$(Configuration)</TargetName>
     <OutDir>$(SolutionDir)output\$(Platform)\$(Configuration)\</OutDir>
     <LinkIncremental>false</LinkIncremental>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='ReleaseTextmode|x64'">
-    <IncludePath>$(ProjectDir)include\;$(ProjectDir)include\estra-hook\include;$(IncludePath)</IncludePath>
+    <IncludePath>$(ProjectDir)include\;$(ProjectDir)include\Recast;$(ProjectDir)include\Recast\Source;$(ProjectDir)include\Clipper2\include;$(ProjectDir)include\estra-hook\include;$(IncludePath)</IncludePath>
     <IntDir>$(SolutionDir)build\$(Platform)\$(Configuration)\</IntDir>
     <TargetName>$(ProjectName)$(Platform)$(Configuration)</TargetName>
     <OutDir>$(SolutionDir)output\$(Platform)\$(Configuration)\</OutDir>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='ReleaseAVX2|x64'">
-    <IncludePath>$(ProjectDir)include\;$(ProjectDir)include\estra-hook\include;$(IncludePath)</IncludePath>
+    <IncludePath>$(ProjectDir)include\;$(ProjectDir)include\Recast;$(ProjectDir)include\Recast\Source;$(ProjectDir)include\Clipper2\include;$(ProjectDir)include\estra-hook\include;$(IncludePath)</IncludePath>
     <IntDir>$(SolutionDir)build\$(Platform)\$(Configuration)\</IntDir>
     <TargetName>$(ProjectName)$(Platform)$(Configuration)</TargetName>
     <OutDir>$(SolutionDir)output\$(Platform)\$(Configuration)\</OutDir>
     <LinkIncremental>false</LinkIncremental>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='ReleaseLocalAVX2|x64'">
-    <IncludePath>$(ProjectDir)include\;$(ProjectDir)include\estra-hook\include;$(IncludePath)</IncludePath>
+    <IncludePath>$(ProjectDir)include\;$(ProjectDir)include\Recast;$(ProjectDir)include\Recast\Source;$(ProjectDir)include\Clipper2\include;$(ProjectDir)include\estra-hook\include;$(IncludePath)</IncludePath>
     <IntDir>$(SolutionDir)build\$(Platform)\$(Configuration)\</IntDir>
     <TargetName>$(ProjectName)$(Platform)$(Configuration)</TargetName>
     <OutDir>$(SolutionDir)output\$(Platform)\$(Configuration)\</OutDir>
     <LinkIncremental>false</LinkIncremental>
   </PropertyGroup>
   <PropertyGroup Condition="'$(Configuration)|$(Platform)'=='ReleaseTextmodeAVX2|x64'">
-    <IncludePath>$(ProjectDir)include\;$(ProjectDir)include\estra-hook\include;$(IncludePath)</IncludePath>
+    <IncludePath>$(ProjectDir)include\;$(ProjectDir)include\Recast;$(ProjectDir)include\Recast\Source;$(ProjectDir)include\Clipper2\include;$(ProjectDir)include\estra-hook\include;$(IncludePath)</IncludePath>
     <IntDir>$(SolutionDir)build\$(Platform)\$(Configuration)\</IntDir>
     <TargetName>$(ProjectName)$(Platform)$(Configuration)</TargetName>
     <OutDir>$(SolutionDir)output\$(Platform)\$(Configuration)\</OutDir>
@@ -493,6 +493,23 @@
     <ClCompile Include="src\Features\NavBot\Generator\NavScene.cpp" />
     <ClCompile Include="src\Features\NavBot\Generator\NavGenerator.cpp" />
     <ClCompile Include="src\Features\NavBot\Generator\NavAutogen.cpp" />
+    <ClCompile Include="src\Features\NavBotV2\NavEngineV2.cpp" />
+    <ClCompile Include="include\Recast\Source\Recast.cpp" />
+    <ClCompile Include="include\Recast\Source\RecastAlloc.cpp" />
+    <ClCompile Include="include\Recast\Source\RecastArea.cpp" />
+    <ClCompile Include="include\Recast\Source\RecastAssert.cpp" />
+    <ClCompile Include="include\Recast\Source\RecastContour.cpp" />
+    <ClCompile Include="include\Recast\Source\RecastFilter.cpp" />
+    <ClCompile Include="include\Recast\Source\RecastLayers.cpp" />
+    <ClCompile Include="include\Recast\Source\RecastMesh.cpp" />
+    <ClCompile Include="include\Recast\Source\RecastMeshDetail.cpp" />
+    <ClCompile Include="include\Recast\Source\RecastRasterization.cpp" />
+    <ClCompile Include="include\Recast\Source\RecastRegion.cpp" />
+    <ClCompile Include="include\Clipper2\src\clipper.engine.cpp" />
+    <ClCompile Include="include\Clipper2\src\clipper.offset.cpp" />
+    <ClCompile Include="include\Clipper2\src\clipper.rectclip.cpp" />
+    <ClCompile Include="include\Clipper2\src\clipper.triangulation.cpp" />
+    <ClCompile Include="src\Hooks\CHLClient_LevelInitPreEntity.cpp" />
     <ClCompile Include="src\Features\NavBot\Objectives.cpp" />
     <ClCompile Include="src\Features\NavBot\WorldTracker.cpp" />
     <ClCompile Include="src\Features\NavBot\ObjectivesMvM.cpp" />
@@ -703,6 +720,7 @@
     <ClCompile Include="src\Hooks\IVModelRender_ForcedMaterialOverride.cpp" />
     <ClCompile Include="src\Hooks\NotificationQueue_Add.cpp" />
     <ClCompile Include="src\Hooks\RecvProxy_SimulationTime.cpp" />
+    <ClCompile Include="src\Hooks\C_BaseEntity_DoorLifecycle.cpp" />
     <ClCompile Include="src\Hooks\R_DrawSkyBox.cpp" />
     <ClCompile Include="src\Hooks\CTFPlayer_InSameDisguisedTeam.cpp" />
     <ClCompile Include="src\Hooks\TF_IsHolidayActive.cpp" />
@@ -751,6 +769,9 @@
     <ClCompile Include="src\Utils\Audio\AudioStream.cpp" />
     <ClCompile Include="src\Utils\Audio\minimp3_impl.cpp" />
     <ClCompile Include="src\Utils\Audio\Vendor\stb_vorbis.c" />
+    <ClCompile Include="include\Lzma\LzmaDec.c">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+    </ClCompile>
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="include\ImGui\imconfig.h" />
@@ -795,6 +816,27 @@
     <ClInclude Include="src\Features\NavBot\NavBotConfig.h" />
     <ClInclude Include="src\Features\NavBot\NavHull.h" />
     <ClInclude Include="src\Features\NavBot\NavEngine.h" />
+    <ClInclude Include="src\Features\NavBot\NavCheckpoint.h" />
+    <ClInclude Include="src\Features\NavBot\NavDoorWake.h" />
+    <ClInclude Include="src\Features\NavBot\NavPathOptions.h" />
+    <ClInclude Include="src\Features\NavBot\NavViewControl.h" />
+    <ClInclude Include="src\Features\NavBotV2\NavEngineV2.h" />
+    <ClInclude Include="src\Features\NavBotV2\NavEngineV2Config.h" />
+    <ClInclude Include="src\Features\NavBotV2\NavV2Bake.inl" />
+    <ClInclude Include="src\Features\NavBotV2\NavV2Cache.inl" />
+    <ClInclude Include="src\Features\NavBotV2\NavV2Cuts.inl" />
+    <ClInclude Include="src\Features\NavBotV2\NavV2Floor.h" />
+    <ClInclude Include="src\Features\NavBotV2\NavV2Geometry.h" />
+    <ClInclude Include="src\Features\NavBotV2\NavV2Graph.inl" />
+    <ClInclude Include="src\Features\NavBotV2\NavV2Hazards.inl" />
+    <ClInclude Include="src\Features\NavBotV2\NavV2Helpers.inl" />
+    <ClInclude Include="src\Features\NavBotV2\NavV2Mailboxes.inl" />
+    <ClInclude Include="src\Features\NavBotV2\NavV2MapEvents.inl" />
+    <ClInclude Include="src\Features\NavBotV2\NavV2PathWorker.inl" />
+    <ClInclude Include="src\Features\NavBotV2\NavV2Routing.inl" />
+    <ClInclude Include="src\Features\NavBotV2\NavV2Spans.inl" />
+    <ClInclude Include="src\Features\NavBotV2\NavV2VisualState.inl" />
+    <ClInclude Include="src\Features\NavBotV2\NavV2Visuals.inl" />
     <ClInclude Include="src\Features\NavBot\Generator\BspFile.h" />
     <ClInclude Include="src\Features\NavBot\Generator\ModelCollision.h" />
     <ClInclude Include="src\Features\NavBot\Generator\NavScene.h" />

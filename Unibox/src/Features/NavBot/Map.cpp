@@ -792,28 +792,27 @@ DropdownHint_t CMap::HandleDropdown(CNavArea* pCurrentArea, CNavArea* pNextArea,
 			{ 0.f, 1.f, 0.f },
 			{ -1.f, 0.f, 0.f }
 		} };
-		for (int iDir = 0; iDir < 4; ++iDir)
+		for (const auto& tConn : pCurrentArea->m_vConnections)
 		{
-			const auto& vDirConns = pCurrentArea->m_vConnectionsDir[iDir];
-			if (std::ranges::any_of(vDirConns, [&](const NavConnect_t& tConn) { return tConn.m_pArea == pNextArea; }))
-			{
-				Vector vEdgePt = tPoints.m_vCurrent;
-				if (iDir == 0)
-					vEdgePt.y = pCurrentArea->m_vNwCorner.y;
-				else if (iDir == 1)
-					vEdgePt.x = pCurrentArea->m_vSeCorner.x;
-				else if (iDir == 2)
-					vEdgePt.y = pCurrentArea->m_vSeCorner.y;
-				else
-					vEdgePt.x = pCurrentArea->m_vNwCorner.x;
+			if (tConn.m_pArea != pNextArea)
+				continue;
+			const int iDir = std::clamp<int>(tConn.m_iDir, 0, 3);
+			Vector vEdgePt = tPoints.m_vCurrent;
+			if (iDir == 0)
+				vEdgePt.y = pCurrentArea->m_vNwCorner.y;
+			else if (iDir == 1)
+				vEdgePt.x = pCurrentArea->m_vSeCorner.x;
+			else if (iDir == 2)
+				vEdgePt.y = pCurrentArea->m_vSeCorner.y;
+			else
+				vEdgePt.x = pCurrentArea->m_vNwCorner.x;
 
-				tPoints.m_vCenter = pCurrentArea->GetNearestPoint(Vector2D(vEdgePt.x, vEdgePt.y));
-				const Vector vNextProbe = tPoints.m_vCenter + aDirNormals[iDir] * PLAYER_WIDTH;
-				tPoints.m_vCenterNext = pNextArea->GetNearestPoint(Vector2D(vNextProbe.x, vNextProbe.y));
-				vDropDir = aDirNormals[iDir];
-				bHaveDrop = true;
-				break;
-			}
+			tPoints.m_vCenter = pCurrentArea->GetNearestPoint(Vector2D(vEdgePt.x, vEdgePt.y));
+			const Vector vNextProbe = tPoints.m_vCenter + aDirNormals[iDir] * PLAYER_WIDTH;
+			tPoints.m_vCenterNext = pNextArea->GetNearestPoint(Vector2D(vNextProbe.x, vNextProbe.y));
+			vDropDir = aDirNormals[iDir];
+			bHaveDrop = true;
+			break;
 		}
 	}
 
@@ -1189,6 +1188,7 @@ void CNavFile::Clear()
 	m_bOK = false;
 	m_vPlaces.clear();
 	m_vAreas.clear();
+	m_vAreaHidingSpots.clear();
 	m_vLadders.clear();
 	m_vTailData.clear();
 	m_vGrid.clear();
@@ -1294,10 +1294,13 @@ bool CNavFile::LoadFromMemory(const uint8_t* pData, size_t uSize, const char* sz
 	if (!Read(uAreaCount) || !HasItems(uAreaCount, 107))
 		return false;
 	std::vector<CNavArea> vAreas;
+	std::vector<CHidingSpotList> vAreaHidingSpots;
 	vAreas.reserve(uAreaCount);
+	vAreaHidingSpots.reserve(uAreaCount);
 	for (uint32_t i = 0; i < uAreaCount; ++i)
 	{
 		CNavArea tArea{};
+		CHidingSpotList tHidingSpots;
 		if (!Read(tArea.m_uId) || !Read(tArea.m_iAttributeFlags) || !Read(tArea.m_vNwCorner) || !Read(tArea.m_vSeCorner) ||
 			!Read(tArea.m_flNeZ) || !Read(tArea.m_flSwZ))
 			return false;
@@ -1322,7 +1325,6 @@ bool CNavFile::LoadFromMemory(const uint8_t* pData, size_t uSize, const char* sz
 		tArea.m_vCenter[2] = tArea.GetZ(tArea.m_vCenter.x, tArea.m_vCenter.y);
 		tArea.m_flMinZ = std::min({ tArea.m_vNwCorner.z, tArea.m_flNeZ, tArea.m_flSwZ, tArea.m_vSeCorner.z }) - PLAYER_STEP_HEIGHT;
 		tArea.m_flMaxZ = std::max({ tArea.m_vNwCorner.z, tArea.m_flNeZ, tArea.m_flSwZ, tArea.m_vSeCorner.z }) + PLAYER_STEP_HEIGHT;
-		tArea.m_uConnectionCount = 0;
 
 		for (int iDir = 0; iDir < 4; iDir++)
 		{
@@ -1337,83 +1339,87 @@ bool CNavFile::LoadFromMemory(const uint8_t* pData, size_t uSize, const char* sz
 				if (tConnect.m_uId == tArea.m_uId)
 					continue;
 
+				tConnect.m_iDir = static_cast<unsigned char>(iDir);
 				tArea.m_vConnections.push_back(tConnect);
-				tArea.m_vConnectionsDir[iDir].push_back(tConnect);
-				tArea.m_uConnectionCount++;
 			}
 		}
 
-		if (!Read(tArea.m_uHidingSpotCount) || !HasItems(tArea.m_uHidingSpotCount, sizeof(uint32_t) + sizeof(Vector) + sizeof(unsigned char)))
+		uint8_t uHidingSpotCount = 0;
+		if (!Read(uHidingSpotCount) || !HasItems(uHidingSpotCount, sizeof(uint32_t) + sizeof(Vector) + sizeof(unsigned char)))
 			return false;
-		for (uint8_t j = 0; j < tArea.m_uHidingSpotCount; j++)
+		for (uint8_t j = 0; j < uHidingSpotCount; j++)
 		{
 			CHidingSpot tSpot{};
 			if (!Read(tSpot.m_uId) || !Read(tSpot.m_vPos) || !Read(tSpot.m_fFlags))
 				return false;
-			tArea.m_vHidingSpots.push_back(tSpot);
+			tHidingSpots.push_back(tSpot);
 		}
 
-		if (!Read(tArea.m_uEncounterSpotCount) || !HasItems(tArea.m_uEncounterSpotCount, 11))
+		uint32_t uEncounterSpotCount = 0;
+		if (!Read(uEncounterSpotCount) || !HasItems(uEncounterSpotCount, 11))
 			return false;
 
-		for (uint32_t j = 0; j < tArea.m_uEncounterSpotCount; j++)
+		for (uint32_t j = 0; j < uEncounterSpotCount; j++)
 		{
-			SpotEncounter_t tSpot{};
-			unsigned char iFromDir = 0, iToDir = 0;
-			if (!Read(tSpot.m_tFrom.m_uId) || !Read(iFromDir) || !Read(tSpot.m_tTo.m_uId) ||
-				!Read(iToDir) || !Read(tSpot.m_uSpotCount) || !HasItems(tSpot.m_uSpotCount, sizeof(uint32_t) + sizeof(unsigned char)))
+			uint32_t uFromId = 0, uToId = 0;
+			unsigned char iFromDir = 0, iToDir = 0, uSpotCount = 0;
+			if (!Read(uFromId) || !Read(iFromDir) || !Read(uToId) ||
+				!Read(iToDir) || !Read(uSpotCount) || !HasItems(uSpotCount, sizeof(uint32_t) + sizeof(unsigned char)))
 				return false;
-			tSpot.m_iFromDir = iFromDir;
-			tSpot.m_iToDir = iToDir;
 
-			for (uint8_t s = 0; s < tSpot.m_uSpotCount; ++s)
+			for (uint8_t s = 0; s < uSpotCount; ++s)
 			{
-				SpotOrder_t tOrder{};
+				uint32_t uSpotId = 0;
 				unsigned char uT = 0;
-				if (!Read(tOrder.m_uId) || !Read(uT))
+				if (!Read(uSpotId) || !Read(uT))
 					return false;
-				tOrder.flT = static_cast<float>(uT) / 255.f;
-				tSpot.m_vSpots.push_back(tOrder);
 			}
-
-			tArea.m_vSpotEncounters.push_back(tSpot);
 		}
 
-		if (!Read(tArea.m_uIndexType))
+		uint16_t uIndexType = 0;
+		if (!Read(uIndexType))
 			return false;
 
 		for (int iDir = 0; iDir < 2; iDir++)
 		{
-			if (!Read(tArea.m_uLadderCount) || !HasItems(tArea.m_uLadderCount, sizeof(uint32_t)))
+			uint32_t uLadderCount = 0;
+			if (!Read(uLadderCount) || !HasItems(uLadderCount, sizeof(uint32_t)))
 				return false;
-			for (uint32_t j = 0; j < tArea.m_uLadderCount; j++)
+			for (uint32_t j = 0; j < uLadderCount; j++)
 			{
 				uint32_t uLadder = 0;
 				if (!Read(uLadder))
 					return false;
-				tArea.m_vLadders[iDir].push_back(uLadder);
 			}
 		}
 
-		for (float& j : tArea.m_flEarliestOccupyTime)
-			if (!Read(j))
-				return false;
-
-		for (float& j : tArea.m_flLightIntensity)
-			if (!Read(j))
-				return false;
-
-		if (!Read(tArea.m_uVisibleAreaCount) || !HasItems(tArea.m_uVisibleAreaCount, sizeof(uint32_t) + sizeof(unsigned char)))
-			return false;
-		for (uint32_t j = 0; j < tArea.m_uVisibleAreaCount; ++j)
+		for (int i = 0; i < 2; ++i)
 		{
-			AreaBindInfo_t tInfo{};
-			if (!Read(tInfo.m_uId) || !Read(tInfo.m_uAttributes))
+			float flValue = 0.f;
+			if (!Read(flValue))
 				return false;
-			tArea.m_vPotentiallyVisibleAreas.push_back(tInfo);
 		}
 
-		if (!Read(tArea.m_uInheritVisibilityFrom))
+		for (int i = 0; i < 4; ++i)
+		{
+			float flValue = 0.f;
+			if (!Read(flValue))
+				return false;
+		}
+
+		uint32_t uVisibleAreaCount = 0;
+		if (!Read(uVisibleAreaCount) || !HasItems(uVisibleAreaCount, sizeof(uint32_t) + sizeof(unsigned char)))
+			return false;
+		for (uint32_t j = 0; j < uVisibleAreaCount; ++j)
+		{
+			uint32_t uVisibleId = 0;
+			unsigned char uAttributes = 0;
+			if (!Read(uVisibleId) || !Read(uAttributes))
+				return false;
+		}
+
+		uint32_t uInheritVisibilityFrom = 0;
+		if (!Read(uInheritVisibilityFrom))
 			return false;
 		if (uSubVersion < 2)
 			tArea.m_iTFAttributeFlags = 0;
@@ -1421,6 +1427,7 @@ bool CNavFile::LoadFromMemory(const uint8_t* pData, size_t uSize, const char* sz
 			return false;
 
 		vAreas.push_back(std::move(tArea));
+		vAreaHidingSpots.push_back(std::move(tHidingSpots));
 	}
 
 	if (uOffset > uSize)
@@ -1435,6 +1442,7 @@ bool CNavFile::LoadFromMemory(const uint8_t* pData, size_t uSize, const char* sz
 	m_bHasUnnamedAreas = bHasUnnamedAreas;
 	m_vPlaces = std::move(vPlaces);
 	m_vAreas = std::move(vAreas);
+	m_vAreaHidingSpots = std::move(vAreaHidingSpots);
 
 	std::unordered_map<uint32_t, CNavArea*> mAreasById;
 	mAreasById.reserve(m_vAreas.size());
@@ -1448,16 +1456,8 @@ bool CNavFile::LoadFromMemory(const uint8_t* pData, size_t uSize, const char* sz
 	};
 
 	for (auto& tArea : m_vAreas)
-	{
 		for (auto& tConnection : tArea.m_vConnections)
 			Resolve(tConnection);
-		for (auto& vDir : tArea.m_vConnectionsDir)
-			for (auto& tConnection : vDir)
-				Resolve(tConnection);
-		for (auto& tBind : tArea.m_vPotentiallyVisibleAreas)
-			if (const auto it = mAreasById.find(tBind.m_uId); it != mAreasById.end())
-				tBind.m_pArea = it->second;
-	}
 
 	{
 		size_t uOffset = 0;
@@ -1624,23 +1624,15 @@ bool CNavFile::Write(const char* szFilename)
 	for (const auto& tPlace : m_vPlaces)
 		if (tPlace.m_uLen > sizeof(tPlace.m_sName))
 			return false;
-	for (const auto& tArea : m_vAreas)
+	for (size_t i = 0; i < m_vAreas.size(); ++i)
 	{
-		for (const auto& vConnections : tArea.m_vConnectionsDir)
-			if (vConnections.size() > (std::numeric_limits<uint32_t>::max)())
+		const auto& tArea = m_vAreas[i];
+		for (const auto& tConnect : tArea.m_vConnections)
+			if (tConnect.m_iDir >= 4)
 				return false;
-		if (tArea.m_vHidingSpots.size() > (std::numeric_limits<uint8_t>::max)() ||
-			tArea.m_vSpotEncounters.size() > (std::numeric_limits<uint32_t>::max)() ||
-			tArea.m_vPotentiallyVisibleAreas.size() > (std::numeric_limits<uint32_t>::max)())
+		const size_t nSpots = i < m_vAreaHidingSpots.size() ? m_vAreaHidingSpots[i].size() : 0;
+		if (nSpots > (std::numeric_limits<uint8_t>::max)())
 			return false;
-		for (const auto& tEncounter : tArea.m_vSpotEncounters)
-			if (tEncounter.m_iFromDir < 0 || tEncounter.m_iFromDir > (std::numeric_limits<uint8_t>::max)() ||
-				tEncounter.m_iToDir < 0 || tEncounter.m_iToDir > (std::numeric_limits<uint8_t>::max)() ||
-				tEncounter.m_vSpots.size() > (std::numeric_limits<uint8_t>::max)())
-				return false;
-		for (const auto& vLadders : tArea.m_vLadders)
-			if (vLadders.size() > (std::numeric_limits<uint32_t>::max)())
-				return false;
 	}
 
 	std::error_code tError;
@@ -1679,8 +1671,10 @@ bool CNavFile::Write(const char* szFilename)
 
 	uint32_t uAreaCount = static_cast<uint32_t>(m_vAreas.size());
 	file.write((char*)&uAreaCount, sizeof(uint32_t));
-	for (auto& tArea : m_vAreas)
+	for (size_t iArea = 0; iArea < m_vAreas.size(); ++iArea)
 	{
+		auto& tArea = m_vAreas[iArea];
+		const CHidingSpotList* pSpots = iArea < m_vAreaHidingSpots.size() ? &m_vAreaHidingSpots[iArea] : nullptr;
 		file.write((char*)&tArea.m_uId, sizeof(uint32_t));
 		file.write((char*)&tArea.m_iAttributeFlags, sizeof(uint32_t));
 		file.write((char*)&tArea.m_vNwCorner, sizeof(Vector));
@@ -1690,65 +1684,49 @@ bool CNavFile::Write(const char* szFilename)
 
 		for (int iDir = 0; iDir < 4; iDir++)
 		{
-			uint32_t uConnectionCount = static_cast<uint32_t>(tArea.m_vConnectionsDir[iDir].size());
+			uint32_t uConnectionCount = 0;
+			for (const auto& tConnect : tArea.m_vConnections)
+				if (tConnect.m_iDir == iDir)
+					++uConnectionCount;
 			file.write((char*)&uConnectionCount, sizeof(uint32_t));
-			for (auto& tConnect : tArea.m_vConnectionsDir[iDir])
-				file.write((char*)&tConnect.m_uId, sizeof(uint32_t));
+			for (const auto& tConnect : tArea.m_vConnections)
+				if (tConnect.m_iDir == iDir)
+					file.write((char*)&tConnect.m_uId, sizeof(uint32_t));
 		}
 
-		uint8_t uHidingSpotCount = static_cast<uint8_t>(tArea.m_vHidingSpots.size());
+		uint8_t uHidingSpotCount = static_cast<uint8_t>(pSpots ? pSpots->size() : 0);
 		file.write((char*)&uHidingSpotCount, sizeof(uint8_t));
-		for (auto& tHidingSpot : tArea.m_vHidingSpots)
+		if (pSpots)
 		{
-			file.write((char*)&tHidingSpot.m_uId, sizeof(uint32_t));
-			file.write((char*)&tHidingSpot.m_vPos, sizeof(Vector));
-			file.write((char*)&tHidingSpot.m_fFlags, sizeof(unsigned char));
-		}
-
-		uint32_t uEncounterSpotCount = static_cast<uint32_t>(tArea.m_vSpotEncounters.size());
-		file.write((char*)&uEncounterSpotCount, sizeof(uint32_t));
-		for (auto& tEncounterSpot : tArea.m_vSpotEncounters)
-		{
-			file.write((char*)&tEncounterSpot.m_tFrom.m_uId, sizeof(uint32_t));
-			file.write((char*)&tEncounterSpot.m_iFromDir, sizeof(unsigned char));
-			file.write((char*)&tEncounterSpot.m_tTo.m_uId, sizeof(uint32_t));
-			file.write((char*)&tEncounterSpot.m_iToDir, sizeof(unsigned char));
-
-			uint8_t uSpotCount = static_cast<uint8_t>(tEncounterSpot.m_vSpots.size());
-			file.write((char*)&uSpotCount, sizeof(unsigned char));
-			for (auto& tOrder : tEncounterSpot.m_vSpots)
+			for (const auto& tHidingSpot : *pSpots)
 			{
-				file.write((char*)&tOrder.m_uId, sizeof(uint32_t));
-				const unsigned char uT = static_cast<unsigned char>(std::clamp(tOrder.flT, 0.f, 1.f) * 255.f + 0.5f);
-				file.write((char*)&uT, sizeof(unsigned char));
+				file.write((char*)&tHidingSpot.m_uId, sizeof(uint32_t));
+				file.write((char*)&tHidingSpot.m_vPos, sizeof(Vector));
+				file.write((char*)&tHidingSpot.m_fFlags, sizeof(unsigned char));
 			}
 		}
 
-		file.write((char*)&tArea.m_uIndexType, sizeof(uint16_t));
-
+		// Unused legacy nav fields (spot encounters, index type, ladders,
+		// occupy/light timings, potential visibility): zero them on export.
+		uint32_t uEncounterSpotCount = 0;
+		file.write((char*)&uEncounterSpotCount, sizeof(uint32_t));
+		uint16_t uIndexType = 0;
+		file.write((char*)&uIndexType, sizeof(uint16_t));
 		for (int iDir = 0; iDir < 2; iDir++)
 		{
-			uint32_t uLadderCount = static_cast<uint32_t>(tArea.m_vLadders[iDir].size());
+			uint32_t uLadderCount = 0;
 			file.write((char*)&uLadderCount, sizeof(uint32_t));
-			for (auto& uLadder : tArea.m_vLadders[iDir])
-				file.write((char*)&uLadder, sizeof(uint32_t));
 		}
-
-		for (float& j : tArea.m_flEarliestOccupyTime)
-			file.write((char*)&j, sizeof(float));
-
-		for (float& j : tArea.m_flLightIntensity)
-			file.write((char*)&j, sizeof(float));
-
-		uint32_t uPotentiallyVisibleCount = static_cast<uint32_t>(tArea.m_vPotentiallyVisibleAreas.size());
-		file.write((char*)&uPotentiallyVisibleCount, sizeof(uint32_t));
-		for (auto& tVisibleArea : tArea.m_vPotentiallyVisibleAreas)
+		for (int i = 0; i < 6; ++i)
 		{
-			file.write((char*)&tVisibleArea.m_uId, sizeof(uint32_t));
-			file.write((char*)&tVisibleArea.m_uAttributes, sizeof(unsigned char));
+			float flZero = 0.f;
+			file.write((char*)&flZero, sizeof(float));
 		}
+		uint32_t uPotentiallyVisibleCount = 0;
+		file.write((char*)&uPotentiallyVisibleCount, sizeof(uint32_t));
 
-		file.write((char*)&tArea.m_uInheritVisibilityFrom, sizeof(uint32_t));
+		uint32_t uInheritVisibilityFrom = 0;
+		file.write((char*)&uInheritVisibilityFrom, sizeof(uint32_t));
 		file.write((char*)&tArea.m_iTFAttributeFlags, sizeof(uint32_t));
 	}
 	file.write(m_vTailData.data(), static_cast<std::streamsize>(m_vTailData.size()));

@@ -12,6 +12,7 @@
 #include "../Features/Visuals/Hitmarker/Hitmarker.h"
 #include "../Features/NavBot/NavEngine.h"
 #include "../Features/NavBot/WorldTracker.h"
+#include "../Features/NavBotV2/NavEngineV2.h"
 #include "../Features/NavBot/Hazards.h"
 #include "../Features/NavBot/Jobs/NavBotJobs.h"
 #include "../Features/Misc/AutoVote/AutoVote.h"
@@ -56,6 +57,7 @@ MAKE_HOOK(CHLClient_LevelShutdown, U::Memory.GetVirtual(I::Client, 7), void,
 	SDK::InvalidateMapEntityStorage();
 	F::NavEngine.ClearRespawnRooms();
 	F::WorldTracker.OnLevelShutdown();
+	F::NavEngineV2.Reset();
 	F::Hazards.Reset();
 	F::NavBotSupplies.ResetCachedOrigins();
 	F::AutoVote.Reset();

@@ -1,6 +1,10 @@
 #pragma once
 #include "../../SDK/SDK.h"
 
+#include <algorithm>
+#include <cstring>
+#include <new>
+
 enum NavAttributeType
 {
     NAV_MESH_INVALID = 0,
@@ -131,10 +135,152 @@ struct AreaBindInfo_t
 struct NavConnect_t
 {
 	unsigned int m_uId = 0;
-	float m_flLength = -1;
+	unsigned char m_iDir = 0;
+	// m_iDir packs into the alignment padding before the pointer (16 bytes total).
 	CNavArea* m_pArea = nullptr;
 
 	bool operator==(const NavConnect_t& tOther) const { return m_pArea == tOther.m_pArea; }
+};
+
+// Most areas have zero or one hiding spot. Keeping that one spot inline avoids
+// a heap allocation per area while retaining the container interface used by
+// .nav loading and the job selectors. Larger spot lists spill to a heap array.
+class CHidingSpotList
+{
+	alignas(CHidingSpot) unsigned char m_storage[sizeof(CHidingSpot)];
+	uint16_t m_size = 0;
+	uint16_t m_capacity = 0; // 0 empty, 1 inline, >1 heap array
+
+	CHidingSpot* Inline() { return reinterpret_cast<CHidingSpot*>(m_storage); }
+	const CHidingSpot* Inline() const { return reinterpret_cast<const CHidingSpot*>(m_storage); }
+	CHidingSpot* Heap()
+	{
+		CHidingSpot* p = nullptr;
+		std::memcpy(&p, m_storage, sizeof(p));
+		return p;
+	}
+	const CHidingSpot* Heap() const
+	{
+		const CHidingSpot* p = nullptr;
+		std::memcpy(&p, m_storage, sizeof(p));
+		return p;
+	}
+	void SetHeap(CHidingSpot* p) { std::memcpy(m_storage, &p, sizeof(p)); }
+	CHidingSpot* Data() { return m_capacity > 1 ? Heap() : Inline(); }
+	const CHidingSpot* Data() const { return m_capacity > 1 ? Heap() : Inline(); }
+	void Release()
+	{
+		if (m_capacity > 1)
+			delete[] Heap();
+		m_size = 0;
+		m_capacity = 0;
+	}
+	void CopyFrom(const CHidingSpotList& other)
+	{
+		if (other.m_size == 0)
+			return;
+		if (other.m_size == 1)
+		{
+			new (Inline()) CHidingSpot(*other.Data());
+			m_size = 1;
+			m_capacity = 1;
+			return;
+		}
+		CHidingSpot* p = new CHidingSpot[other.m_size];
+		for (uint16_t i = 0; i < other.m_size; ++i)
+			p[i] = other.Data()[i];
+		SetHeap(p);
+		m_size = other.m_size;
+		m_capacity = other.m_size;
+	}
+	void MoveFrom(CHidingSpotList& other)
+	{
+		if (other.m_capacity > 1)
+		{
+			SetHeap(other.Heap());
+		}
+		else if (other.m_size)
+		{
+			new (Inline()) CHidingSpot(*other.Data());
+		}
+		m_size = other.m_size;
+		m_capacity = other.m_capacity;
+		other.m_size = 0;
+		other.m_capacity = 0;
+	}
+
+public:
+	CHidingSpotList() = default;
+	~CHidingSpotList() { Release(); }
+	CHidingSpotList(const CHidingSpotList& other) { CopyFrom(other); }
+	CHidingSpotList(CHidingSpotList&& other) noexcept { MoveFrom(other); }
+	CHidingSpotList& operator=(const CHidingSpotList& other)
+	{
+		if (this != &other)
+		{
+			Release();
+			CopyFrom(other);
+		}
+		return *this;
+	}
+	CHidingSpotList& operator=(CHidingSpotList&& other) noexcept
+	{
+		if (this != &other)
+		{
+			Release();
+			MoveFrom(other);
+		}
+		return *this;
+	}
+
+	size_t size() const { return m_size; }
+	size_t capacity() const { return m_capacity; }
+	size_t HeapBytes() const { return m_capacity > 1 ? size_t(m_capacity) * sizeof(CHidingSpot) : 0; }
+	bool empty() const { return m_size == 0; }
+	CHidingSpot* begin() { return Data(); }
+	CHidingSpot* end() { return Data() + m_size; }
+	const CHidingSpot* begin() const { return Data(); }
+	const CHidingSpot* end() const { return Data() + m_size; }
+	CHidingSpot& operator[](size_t i) { return Data()[i]; }
+	const CHidingSpot& operator[](size_t i) const { return Data()[i]; }
+	void clear() { Release(); }
+	void push_back(const CHidingSpot& spot)
+	{
+		if (m_capacity == 0)
+		{
+			new (Inline()) CHidingSpot(spot);
+			m_size = 1;
+			m_capacity = 1;
+			return;
+		}
+		if (m_capacity == 1)
+		{
+			if (m_size == 0)
+			{
+				*Inline() = spot;
+				m_size = 1;
+				return;
+			}
+			CHidingSpot* p = new CHidingSpot[2];
+			p[0] = *Inline();
+			p[1] = spot;
+			SetHeap(p);
+			m_size = 2;
+			m_capacity = 2;
+			return;
+		}
+		if (m_size == m_capacity)
+		{
+			const uint16_t newCap = uint16_t(std::min<size_t>(size_t(m_capacity) * 2, 65535));
+			CHidingSpot* p = new CHidingSpot[newCap];
+			for (uint16_t i = 0; i < m_size; ++i)
+				p[i] = Heap()[i];
+			delete[] Heap();
+			SetHeap(p);
+			m_capacity = newCap;
+		}
+		Heap()[m_size++] = spot;
+	}
 };
 
 struct SpotOrder_t
@@ -188,23 +334,6 @@ public:
 	float m_flMinZ;
 	float m_flMaxZ;
 	std::vector<NavConnect_t> m_vConnections;
-	std::vector<NavConnect_t> m_vConnectionsDir[4];
-	std::vector<AreaBindInfo_t> m_vPotentiallyVisibleAreas;
-	std::vector<SpotEncounter_t> m_vSpotEncounters;
-	std::vector<CHidingSpot> m_vHidingSpots;
-	std::vector<uint32_t> m_vLadders[2];
-
-	uint32_t m_uConnectionCount;
-	uint32_t m_uVisibleAreaCount;
-	uint32_t m_uInheritVisibilityFrom;
-	uint32_t m_uEncounterSpotCount;
-	unsigned char m_uHidingSpotCount;
-	uint32_t m_uLadderCount;
-
-	uint16_t m_uIndexType;
-
-	float m_flEarliestOccupyTime[2];
-	float m_flLightIntensity[4];
 
 	bool IsBlocked(int iTeam) const
 	{

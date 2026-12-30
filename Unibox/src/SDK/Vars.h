@@ -940,6 +940,7 @@ NAMESPACE_BEGIN(Vars)
 				CVar(Generate, "Generate missing navmesh", true);
 				CVar(PreferGenerated, "Prefer generated navmesh", false);
 				CVar(PathInSetup, "Path in setup time", false);
+				CVar(AccurateMovement, "Accurate movement (coast correction)", false);
 				CVarEnum(Draw, "Draw", 0b011, VISUAL | DROPDOWN_MULTI, nullptr,
 					VA_LIST("Path", "Areas", "Blacklisted zones"),
 					Path = 1 << 0, Area = 1 << 1, Blacklist = 1 << 2);

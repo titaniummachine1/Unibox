@@ -24,6 +24,7 @@
 #include "../Features/NavBot/NavEngine.h"
 #include "../Features/Misc/AutoParty/AutoParty.h"
 #include "../Features/Commands/Commands.h"
+#include "../Features/NavBotV2/NavEngineV2.h"
 #ifndef TEXTMODE
 #include "../Features/ImGui/Overlay/CaptureOverlay.h"
 #include "../Features/ImGui/Render.h"
@@ -290,6 +291,7 @@ void CCore::Load()
 			return;
 		}
 	}
+	F::NavEngineV2.InstallEntityProxyHooks();
 	I::EngineClient->ClientCmd_Unrestricted("exec catexec");
 	if (I::EngineClient->IsInGame() && I::BSPData && I::BSPData->numbrushes > 0 && I::MDLCache && I::MDLCache->m_bConnected)
 		F::World.Cache();
@@ -324,6 +326,7 @@ CCore::UnloadResult_t CCore::Unload()
 #endif
 	if (m_bFailed)
 	{
+		CNavEngineV2::UninstallEntityProxyHooks();
 		SDK::Output("unibox", "Load failed; releasing module", ERROR_COLOR, OUTPUT_DEBUG);
 		LogFailText();
 		return UnloadResult_t::Unloaded;
@@ -371,6 +374,7 @@ CCore::UnloadResult_t CCore::Unload()
 #endif
 	U::BytePatches.Unload();
 	F::NavEngine.Shutdown();
+	F::NavEngineV2.Reset();
 	F::AutoParty.Shutdown();
 	F::Commands.ShutdownSteamFriendAdd();
 #ifdef _DEBUG
@@ -404,11 +408,13 @@ CCore::UnloadResult_t CCore::Unload()
 	H::ConVars.Restore();
 	if (m_bFailedLate || bUnloadFailed)
 	{
+		if (!bUnloadFailed)
+			CNavEngineV2::UninstallEntityProxyHooks();
 		SDK::Output("unibox", bUnloadFailed ? "Unload failed; retaining module" : "Load failed; releasing module", ERROR_COLOR, OUTPUT_DEBUG);
 		LogFailText();
 		return bUnloadFailed ? UnloadResult_t::Retain : UnloadResult_t::Unloaded;
 	}
-
+	CNavEngineV2::UninstallEntityProxyHooks();
 	SDK::Output("unibox", "Unloaded", INFO_COLOR, OUTPUT_CONSOLE | OUTPUT_DEBUG);
 	return UnloadResult_t::Unloaded;
 }
