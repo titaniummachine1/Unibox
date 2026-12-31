@@ -263,6 +263,8 @@ void CNavEngineV2::EnsureBaseRouting()
 {
 	if (!m_uNodeCount || m_vTiles.empty())
 		return;
+	if (m_cutWorker.valid())
+		m_cutWorker.wait();
 	if (m_vEdges.size() != m_uNodeCount)
 	{
 		BuildEdgeData();

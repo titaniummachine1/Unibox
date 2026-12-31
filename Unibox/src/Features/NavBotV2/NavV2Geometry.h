@@ -197,9 +197,11 @@ namespace NavV2Geo
 	struct MapEntityInfo_t
 	{
 		std::string m_sClass;
+		std::string m_sTarget;
 		std::string m_sParent;
 		int m_iSolidity = 0;
 		bool m_bStartDisabled = false;
+		bool m_bDynamicKillOrDisable = false;
 		Vector m_vOrigin = {};
 		QAngle m_vAngles = {};
 	};
@@ -353,13 +355,52 @@ namespace NavV2Geo
 		std::unordered_map<int, MapEntityInfo_t> out;
 		if (!szEntities || !*szEntities)
 			return out;
+		auto fLower = [](std::string s)
+		{
+			for (char& c : s)
+				if (c >= 'A' && c <= 'Z')
+					c = char(c - 'A' + 'a');
+			return s;
+		};
+		auto fTrim = [](std::string s)
+		{
+			size_t a = 0, b = s.size();
+			while (a < b && static_cast<unsigned char>(s[a]) <= ' ') ++a;
+			while (b > a && static_cast<unsigned char>(s[b - 1]) <= ' ') --b;
+			return s.substr(a, b - a);
+		};
+		auto fWildcard = [](const std::string& sPat, const std::string& sName)
+		{
+			size_t pi = 0, ni = 0, star = std::string::npos, mark = 0;
+			while (ni < sName.size())
+			{
+				if (pi < sPat.size() && (sPat[pi] == '?' || sPat[pi] == sName[ni]))
+				{
+					++pi; ++ni;
+				}
+				else if (pi < sPat.size() && sPat[pi] == '*')
+				{
+					star = pi++; mark = ni;
+				}
+				else if (star != std::string::npos)
+				{
+					pi = star + 1; ni = ++mark;
+				}
+				else
+					return false;
+			}
+			while (pi < sPat.size() && sPat[pi] == '*')
+				++pi;
+			return pi == sPat.size();
+		};
+		std::vector<std::string> vDynamicTargets;
 		const char* p = szEntities;
 		std::string sTok;
 		while (NextMapToken(p, sTok))
 		{
 			if (sTok != "{")
 				continue;
-			std::string sClass, sModel, sSolidity, sDisabled, sParent, sOrigin, sAngles;
+			std::string sClass, sTarget, sModel, sSolidity, sDisabled, sParent, sOrigin, sAngles;
 			while (NextMapToken(p, sTok))
 			{
 				if (sTok == "}")
@@ -370,6 +411,8 @@ namespace NavV2Geo
 					break;
 				if (sKey == "classname")
 					sClass = sVal;
+				else if (sKey == "targetname")
+					sTarget = fLower(fTrim(sVal));
 				else if (sKey == "model")
 					sModel = sVal;
 				else if (sKey == "Solidity" || sKey == "solidity")
@@ -382,6 +425,23 @@ namespace NavV2Geo
 					sOrigin = sVal;
 				else if (sKey == "angles")
 					sAngles = sVal;
+				else if (sKey.size() >= 2 && sKey[0] == 'O' && sKey[1] == 'n')
+				{
+					std::string_view sv(sVal);
+					auto fNextField = [](std::string_view& view) -> std::string
+					{
+						const size_t uEnd = view.find_first_of(",\x1b");
+						std::string sOut(view.substr(0, uEnd));
+						view.remove_prefix(uEnd == std::string_view::npos ? view.size() : uEnd + 1);
+						return sOut;
+					};
+					const std::string sOutTarget = fLower(fTrim(fNextField(sv)));
+					if (sOutTarget.empty() || sOutTarget[0] == '!')
+						continue;
+					const std::string sInput = fLower(fTrim(fNextField(sv)));
+					if (sInput == "kill" || sInput == "killhierarchy" || sInput == "disable" || sInput == "toggle")
+						vDynamicTargets.push_back(sOutTarget);
+				}
 			}
 			if (sModel.size() > 1 && sModel[0] == '*')
 			{
@@ -391,6 +451,7 @@ namespace NavV2Geo
 				{
 					MapEntityInfo_t tInfo;
 					tInfo.m_sClass = sClass;
+					tInfo.m_sTarget = std::move(sTarget);
 					tInfo.m_sParent = sParent;
 					tInfo.m_iSolidity = sSolidity.empty() ? 0 : std::atoi(sSolidity.c_str());
 					tInfo.m_bStartDisabled = !sDisabled.empty() && std::atoi(sDisabled.c_str()) != 0;
@@ -399,6 +460,22 @@ namespace NavV2Geo
 					if (!sAngles.empty())
 						sscanf_s(sAngles.c_str(), "%f %f %f", &tInfo.m_vAngles.x, &tInfo.m_vAngles.y, &tInfo.m_vAngles.z);
 					out[int(iModel)] = std::move(tInfo);
+				}
+			}
+		}
+		if (!vDynamicTargets.empty())
+		{
+			for (auto& [iModel, tInfo] : out)
+			{
+				if (tInfo.m_sClass != "func_brush" || tInfo.m_sTarget.empty())
+					continue;
+				for (const auto& sPat : vDynamicTargets)
+				{
+					if (sPat == tInfo.m_sTarget || fWildcard(sPat, tInfo.m_sTarget))
+					{
+						tInfo.m_bDynamicKillOrDisable = true;
+						break;
+					}
 				}
 			}
 		}
@@ -413,18 +490,232 @@ namespace NavV2Geo
 	// only exposes render faces and omits hidden/culled sides, so open brushed
 	// models (ramps, thin walkways, clips) come out unclosed or as phantom
 	// wedges. The brush-side lump has the exact convex collision planes.
+	// Headless BSP LUMP_VISIBILITY PVS evaluator for distinguishing EF_NODRAW
+	// dormancy from ordinary PVS culling without renderer queries.
+	struct BspPvs_t
+	{
+		struct Plane_t { Vector normal{}; float dist = 0.f; };
+		struct Node_t { int32_t planeNum = 0; int32_t children[2] = {}; };
+
+		std::vector<Plane_t> m_vPlanes;
+		std::vector<Node_t> m_vNodes;
+		std::vector<int16_t> m_vLeafCluster;
+		std::vector<int16_t> m_vLeafArea;
+		std::vector<uint8_t> m_vVis;
+		int m_iHeadNode = 0;
+		int m_iNumClusters = 0;
+		mutable int m_iCachedCluster = -1;
+		mutable std::vector<uint8_t> m_vCachedPvs;
+		mutable bool m_bLastLocalValid = false;
+		mutable int m_iLastLocalCluster = -1;
+		mutable int m_iLastLocalArea = -1;
+		mutable bool m_bViewPendingConfirm = false;
+		mutable int m_iViewConfirmedCmd = 0;
+
+		void Clear()
+		{
+			m_vPlanes.clear();
+			m_vNodes.clear();
+			m_vLeafCluster.clear();
+			m_vLeafArea.clear();
+			m_vVis.clear();
+			m_iHeadNode = 0;
+			m_iNumClusters = 0;
+			m_iCachedCluster = -1;
+			m_vCachedPvs.clear();
+			m_bLastLocalValid = false;
+			m_iLastLocalCluster = -1;
+			m_iLastLocalArea = -1;
+			m_bViewPendingConfirm = false;
+			m_iViewConfirmedCmd = 0;
+		}
+
+		bool UpdateLocalViewState(bool bLocalInWorld, const Vector& vEye,
+			bool bClientStateValid, int iCurrentCmd, int iAckCmd) const
+		{
+			auto fReset = [&]()
+			{
+				m_bLastLocalValid = false;
+				m_iLastLocalCluster = -1;
+				m_iLastLocalArea = -1;
+				m_bViewPendingConfirm = false;
+				m_iViewConfirmedCmd = 0;
+			};
+			if (!bLocalInWorld || !bClientStateValid || iCurrentCmd <= 0 || iAckCmd < 0 || !IsValid())
+			{
+				fReset();
+				return false;
+			}
+			int iArea = -1;
+			const int iCluster = PointCluster(vEye, &iArea);
+			if (iCluster < 0 || iArea < 0)
+			{
+				fReset();
+				return false;
+			}
+			if (!m_bLastLocalValid || iCluster != m_iLastLocalCluster || iArea != m_iLastLocalArea)
+			{
+				m_bLastLocalValid = true;
+				m_iLastLocalCluster = iCluster;
+				m_iLastLocalArea = iArea;
+				m_iViewConfirmedCmd = iCurrentCmd;
+				m_bViewPendingConfirm = true;
+				return false;
+			}
+			if (m_bViewPendingConfirm && iAckCmd >= m_iViewConfirmedCmd)
+			{
+				m_bViewPendingConfirm = false;
+				return true;
+			}
+			return false;
+		}
+
+		bool IsViewServerConfirmed(bool bClientStateValid, int iAckCmd) const
+		{
+			return bClientStateValid && m_bLastLocalValid && !m_bViewPendingConfirm && iAckCmd >= m_iViewConfirmedCmd;
+		}
+
+		bool IsValid() const
+		{
+			return m_iNumClusters > 0 && !m_vNodes.empty() && !m_vLeafCluster.empty()
+				&& m_vLeafArea.size() == m_vLeafCluster.size()
+				&& !m_vPlanes.empty() && !m_vVis.empty();
+		}
+
+		int PointCluster(const Vector& vPt, int* pOutArea = nullptr) const
+		{
+			if (!IsValid() || !std::isfinite(vPt.x) || !std::isfinite(vPt.y) || !std::isfinite(vPt.z))
+				return -1;
+			int iIdx = m_iHeadNode;
+			const size_t uMaxSteps = m_vNodes.size();
+			for (size_t uStep = 0; uStep <= uMaxSteps; ++uStep)
+			{
+				if (iIdx < 0)
+				{
+					const int64_t iLeaf64 = -int64_t(iIdx) - 1;
+					if (iLeaf64 < 0 || size_t(iLeaf64) >= m_vLeafCluster.size())
+						return -1;
+					if (pOutArea)
+						*pOutArea = int(m_vLeafArea[size_t(iLeaf64)]);
+					return int(m_vLeafCluster[size_t(iLeaf64)]);
+				}
+				if (size_t(iIdx) >= m_vNodes.size())
+					return -1;
+				const Node_t& node = m_vNodes[size_t(iIdx)];
+				if (node.planeNum < 0 || size_t(node.planeNum) >= m_vPlanes.size())
+					return -1;
+				const Plane_t& pl = m_vPlanes[size_t(node.planeNum)];
+				const float flDist = pl.normal.x * vPt.x + pl.normal.y * vPt.y + pl.normal.z * vPt.z - pl.dist;
+				iIdx = flDist >= 0.f ? node.children[0] : node.children[1];
+			}
+			return -1;
+		}
+
+		bool EnsureClusterPvs(int iCluster) const
+		{
+			if (iCluster < 0 || iCluster >= m_iNumClusters)
+				return false;
+			const size_t uRowBytes = (size_t(m_iNumClusters) + 7u) / 8u;
+			if (iCluster == m_iCachedCluster && m_vCachedPvs.size() == uRowBytes)
+				return true;
+			const size_t uOfsPos = 4u + size_t(iCluster) * 8u;
+			if (uOfsPos + 4u > m_vVis.size())
+				return false;
+			int32_t iOff = 0;
+			std::memcpy(&iOff, m_vVis.data() + uOfsPos, sizeof(iOff));
+			const size_t uHeaderBytes = 4u + size_t(m_iNumClusters) * 8u;
+			if (iOff < 0 || size_t(iOff) < uHeaderBytes || size_t(iOff) >= m_vVis.size())
+				return false;
+			m_vCachedPvs.assign(uRowBytes, 0);
+			size_t uIn = size_t(iOff);
+			size_t uOut = 0;
+			while (uOut < uRowBytes && uIn < m_vVis.size())
+			{
+				const uint8_t uByte = m_vVis[uIn];
+				if (uByte != 0)
+				{
+					m_vCachedPvs[uOut++] = uByte;
+					++uIn;
+				}
+				else
+				{
+					if (uIn + 1u >= m_vVis.size())
+						break;
+					const size_t uSkip = size_t(m_vVis[uIn + 1u]);
+					uIn += 2u;
+					uOut = std::min(uRowBytes, uOut + uSkip);
+				}
+			}
+			m_iCachedCluster = iCluster;
+			return true;
+		}
+
+		bool BoxInPvs(const Vector& vView, const Vector& vMins, const Vector& vMaxs) const
+		{
+			if (!IsValid()
+				|| !std::isfinite(vView.x) || !std::isfinite(vView.y) || !std::isfinite(vView.z)
+				|| !std::isfinite(vMins.x) || !std::isfinite(vMins.y) || !std::isfinite(vMins.z)
+				|| !std::isfinite(vMaxs.x) || !std::isfinite(vMaxs.y) || !std::isfinite(vMaxs.z)
+				|| vMins.x > vMaxs.x || vMins.y > vMaxs.y || vMins.z > vMaxs.z)
+				return false;
+			int iViewArea = -1;
+			const int iViewCluster = PointCluster(vView, &iViewArea);
+			if (iViewCluster < 0 || iViewArea < 0 || !EnsureClusterPvs(iViewCluster))
+				return false;
+			const size_t uMaxPops = m_vNodes.size() + m_vLeafCluster.size();
+			std::vector<int32_t> vStack;
+			vStack.push_back(m_iHeadNode);
+			size_t uPops = 0;
+			while (!vStack.empty() && uPops++ < uMaxPops)
+			{
+				const int32_t iIdx = vStack.back();
+				vStack.pop_back();
+				if (iIdx < 0)
+				{
+					const int64_t iLeaf64 = -int64_t(iIdx) - 1;
+					if (iLeaf64 < 0 || size_t(iLeaf64) >= m_vLeafCluster.size())
+						continue;
+					const int iCl = int(m_vLeafCluster[size_t(iLeaf64)]);
+					const int iArea = int(m_vLeafArea[size_t(iLeaf64)]);
+					if (iArea == iViewArea && iCl >= 0 && iCl < m_iNumClusters
+						&& (m_vCachedPvs[size_t(iCl >> 3)] & (1u << (iCl & 7))) != 0)
+						return true;
+					continue;
+				}
+				if (size_t(iIdx) >= m_vNodes.size())
+					continue;
+				const Node_t& node = m_vNodes[size_t(iIdx)];
+				if (node.planeNum < 0 || size_t(node.planeNum) >= m_vPlanes.size())
+					continue;
+				const Plane_t& pl = m_vPlanes[size_t(node.planeNum)];
+				const float dMax = (pl.normal.x >= 0.f ? vMaxs.x : vMins.x) * pl.normal.x
+					+ (pl.normal.y >= 0.f ? vMaxs.y : vMins.y) * pl.normal.y
+					+ (pl.normal.z >= 0.f ? vMaxs.z : vMins.z) * pl.normal.z - pl.dist;
+				const float dMin = (pl.normal.x >= 0.f ? vMins.x : vMaxs.x) * pl.normal.x
+					+ (pl.normal.y >= 0.f ? vMins.y : vMaxs.y) * pl.normal.y
+					+ (pl.normal.z >= 0.f ? vMins.z : vMaxs.z) * pl.normal.z - pl.dist;
+				if (dMax > 0.f && vStack.size() < uMaxPops)
+					vStack.push_back(node.children[0]);
+				if (dMin < 0.f && vStack.size() < uMaxPops)
+					vStack.push_back(node.children[1]);
+			}
+			return false;
+		}
+	};
+
 	class CBspBrushSource
 	{
 	public:
 		enum class BrushModelStatus_t { kOk, kNoSolidGeometry, kInvalid };
 
-		bool Load(const char* szLevelName)
+		bool Load(const char* szLevelName, bool bLoadVis = false)
 		{
 			const auto fClear = [&]()
 			{
 				m_vPlanes.clear(); m_vNodes.clear(); m_vLeaves.clear(); m_vModels.clear();
 				m_vLeafBrushes.clear(); m_vBrushes.clear(); m_vBrushSides.clear();
 				m_vVerts.clear(); m_vFaces.clear(); m_vEdges.clear(); m_vSurfEdges.clear();
+				m_vVis.clear();
 			};
 			fClear();
 			m_sDiag.clear();
@@ -558,6 +849,72 @@ namespace NavV2Geo
 			}
 			else
 				m_sDiag = "displacement " + m_sDiag;
+			if (bLoadVis)
+			{
+				const std::string sSavedDiag = m_sDiag;
+				std::vector<uint8_t> vVis;
+				if (fReadLump(4, 1, vVis) && vVis.size() >= 4)
+					m_vVis = std::move(vVis);
+				m_sDiag = sSavedDiag;
+			}
+			return true;
+		}
+
+		bool BuildPvs(BspPvs_t& out) const
+		{
+			out.Clear();
+			if (m_vVis.size() < 4 || m_vPlanes.size() < 20 || m_vNodes.size() < 32
+				|| m_vLeaves.size() < 32 || m_vModels.size() < 48)
+				return false;
+			const int iPlaneCount = int(m_vPlanes.size() / 20);
+			const int iNodeCount = int(m_vNodes.size() / 32);
+			const int iLeafCount = int(m_vLeaves.size() / 32);
+			const int iHeadNode = RdI32(m_vModels, 36);
+			const int iNumClusters = RdI32(m_vVis, 0);
+			if (iHeadNode < 0 || iHeadNode >= iNodeCount || iNumClusters <= 0 || iNumClusters > 65536)
+				return false;
+			if (size_t(4) + size_t(iNumClusters) * 8u > m_vVis.size())
+				return false;
+			out.m_vPlanes.resize(size_t(iPlaneCount));
+			for (int i = 0; i < iPlaneCount; ++i)
+			{
+				const size_t uOff = size_t(i) * 20u;
+				const Vector vN = { RdF32(m_vPlanes, uOff), RdF32(m_vPlanes, uOff + 4), RdF32(m_vPlanes, uOff + 8) };
+				const float flD = RdF32(m_vPlanes, uOff + 12);
+				if (!std::isfinite(vN.x) || !std::isfinite(vN.y) || !std::isfinite(vN.z) || !std::isfinite(flD))
+				{
+					out.Clear();
+					return false;
+				}
+				out.m_vPlanes[size_t(i)] = { vN, flD };
+			}
+			out.m_vNodes.resize(size_t(iNodeCount));
+			for (int i = 0; i < iNodeCount; ++i)
+			{
+				const size_t uOff = size_t(i) * 32u;
+				const int iPlane = RdI32(m_vNodes, uOff);
+				const int iC0 = RdI32(m_vNodes, uOff + 4);
+				const int iC1 = RdI32(m_vNodes, uOff + 8);
+				if (iPlane < 0 || iPlane >= iPlaneCount
+					|| iC0 >= iNodeCount || (iC0 < 0 && -int64_t(iC0) - 1 >= iLeafCount)
+					|| iC1 >= iNodeCount || (iC1 < 0 && -int64_t(iC1) - 1 >= iLeafCount))
+				{
+					out.Clear();
+					return false;
+				}
+				out.m_vNodes[size_t(i)] = { iPlane, { iC0, iC1 } };
+			}
+			out.m_vLeafCluster.resize(size_t(iLeafCount));
+			out.m_vLeafArea.resize(size_t(iLeafCount));
+			for (int i = 0; i < iLeafCount; ++i)
+			{
+				const size_t uLeafOff = size_t(i) * 32u;
+				out.m_vLeafCluster[size_t(i)] = RdI16(m_vLeaves, uLeafOff + 4u);
+				out.m_vLeafArea[size_t(i)] = int16_t(RdU16(m_vLeaves, uLeafOff + 6u) & 0x1FFu);
+			}
+			out.m_vVis = m_vVis;
+			out.m_iHeadNode = iHeadNode;
+			out.m_iNumClusters = iNumClusters;
 			return true;
 		}
 
@@ -774,6 +1131,12 @@ namespace NavV2Geo
 			std::memcpy(&i, v.data() + o, sizeof(i));
 			return i;
 		}
+		static int16_t RdI16(const std::vector<uint8_t>& v, size_t o)
+		{
+			int16_t i = 0;
+			std::memcpy(&i, v.data() + o, sizeof(i));
+			return i;
+		}
 		static int RdU16(const std::vector<uint8_t>& v, size_t o)
 		{
 			uint16_t u = 0;
@@ -792,6 +1155,7 @@ namespace NavV2Geo
 		std::vector<uint8_t> m_vFaces;
 		std::vector<uint8_t> m_vEdges;
 		std::vector<uint8_t> m_vSurfEdges;
+		std::vector<uint8_t> m_vVis;
 		std::string m_sDiag;
 	};
 
@@ -1190,7 +1554,7 @@ namespace NavV2Geo
 					const auto& tInfo = tMapEntities.at(iModel);
 					const bool bStaticClass = tInfo.m_sClass == "func_brush" ? tInfo.m_iSolidity == 2
 						: (tInfo.m_sClass == "func_conveyor" || tInfo.m_sClass == "func_breakable" || tInfo.m_sClass == "func_wall");
-					const bool bKeep = bStaticClass && tInfo.m_sParent.empty() && !tInfo.m_bStartDisabled;
+					const bool bKeep = bStaticClass && tInfo.m_sParent.empty() && !tInfo.m_bStartDisabled && !tInfo.m_bDynamicKillOrDisable;
 					if (!bKeep)
 						continue;
 					std::vector<std::vector<Vector4D>> vModelBrushes;

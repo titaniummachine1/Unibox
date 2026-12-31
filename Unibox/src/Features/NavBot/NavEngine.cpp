@@ -28,12 +28,6 @@ static uint32_t s_v2RouteRevision = 0;
 
 namespace
 {
-	struct DoorPoseCache_t
-	{
-		Vector m_vOrigin = {};
-		Vector m_vAngles = {};
-	};
-	std::unordered_map<int, DoorPoseCache_t> s_tDoorPoseCache;
 	bool s_bDoorWake = false;
 	struct DestinationTickState_t
 	{
@@ -132,107 +126,6 @@ static bool IsDoorEntity(CBaseEntity* pEntity)
 		return true;
 	// Some campaign/event maps use func_movelinear brush gates.
 	return F::NavEngineV2.IsMoveLinearEntity(pEntity);
-}
-
-static bool ComputeDoorProbe(CBaseEntity* pDoor, const Vector& vClosedOrigin, const Vector& vClosedAngles,
-	Vector& vCenter, Vector& vNormal, float& flHalfThick, float& flFloorZ)
-{
-	if (!pDoor)
-		return false;
-	Vector vMins = {}, vMaxs = {};
-	bool bHaveBounds = false;
-	if (ICollideable* pCol = pDoor->GetCollideable())
-	{
-		const Vector a = pCol->OBBMins();
-		const Vector b = pCol->OBBMaxs();
-		if (std::isfinite(a.x) && std::isfinite(a.y) && std::isfinite(a.z)
-			&& std::isfinite(b.x) && std::isfinite(b.y) && std::isfinite(b.z)
-			&& b.x > a.x + 0.05f && b.y > a.y + 0.05f && b.z > a.z + 0.05f)
-		{
-			vMins = a;
-			vMaxs = b;
-			bHaveBounds = true;
-		}
-	}
-	if (!bHaveBounds)
-	{
-		vMins = pDoor->m_vecMins();
-		vMaxs = pDoor->m_vecMaxs();
-		if (!(vMaxs.x > vMins.x + 0.05f && vMaxs.y > vMins.y + 0.05f && vMaxs.z > vMins.z + 0.05f))
-			return false;
-	}
-	matrix3x4 tMat{};
-	Math::AngleMatrix(vClosedAngles, tMat, true);
-	tMat[0][3] = vClosedOrigin.x;
-	tMat[1][3] = vClosedOrigin.y;
-	tMat[2][3] = vClosedOrigin.z;
-
-	const float flDx = vMaxs.x - vMins.x;
-	const float flDy = vMaxs.y - vMins.y;
-	const int iAxis = flDx <= flDy ? 0 : 1;
-	vNormal = { tMat[0][iAxis], tMat[1][iAxis], 0.f };
-	const float flLen = std::sqrt(vNormal.x * vNormal.x + vNormal.y * vNormal.y);
-	if (flLen < 0.5f)
-		return false;
-	vNormal.x /= flLen;
-	vNormal.y /= flLen;
-
-	const Vector vLCenter{ (vMins.x + vMaxs.x) * 0.5f, (vMins.y + vMaxs.y) * 0.5f, (vMins.z + vMaxs.z) * 0.5f };
-	vCenter = {
-		tMat[0][0] * vLCenter.x + tMat[0][1] * vLCenter.y + tMat[0][2] * vLCenter.z + tMat[0][3],
-		tMat[1][0] * vLCenter.x + tMat[1][1] * vLCenter.y + tMat[1][2] * vLCenter.z + tMat[1][3],
-		tMat[2][0] * vLCenter.x + tMat[2][1] * vLCenter.y + tMat[2][2] * vLCenter.z + tMat[2][3]
-	};
-	float flMinZ = FLT_MAX;
-	bool bFinite = true;
-	for (int c = 0; c < 8; ++c)
-	{
-		const Vector local = {
-			(c & 1) ? vMaxs.x : vMins.x,
-			(c & 2) ? vMaxs.y : vMins.y,
-			(c & 4) ? vMaxs.z : vMins.z
-		};
-		const float z = tMat[2][0] * local.x + tMat[2][1] * local.y + tMat[2][2] * local.z + tMat[2][3];
-		if (!std::isfinite(z))
-		{
-			bFinite = false;
-			break;
-		}
-		flMinZ = std::min(flMinZ, z);
-	}
-	if (!bFinite || !std::isfinite(vCenter.x) || !std::isfinite(vCenter.y) || !std::isfinite(vCenter.z))
-		return false;
-	vCenter.z = flMinZ;
-	flHalfThick = 0.5f * (iAxis == 0 ? flDx : flDy);
-	flFloorZ = flMinZ;
-	return true;
-}
-
-static bool DoorPassableByHull(CTFPlayer* pLocal, CBaseEntity* pDoor, const BlockedDoor_t& tDoor)
-{
-	if (!I::EngineTrace)
-		return true;
-	Vector vCenter{}, vNormal{};
-	float flHalfThick = 0.f, flFloorZ = 0.f;
-	if (!ComputeDoorProbe(pDoor, tDoor.m_vClosedOrigin, tDoor.m_vClosedAngles, vCenter, vNormal, flHalfThick, flFloorZ))
-		return true;
-	Vector vBase = vCenter;
-	vBase.z += 1.f;
-	const float flReach = flHalfThick + 64.f;
-	const Vector vA = vBase - vNormal * flReach;
-	const Vector vB = vBase + vNormal * flReach;
-	// Ignore low floor/step lips near the threshold while keeping the top at
-	// standing height; a closed slab still intersects this core hull.
-	static const Vector vMins = { -24.f, -24.f, 16.f };
-	static const Vector vMaxs = { 24.f, 24.f, 82.f };
-	auto fSweep = [&](const Vector& vStart, const Vector& vEnd) -> bool
-	{
-		CTraceFilterWorldAndPropsOnly tFilter(pLocal);
-		CGameTrace tTrace{};
-		SDK::TraceHull(vStart, vEnd, vMins, vMaxs, MASK_PLAYERSOLID, &tFilter, &tTrace);
-		return !tTrace.startsolid && !tTrace.allsolid && tTrace.fraction >= 0.999f;
-	};
-	return fSweep(vA, vB) && fSweep(vB, vA);
 }
 
 struct GroundMotion_t
@@ -490,17 +383,27 @@ bool CNavEngine::IsPlayerPassableNavigation(CTFPlayer* pLocal, const Vector vFro
 	if (vDelta.LengthSqr() < 64.f) return true;
 	if (vTo.z - vFrom.z > PLAYER_JUMP_HEIGHT) return false;
 
+	constexpr float flProbeHalfWidth = 12.f;
+	const Vector vMins(-flProbeHalfWidth, -flProbeHalfWidth, PLAYER_STEP_HEIGHT);
+	const Vector vMaxsStand(flProbeHalfWidth, flProbeHalfWidth, PLAYER_HEIGHT);
+	const Vector vMaxsCrouch(flProbeHalfWidth, flProbeHalfWidth, PLAYER_DUCK_HEIGHT);
+
 	CTraceFilterNavigation tFilter(pLocal);
-	PathHullSegment_t tSegment{};
-	bool bCrouch = false;
-	CBaseEntity* pHit = nullptr;
-	if (NavHull::WalkHull(&tFilter, vFrom, vTo, HALF_PLAYER_WIDTH, true, bCrouch, tSegment, pHit))
+	CGameTrace tTrace{};
+	SDK::TraceHull(vFrom, vTo, vMins, vMaxsStand, nMask, &tFilter, &tTrace);
+	if (!tTrace.startsolid && !tTrace.allsolid && tTrace.fraction >= 1.f)
+		return true;
+
+	CBaseEntity* pStandBlocker = tTrace.m_pEnt;
+	SDK::TraceHull(vFrom, vTo, vMins, vMaxsCrouch, nMask, &tFilter, &tTrace);
+	if (!tTrace.startsolid && !tTrace.allsolid && tTrace.fraction >= 1.f)
 	{
-		if (pbNeedsCrouch) *pbNeedsCrouch = bCrouch;
+		if (pbNeedsCrouch) *pbNeedsCrouch = true;
 		return true;
 	}
+
 	if (ppBlocker)
-		*ppBlocker = pHit;
+		*ppBlocker = tTrace.m_pEnt ? tTrace.m_pEnt : pStandBlocker;
 	return false;
 }
 
@@ -1552,7 +1455,7 @@ bool CNavEngine::WalkPathSegment(ITraceFilter* pFilter, const Vector& vFrom, con
 		return true;
 	}
 
-	if (!NavHull::WalkHull(pFilter, vFrom, vTo, HALF_PLAYER_WIDTH, true, bCrouch, tSegment, pHit))
+	if (!NavHull::WalkHull(pFilter, vFrom, vTo, NAV_GEN_HALF_WIDTH, true, bCrouch, tSegment, pHit))
 		return false;
 
 	// Keep this cache tiny and profile-free: old 4096-entry profile vectors
@@ -1849,7 +1752,6 @@ void CNavEngine::Reset(bool bForced)
 			ReleaseBlockedDoor(tDoor);
 	}
 	m_vBlockedDoors.clear();
-	s_tDoorPoseCache.clear();
 	s_bDoorWake = false;
 	m_tDoorUpdateTimer.Update();
 	m_bLocalAreaSearchFailed = false;
@@ -2905,18 +2807,11 @@ void CNavEngine::BlockDoor(CBaseEntity* pDoor)
 	m_pMap->m_navfile.QueryOverlapping(vCenter, (vMaxs - vMins).Length() * 0.5f + 64.f, vCandidates);
 
 	it->m_vAreas.clear();
-	const bool bFirstBlock = it->m_iStrikes == 0;
 	it->m_iStrikes++;
-	if (bFirstBlock)
-	{
-		// Keep the original closed doorway reference; a re-cut can trigger
-		// while a sliding door is still finishing its closing animation.
-		it->m_vClosedOrigin = vOrigin;
-		it->m_vClosedAngles = pDoor->GetAbsAngles();
-	}
+	it->m_vClosedOrigin = vOrigin;
+	it->m_vClosedAngles = pDoor->GetAbsAngles();
 	it->m_iExpireTick = TICKCOUNT_TIMESTAMP(30.f * std::min(it->m_iStrikes, 6));
 	it->m_bActive = true;
-	s_tDoorPoseCache[iIndex] = { vOrigin, pDoor->GetAbsAngles() };
 	F::NavEngineV2.SetDoorBlocked(iIndex, true);
 
 	for (auto pArea : vCandidates)
@@ -2959,10 +2854,6 @@ void CNavEngine::UpdateBlockedDoors()
 		s_bDoorWake = false;
 		return;
 	}
-	// Game events (round/capture/payload/flag changes) wake the small set of
-	// known door blockers immediately; otherwise only their cached pose is
-	// compared at 4 Hz. A hull sweep runs only after that pose changes or on a
-	// wake event, never continuously for a stationary door.
 	const bool bWake = s_bDoorWake;
 	s_bDoorWake = false;
 	if (!bWake && !m_tDoorUpdateTimer.Run(0.25f))
@@ -2970,55 +2861,26 @@ void CNavEngine::UpdateBlockedDoors()
 	if (bWake)
 		m_tDoorUpdateTimer.Update();
 
-	CTFPlayer* pLocal = H::Entities.GetLocal();
-	const int iNow = I::GlobalVars ? I::GlobalVars->tickcount : 0;
-	for (auto it = m_vBlockedDoors.begin(); it != m_vBlockedDoors.end();)
+	const int iNow = I::GlobalVars->tickcount;
+	for (auto& tDoor : m_vBlockedDoors)
 	{
-		auto& tDoor = *it;
-		auto* pEntity = I::ClientEntityList->GetClientEntity(tDoor.m_iEntIndex);
-		auto* pDoor = pEntity ? pEntity->As<CBaseEntity>() : nullptr;
-		if (!pDoor || !IsDoorEntity(pDoor))
-		{
-			if (tDoor.m_bActive)
-				ReleaseBlockedDoor(tDoor);
-			s_tDoorPoseCache.erase(tDoor.m_iEntIndex);
-			it = m_vBlockedDoors.erase(it);
+		if (!tDoor.m_bActive)
 			continue;
-		}
-		if (pDoor->IsDormant() || !pLocal)
-		{
-			++it;
-			continue;
-		}
 
-		auto& tPose = s_tDoorPoseCache[tDoor.m_iEntIndex];
-		const Vector vOrigin = pDoor->GetAbsOrigin();
-		const Vector vAngles = pDoor->GetAbsAngles();
-		const bool bPoseChanged = vOrigin.DistToSqr(tPose.m_vOrigin) > 0.01f
-			|| vAngles.DistToSqr(tPose.m_vAngles) > 0.01f;
-		if (!bWake && !bPoseChanged)
-		{
-			if (tDoor.m_bActive && iNow >= tDoor.m_iExpireTick)
-				tDoor.m_iExpireTick = TICKCOUNT_TIMESTAMP(30.f * std::min(tDoor.m_iStrikes, 6));
-			++it;
-			continue;
-		}
-		tPose.m_vOrigin = vOrigin;
-		tPose.m_vAngles = vAngles;
-
-		const bool bPassable = DoorPassableByHull(pLocal, pDoor, tDoor);
-		if (!bPassable && !tDoor.m_bActive)
-			BlockDoor(pDoor);
-		else if (bPassable && tDoor.m_bActive)
+		auto pEntity = I::ClientEntityList->GetClientEntity(tDoor.m_iEntIndex);
+		auto pDoor = pEntity ? pEntity->As<CBaseEntity>() : nullptr;
+		const bool bGone = !pDoor;
+		const bool bMoved = pDoor && !pDoor->IsDormant()
+			&& (pDoor->GetAbsOrigin().DistToSqr(tDoor.m_vClosedOrigin) > 8.f * 8.f
+				|| pDoor->GetAbsAngles().DistToSqr(tDoor.m_vClosedAngles) > 5.f * 5.f);
+		if (bGone || bMoved || iNow >= tDoor.m_iExpireTick)
 			ReleaseBlockedDoor(tDoor);
-		else if (tDoor.m_bActive && iNow >= tDoor.m_iExpireTick)
-		{
-			// Keep the live cut fresh for long-lived blockers; expiry only gates
-			// the legacy nav-area blacklist.
-			tDoor.m_iExpireTick = TICKCOUNT_TIMESTAMP(30.f * std::min(tDoor.m_iStrikes, 6));
-		}
-		++it;
 	}
+
+	std::erase_if(m_vBlockedDoors, [iNow](const BlockedDoor_t& tDoor)
+		{
+			return !tDoor.m_bActive && iNow >= tDoor.m_iExpireTick;
+		});
 }
 
 void CNavEngine::ResetStuckProgress(const Vector& vLocalOrigin, const Vector& vCrumbTarget)
@@ -3382,9 +3244,10 @@ void CNavEngine::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 	{
 		m_uPolicyEpoch = uEpoch;
 		if (m_pMap) m_pMap->ClearDynamicBlocks();
-		// Door blockers are physical facts, not round policy: keep tracking them
-		// across setup/round/capture transitions so an opening or closing door
-		// updates its cut immediately instead of waiting for another stuck cycle.
+		for (auto& tDoor : m_vBlockedDoors)
+			if (tDoor.m_bActive)
+				F::NavEngineV2.SetDoorBlocked(tDoor.m_iEntIndex, false);
+		m_vBlockedDoors.clear();
 		ClearFailedDestination();
 		ClearStuckDestination();
 		if (IsPathing())

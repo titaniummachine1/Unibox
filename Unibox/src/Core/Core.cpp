@@ -327,6 +327,8 @@ CCore::UnloadResult_t CCore::Unload()
 	if (m_bFailed)
 	{
 		CNavEngineV2::UninstallEntityProxyHooks();
+		Sleep(50);
+		HookActivity::Wait();
 		SDK::Output("unibox", "Load failed; releasing module", ERROR_COLOR, OUTPUT_DEBUG);
 		LogFailText();
 		return UnloadResult_t::Unloaded;
@@ -351,8 +353,10 @@ CCore::UnloadResult_t CCore::Unload()
 		LogFailText();
 		return UnloadResult_t::Retain;
 	}
+	CNavEngineV2::UninstallEntityProxyHooks();
 	SDK::ShutdownSteamScreenshotHook();
 	F::SteamProfileCache.Shutdown();
+	Sleep(50);
 	HookActivity::Wait();
 	BoneReconst::Shutdown();
 	F::Radio.Shutdown();
@@ -408,13 +412,10 @@ CCore::UnloadResult_t CCore::Unload()
 	H::ConVars.Restore();
 	if (m_bFailedLate || bUnloadFailed)
 	{
-		if (!bUnloadFailed)
-			CNavEngineV2::UninstallEntityProxyHooks();
 		SDK::Output("unibox", bUnloadFailed ? "Unload failed; retaining module" : "Load failed; releasing module", ERROR_COLOR, OUTPUT_DEBUG);
 		LogFailText();
 		return bUnloadFailed ? UnloadResult_t::Retain : UnloadResult_t::Unloaded;
 	}
-	CNavEngineV2::UninstallEntityProxyHooks();
 	SDK::Output("unibox", "Unloaded", INFO_COLOR, OUTPUT_CONSOLE | OUTPUT_DEBUG);
 	return UnloadResult_t::Unloaded;
 }

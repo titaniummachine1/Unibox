@@ -1272,14 +1272,14 @@ void CNavEngineV2::UpdateCuts(CTFPlayer* local)
 				seen[size_t(node.m_iIndex)] = 1;
 				if (node.m_iIndex != iIndex || bIncludeRoot)
 					fRefreshDynamicIndex(node.m_iIndex);
+				const auto itScript = m_mScriptEntToObstacle.find(node.m_iIndex);
+				if (itScript != m_mScriptEntToObstacle.end())
+					QueueScriptObstacle(itScript->second, bForce);
 				CBaseEntity* ent = fAttachedEntityAt(node.m_iIndex);
 				if (!ent)
 					continue;
 				if (ent->GetClassID() == ETFClassID::CFuncTrackTrain)
 					fRebuildAttachedIndex(node.m_iIndex);
-				const auto itScript = m_mScriptEntToObstacle.find(node.m_iIndex);
-				if (itScript != m_mScriptEntToObstacle.end())
-					QueueScriptObstacle(itScript->second, bForce);
 				if (node.m_iDepth >= 32)
 					continue;
 				for (CBaseEntity* child = ent->FirstMoveChild(); child && iTop < int(stack.size()); child = child->NextMovePeer())
@@ -1363,13 +1363,30 @@ void CNavEngineV2::UpdateCuts(CTFPlayer* local)
 			const uint8_t uPendingEvents = m_iPendingMapEventMask;
 			m_iPendingMapEventMask = 0;
 			for (size_t oi = 0; oi < m_vScriptObstacles.size(); ++oi)
-				if (m_vScriptObstacles[oi].m_bDoor || (m_vScriptObstacles[oi].m_iEventMask & uPendingEvents))
+				if (m_vScriptObstacles[oi].m_bDoor || (uPendingEvents & kNavMapEventRound) || (m_vScriptObstacles[oi].m_iEventMask & uPendingEvents))
 					QueueScriptObstacle(int(oi), true);
 			m_doorPolicyDirty = true;
 			m_bCutsDirty = true;
 		}
 		if (m_bScriptObstaclesNeedMatch)
 			MatchScriptObstacles();
+		const bool bLocalInWorld = local && local->IsAlive() && !local->IsDormant()
+			&& local->m_iObserverMode() == OBS_MODE_NONE;
+		const Vector vLocalEye = bLocalInWorld ? local->GetEyePosition() : Vector{};
+		const bool bClientStateValid = I::ClientState && I::ClientState->m_nDeltaTick > 0;
+		const int iCurrentCmd = bClientStateValid
+			? (I::ClientState->lastoutgoingcommand + I::ClientState->chokedcommands + 1) : 0;
+		const int iAckCmd = bClientStateValid ? I::ClientState->last_command_ack : -1;
+		if (m_pBspPvs && m_pBspPvs->UpdateLocalViewState(bLocalInWorld, vLocalEye, bClientStateValid, iCurrentCmd, iAckCmd))
+		{
+			for (size_t oi = 0; oi < m_vScriptObstacles.size(); ++oi)
+			{
+				const auto& ob = m_vScriptObstacles[oi];
+				if (!ob.m_bDoor && ob.m_bCanDisable && ob.m_bHasLastWorldBounds && ob.m_iEntIndex > 0
+					&& (ob.m_bActiveCut || !ob.m_vActiveSubCuts.empty() || ob.m_bHasTop))
+					QueueScriptObstacle(int(oi), false);
+			}
+		}
 		if (!m_vScriptPending.empty())
 		{
 			std::vector<int> vPending;
@@ -1400,9 +1417,17 @@ void CNavEngineV2::UpdateCuts(CTFPlayer* local)
 					ob.m_bForced = false;
 					ob.m_bHasTop = false;
 					ob.m_iLastCheckTick = iNow;
-					ApplyDoorCutPolicy(ob);
 					if (ob.m_bDoor)
+					{
+						ApplyDoorCutPolicy(ob);
 						m_doorPolicyDirty = true;
+					}
+					else
+					{
+						ob.m_bActiveCut = false;
+						ob.m_vActiveSubCuts.clear();
+						ob.m_bHasLastWorldBounds = false;
+					}
 					m_bCutsDirty = true;
 				};
 				auto fApplyDormantEventDoor = [&](ScriptObstacle_t& d)
@@ -1415,14 +1440,14 @@ void CNavEngineV2::UpdateCuts(CTFPlayer* local)
 					const bool bTeamBlocked = DoorBlockedByTeamOwner(d, oi, iTeam);
 					const bool bEventAllowed = (d.m_iEventOpenMask & m_iFiredMapEventMask) != 0;
 					const bool bNewEventOpened = d.m_bNonRendered && d.m_bHoldOpen
-						&& bEventAllowed && !bTeamBlocked
+						&& bEventAllowed && !bTeamBlocked && !d.IsLocked()
 						&& (d.m_bEventOpened || d.m_uOpenDirections == 0);
 					if (d.m_bEventOpened != bNewEventOpened)
 					{
 						d.m_bEventOpened = bNewEventOpened;
 						m_doorPolicyDirty = true;
 					}
-					if (d.m_bEventOpened && !bTeamBlocked)
+					if (d.m_bEventOpened && !bTeamBlocked && !d.IsLocked())
 						d.m_bActiveCut = false;
 					else
 						ApplyDoorCutPolicy(d);
@@ -1432,7 +1457,11 @@ void CNavEngineV2::UpdateCuts(CTFPlayer* local)
 					if (ob.m_bDoor)
 						fApplyDormantEventDoor(ob);
 					else
-						ApplyDoorCutPolicy(ob);
+					{
+						ob.m_bActiveCut = false;
+						ob.m_vActiveSubCuts.clear();
+						ob.m_bHasLastWorldBounds = false;
+					}
 					ob.m_bDirty = false;
 					ob.m_bForced = false;
 					ob.m_iLastCheckTick = iNow;
@@ -1463,6 +1492,25 @@ void CNavEngineV2::UpdateCuts(CTFPlayer* local)
 					{
 						fApplyDormantEventDoor(ob);
 						m_bCutsDirty = true;
+					}
+					else if (ob.m_bCanDisable && (ob.m_bActiveCut || !ob.m_vActiveSubCuts.empty() || ob.m_bHasTop))
+					{
+						const bool bEventDisabled = (ob.m_iEventDisableMask & m_iFiredMapEventMask) != 0;
+						const bool bInLocalPvs = !bEventDisabled && ob.m_bHasLastWorldBounds && bLocalInWorld && m_pBspPvs
+							&& m_pBspPvs->IsViewServerConfirmed(bClientStateValid, iAckCmd)
+							&& m_pBspPvs->BoxInPvs(vLocalEye, ob.m_vLastWorldMins, ob.m_vLastWorldMaxs);
+						if (bEventDisabled || bInLocalPvs)
+						{
+							// Source's CFuncBrush::TurnOff / CDynamicProp::TurnOff sets EF_NODRAW
+							// alongside FSOLID_NOT_SOLID, making the entity dormant on clients
+							// without delivering the solid-flags delta.
+							ob.m_bActiveCut = false;
+							ob.m_vActiveSubCuts.clear();
+							ob.m_bHasTop = false;
+							ob.m_bHasLastPose = false;
+							ob.m_bHasLastWorldBounds = false;
+							m_bCutsDirty = true;
+						}
 					}
 					ob.m_bDirty = false;
 					ob.m_bForced = false;
@@ -1837,7 +1885,12 @@ void CNavEngineV2::UpdateCuts(CTFPlayer* local)
 		for (const auto& ob : m_vScriptObstacles)
 		{
 			if (ob.m_bActiveCut && !ob.m_bSeparator)
-				cuts.push_back(ob.m_tCut);
+			{
+				if (!ob.m_vActiveSubCuts.empty())
+					cuts.insert(cuts.end(), ob.m_vActiveSubCuts.begin(), ob.m_vActiveSubCuts.end());
+				else
+					cuts.push_back(ob.m_tCut);
+			}
 			if (ob.m_bHasTop)
 				tops.push_back(ob.m_tTop);
 		}

@@ -17,6 +17,7 @@
 
 struct ImDrawList;
 class CNavFile;
+namespace NavV2Geo { struct BspPvs_t; }
 
 inline constexpr uint32_t kNavV2NoNode = 0xFFFFFFFFu;
 inline constexpr uint16_t kNavV2NoIndex = 0xFFFFu;
@@ -351,9 +352,12 @@ private:
 		std::string m_sModel;
 		bool m_bDoor = true;
 		bool m_bInitiallyLocked = false;
+		int8_t m_iRuntimeLockState = 0; // 0 = initial spawnflag, -1 = unlocked by map event, 1 = locked by map event
+		bool IsLocked() const { return m_iRuntimeLockState != 0 ? (m_iRuntimeLockState > 0) : m_bInitiallyLocked; }
 		bool m_bSeparator = false;
 		bool m_bNonRendered = false;
 		bool m_bHoldOpen = false;
+		bool m_bCanDisable = false;
 		Vector m_vClosedOrigin{};
 		Vector m_vClosedAngles{};
 		Vector m_vClosedCenter{};
@@ -362,7 +366,13 @@ private:
 		Vector m_vLastAngles{};
 		uint8_t m_iEventMask = kNavMapEventPeriodic;
 		uint8_t m_iEventOpenMask = 0;
+		uint8_t m_iEventUnlockMask = 0;
+		uint8_t m_iEventLockMask = 0;
+		uint8_t m_iEventDisableMask = 0;
 		bool m_bEventOpened = false;
+		Vector m_vLastWorldMins{};
+		Vector m_vLastWorldMaxs{};
+		bool m_bHasLastWorldBounds = false;
 		int m_iEntIndex = 0;
 		uint32_t m_uEntHandle = 0;
 		int m_iLastCheckTick = 0;
@@ -377,6 +387,8 @@ private:
 		int m_iNextMatchTick = 0;
 		Pane_t m_tCut{};
 		Pane_t m_tCutClosed{};
+		std::vector<Pane_t> m_vLocalSubBounds; // per-convex-brush local AABBs for multi-brush inline models
+		std::vector<Pane_t> m_vActiveSubCuts;
 		DynamicTop_t m_tTop{};
 		bool m_bHasTop = false;
 	};
@@ -399,6 +411,7 @@ private:
 	std::vector<ScriptObstacle_t> m_vScriptObstacles;
 	std::vector<ScriptTrigger_t> m_vScriptTriggers;
 	std::unordered_map<int, int> m_mScriptEntToObstacle;
+	std::shared_ptr<NavV2Geo::BspPvs_t> m_pBspPvs;
 	uint32_t m_uEntityNotifyCount = 0;
 	uint32_t m_uDoorLifecycleWakes = 0;
 	uint32_t m_uDoorLifecycleRemovals = 0;
@@ -458,6 +471,7 @@ private:
 		const std::vector<NavV2HazardBox_t>& vDynamic, int iLocalTeam, const Vector& p);
 	void ParseHazards(const std::string& sEntities, const std::string& sLevelName);
 	void ParseMapEvents(const std::string& sEntities);
+	void PopulateScriptObstacleSubBounds();
 	void QueueScriptObstacle(int iObstacle, bool bForce);
 	void MatchScriptObstacles();
 	void RevalidateScriptObstacle(ScriptObstacle_t& obstacle, int iObstacle, CBaseEntity* pEntity, CTFPlayer* pLocal, bool bForce);

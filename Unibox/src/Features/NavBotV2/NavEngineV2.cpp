@@ -1,6 +1,7 @@
 #include "NavEngineV2.h"
 #include "NavV2Geometry.h"
 #include "../../Utils/NetVars/NetVars.h"
+#include "../../Utils/Hooks/Hooks.h"
 
 #include "../NavBot/TFConstants.h"
 #include "../NavBot/Hazards.h"
@@ -140,6 +141,7 @@ void CNavEngineV2::ResetState()
 	m_vNodeTier.clear();
 	m_vScriptObstacles.clear();
 	m_vScriptTriggers.clear();
+	m_pBspPvs.reset();
 	g_vParentedDoorVisuals.clear();
 	g_vStaticDynamicProps.clear();
 	g_mDynamicMeshTops.clear();

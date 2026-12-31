@@ -3,6 +3,52 @@
 // -----------------------------------------------------------------------------
 void CNavEngineV2::ParseEntityAnchors(const std::string& sEntities)
 {
+	auto fLower = [](std::string s)
+	{
+		for (char& c : s)
+			if (c >= 'A' && c <= 'Z')
+				c = char(c - 'A' + 'a');
+		return s;
+	};
+	auto fTrim = [](std::string s)
+	{
+		size_t a = 0, b = s.size();
+		while (a < b && static_cast<unsigned char>(s[a]) <= ' ') ++a;
+		while (b > a && static_cast<unsigned char>(s[b - 1]) <= ' ') --b;
+		return s.substr(a, b - a);
+	};
+	auto fWildcard = [](const std::string& sPat, const std::string& sName)
+	{
+		size_t pi = 0, ni = 0, star = std::string::npos, mark = 0;
+		while (ni < sName.size())
+		{
+			if (pi < sPat.size() && (sPat[pi] == '?' || sPat[pi] == sName[ni]))
+			{
+				++pi; ++ni;
+			}
+			else if (pi < sPat.size() && sPat[pi] == '*')
+			{
+				star = pi++; mark = ni;
+			}
+			else if (star != std::string::npos)
+			{
+				pi = star + 1; ni = ++mark;
+			}
+			else
+				return false;
+		}
+		while (pi < sPat.size() && sPat[pi] == '*')
+			++pi;
+		return pi == sPat.size();
+	};
+	struct PaneCandidate_t
+	{
+		std::string m_sTarget;
+		std::string m_sModel;
+		Vector m_vOrigin{};
+	};
+	std::vector<PaneCandidate_t> vPaneCandidates;
+	std::vector<std::string> vDynamicBrushTargets;
 	std::vector<std::pair<Vector, int>> vFallbackStarts;
 	size_t uPos = 0;
 	std::string sTok;
@@ -11,10 +57,11 @@ void CNavEngineV2::ParseEntityAnchors(const std::string& sEntities)
 		if (sTok != "{")
 			continue;
 		std::string sClass;
+		std::string sTarget;
 		std::string sOrigin;
 		std::string sModel;
 		std::string sTeamNum;
-		bool bAlwaysSolid = false, bFixed = true;
+		bool bAlwaysSolid = false, bFixed = true, bStartDisabled = false;
 		bool bHaveOrigin = false;
 		while (NextToken(sEntities, uPos, sTok))
 		{
@@ -26,18 +73,39 @@ void CNavEngineV2::ParseEntityAnchors(const std::string& sEntities)
 				break;
 			if (sKey == "classname")
 				sClass = sVal;
+			else if (sKey == "targetname")
+				sTarget = fLower(fTrim(sVal));
 			else if (sKey == "model")
 				sModel = sVal;
 			else if (sKey == "TeamNum" || sKey == "teamnum")
 				sTeamNum = sVal;
 			else if (sKey == "Solidity" || sKey == "solidity")
 				bAlwaysSolid = sVal == "2";
+			else if (sKey == "StartDisabled" || sKey == "startdisabled")
+				bStartDisabled = std::atoi(sVal.c_str()) != 0;
 			else if ((sKey == "parentname" && !sVal.empty()) || (sKey == "angles" && sVal != "0 0 0"))
 				bFixed = false;
 			else if (sKey == "origin")
 			{
 				sOrigin = sVal;
 				bHaveOrigin = true;
+			}
+			else if (sKey.size() >= 2 && sKey[0] == 'O' && sKey[1] == 'n')
+			{
+				std::string_view sv(sVal);
+				auto fNextField = [](std::string_view& view) -> std::string
+				{
+					const size_t uEnd = view.find_first_of(",\x1b");
+					std::string sOut(view.substr(0, uEnd));
+					view.remove_prefix(uEnd == std::string_view::npos ? view.size() : uEnd + 1);
+					return sOut;
+				};
+				const std::string sOutTarget = fLower(fTrim(fNextField(sv)));
+				if (sOutTarget.empty() || sOutTarget[0] == '!')
+					continue;
+				const std::string sInput = fLower(fTrim(fNextField(sv)));
+				if (sInput == "kill" || sInput == "killhierarchy" || sInput == "disable" || sInput == "toggle")
+					vDynamicBrushTargets.push_back(sOutTarget);
 			}
 		}
 		if (sClass.empty())
@@ -46,7 +114,7 @@ void CNavEngineV2::ParseEntityAnchors(const std::string& sEntities)
 		if (sClass == "func_movelinear" && sModel.starts_with("*")
 			&& std::find(m_vMoveLinearModels.begin(), m_vMoveLinearModels.end(), sModel) == m_vMoveLinearModels.end())
 			m_vMoveLinearModels.push_back(sModel);
-		const bool bPane = sClass == "func_brush" && bAlwaysSolid && bFixed && sModel.starts_with("*");
+		const bool bPane = sClass == "func_brush" && bAlwaysSolid && bFixed && !bStartDisabled && sModel.starts_with("*");
 		if ((iWeight <= 0 && !bPane) || !bHaveOrigin)
 			continue;
 		Vector vOrigin = {};
@@ -56,18 +124,7 @@ void CNavEngineV2::ParseEntityAnchors(const std::string& sEntities)
 			continue;
 		if (bPane)
 		{
-			// Inline models are absent from the world brush query. Limit the bounds
-			// approximation to thin, upright panels; never box a whole room or arch.
-			const auto* model = I::ModelLoader ? I::ModelLoader->FindModel(sModel.c_str()) : nullptr;
-			if (model && I::ModelInfoClient)
-			{
-				Vector lo, hi;
-				I::ModelInfoClient->GetModelBounds(model, lo, hi);
-				const Vector size = hi - lo;
-				if (size.x > 0 && size.y > 0 && std::min(size.x, size.y) <= kCellSize
-					&& std::max(size.x, size.y) >= 48.f && size.z >= 62.f)
-					m_vPanes.push_back({ vOrigin + lo, vOrigin + hi });
-			}
+			vPaneCandidates.push_back({ std::move(sTarget), std::move(sModel), vOrigin });
 			continue;
 		}
 		if (std::fabs(vOrigin.x) < 0.01f && std::fabs(vOrigin.y) < 0.01f && std::fabs(vOrigin.z) < 0.01f)
@@ -99,6 +156,35 @@ void CNavEngineV2::ParseEntityAnchors(const std::string& sEntities)
 		else if (sClass.starts_with("item_ammopack"))
 			m_vAmmoPoints.push_back({ vOrigin, 0 });
 		m_vAnchors.push_back({ vOrigin, iWeight });
+	}
+	for (const auto& cand : vPaneCandidates)
+	{
+		bool bDynamic = false;
+		if (!cand.m_sTarget.empty())
+		{
+			for (const auto& sPat : vDynamicBrushTargets)
+			{
+				if (sPat == cand.m_sTarget || fWildcard(sPat, cand.m_sTarget))
+				{
+					bDynamic = true;
+					break;
+				}
+			}
+		}
+		if (bDynamic)
+			continue;
+		// Inline models are absent from the world brush query. Limit the bounds
+		// approximation to thin, upright panels; never box a whole room or arch.
+		const auto* model = I::ModelLoader ? I::ModelLoader->FindModel(cand.m_sModel.c_str()) : nullptr;
+		if (model && I::ModelInfoClient)
+		{
+			Vector lo, hi;
+			I::ModelInfoClient->GetModelBounds(model, lo, hi);
+			const Vector size = hi - lo;
+			if (size.x > 0 && size.y > 0 && std::min(size.x, size.y) <= kCellSize
+				&& std::max(size.x, size.y) >= 48.f && size.z >= 62.f)
+				m_vPanes.push_back({ cand.m_vOrigin + lo, cand.m_vOrigin + hi });
+		}
 	}
 	// Generic editor starts can sit outside gameplay; use them only without TF2 team spawns.
 	if (m_vSpawns.empty())
@@ -142,14 +228,15 @@ void CNavEngineV2::ParseMapEvents(const std::string& sEntities)
 	auto fLower = [](std::string s)
 	{
 		for (char& c : s)
-			c = char(std::tolower(static_cast<unsigned char>(c)));
+			if (c >= 'A' && c <= 'Z')
+				c = char(c - 'A' + 'a');
 		return s;
 	};
 	auto fTrim = [](std::string s)
 	{
 		size_t a = 0, b = s.size();
-		while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
-		while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+		while (a < b && static_cast<unsigned char>(s[a]) <= ' ') ++a;
+		while (b > a && static_cast<unsigned char>(s[b - 1]) <= ' ') --b;
 		return s.substr(a, b - a);
 	};
 	auto fWildcard = [](const std::string& sPat, const std::string& sName)
@@ -201,6 +288,7 @@ void CNavEngineV2::ParseMapEvents(const std::string& sEntities)
 		std::string m_sStartDisabled;
 		std::string m_sRenderMode;
 		std::string m_sWait;
+		std::string m_sSolidity;
 		Vector m_vOrigin{};
 		Vector m_vAngles{};
 		std::vector<IoOutput_t> m_vOutputs;
@@ -248,6 +336,8 @@ void CNavEngineV2::ParseMapEvents(const std::string& sEntities)
 				e.m_sRenderMode = fTrim(sVal);
 			else if (sKey == "wait" || sKey == "Wait")
 				e.m_sWait = fTrim(sVal);
+			else if (sKey == "Solidity" || sKey == "solidity")
+				e.m_sSolidity = fTrim(sVal);
 			else if (sKey == "origin")
 				sOrigin = sVal;
 			else if (sKey == "angles")
@@ -372,7 +462,7 @@ void CNavEngineV2::ParseMapEvents(const std::string& sEntities)
 	};
 	auto fClassMask = [](const std::string& sClass) -> uint8_t
 	{
-		if (sClass == "logic_auto") return kNavMapEventRound;
+		if (sClass == "logic_auto" || sClass == "team_control_point_round") return kNavMapEventRound;
 		if (sClass.starts_with("team_control_point") || sClass.starts_with("trigger_capture"))
 			return kNavMapEventCapture;
 		if (sClass.starts_with("path_track"))
@@ -494,6 +584,8 @@ void CNavEngineV2::ParseMapEvents(const std::string& sEntities)
 		{
 			if (const model_t* pDoorModel = I::ModelLoader->FindModel(e.m_sModel.c_str()))
 			{
+				if (pDoorModel->type == mod_brush && pDoorModel->brush.nummodelsurfaces == 0)
+					ob.m_bNonRendered = true;
 				Vector lo{}, hi{};
 				I::ModelInfoClient->GetModelBounds(pDoorModel, lo, hi);
 				if (std::isfinite(lo.x) && std::isfinite(lo.y) && std::isfinite(lo.z)
@@ -557,6 +649,39 @@ void CNavEngineV2::ParseMapEvents(const std::string& sEntities)
 		}
 		entityObstacle[i] = int(m_vScriptObstacles.size());
 		m_vScriptObstacles.push_back(std::move(ob));
+	}
+
+	for (size_t i = 0; i < entities.size(); ++i)
+	{
+		for (const auto& edge : adj[i])
+		{
+			if (edge.to < 0 || edge.to >= int(entities.size()))
+				continue;
+			const int iDst = entityObstacle[size_t(edge.to)];
+			if (iDst < 0 || m_vScriptObstacles[size_t(iDst)].m_bDoor)
+				continue;
+			const IoEntity_t& dstEnt = entities[size_t(edge.to)];
+			if (dstEnt.m_sClass == "func_brush" && std::atoi(dstEnt.m_sSolidity.c_str()) != 2)
+			{
+				if (edge.sInput == "disable" || edge.sInput == "turnoff" || edge.sInput == "toggle")
+					m_vScriptObstacles[size_t(iDst)].m_bCanDisable = true;
+			}
+			else if (dstEnt.m_sClass == "func_wall_toggle")
+			{
+				if (edge.sInput == "toggle")
+					m_vScriptObstacles[size_t(iDst)].m_bCanDisable = true;
+			}
+			else if (dstEnt.m_sClass == "prop_dynamic"
+				&& (edge.sInput == "disable" || edge.sInput == "turnoff"))
+			{
+				for (const auto& other : adj[i])
+					if (other.to == edge.to && other.sKey == edge.sKey && other.sInput == "disablecollision")
+					{
+						m_vScriptObstacles[size_t(iDst)].m_bCanDisable = true;
+						break;
+					}
+			}
+		}
 	}
 
 	// Only explicit opening inputs on obstacle edges, reached through logic
@@ -643,8 +768,13 @@ void CNavEngineV2::ParseMapEvents(const std::string& sEntities)
 				const int to = edge.to;
 				if (entityObstacle[size_t(to)] >= 0)
 				{
+					auto& dstOb = m_vScriptObstacles[size_t(entityObstacle[size_t(to)])];
 					if (edge.m_bOpens)
-						m_vScriptObstacles[size_t(entityObstacle[size_t(to)])].m_iEventOpenMask |= bits;
+						dstOb.m_iEventOpenMask |= bits;
+					if (edge.sInput == "unlock")
+						dstOb.m_iEventUnlockMask |= bits;
+					else if (edge.sInput == "lock")
+						dstOb.m_iEventLockMask |= bits;
 				}
 				else if (edge.sInput == "enable" && entities[size_t(to)].m_sClass.starts_with("trigger_"))
 					entityEventEnableMask[size_t(to)] |= bits;
@@ -678,7 +808,103 @@ void CNavEngineV2::ParseMapEvents(const std::string& sEntities)
 			{
 				if (edge.sInput == "enable" && entities[size_t(edge.to)].m_sClass.starts_with("trigger_"))
 					entityEventEnableMask[size_t(edge.to)] |= bits;
+				else if (entityObstacle[size_t(edge.to)] >= 0)
+				{
+					auto& dstOb = m_vScriptObstacles[size_t(entityObstacle[size_t(edge.to)])];
+					if (edge.sInput == "unlock")
+						dstOb.m_iEventUnlockMask |= bits;
+					else if (edge.sInput == "lock")
+						dstOb.m_iEventLockMask |= bits;
+				}
 			}
+		}
+
+		// Restrict event-based dormant clearing strictly to unambiguous one-shot
+		// OnSetupFinished -> Disable/TurnOff non-door obstacles reached only via
+		// enabled logic_relay Trigger/OnTrigger edges, with no Enable/TurnOn/Toggle
+		// or EnableCollision edge anywhere in the entity graph.
+		std::vector<uint8_t> vHasAnyEnableOrToggle(m_vScriptObstacles.size(), 0);
+		for (size_t i = 0; i < entities.size(); ++i)
+		{
+			for (const auto& edge : adj[i])
+			{
+				if (edge.to < 0 || edge.to >= int(entities.size()))
+					continue;
+				const int iDst = entityObstacle[size_t(edge.to)];
+				if (iDst < 0 || m_vScriptObstacles[size_t(iDst)].m_bDoor)
+					continue;
+				if (edge.sInput == "enable" || edge.sInput == "turnon"
+					|| edge.sInput == "toggle" || edge.sInput == "enablecollision")
+					vHasAnyEnableOrToggle[size_t(iDst)] = 1;
+			}
+		}
+		auto fIsEnabledRelay = [&](int iIdx) -> bool
+		{
+			const IoEntity_t& ent = entities[size_t(iIdx)];
+			return ent.m_sClass == "logic_relay" && std::atoi(ent.m_sStartDisabled.c_str()) == 0;
+		};
+		std::vector<uint8_t> vSetupFinish(entities.size(), 0);
+		std::vector<int> vSfStack;
+		std::vector<uint8_t> vSetupDirectDisable(m_vScriptObstacles.size(), 0);
+		std::vector<uint8_t> vSetupHide(m_vScriptObstacles.size(), 0);
+		std::vector<uint8_t> vSetupDisableCol(m_vScriptObstacles.size(), 0);
+		auto fRecordSetupObstacle = [&](const Edge_t& edge)
+		{
+			const int iDst = entityObstacle[size_t(edge.to)];
+			if (iDst < 0 || m_vScriptObstacles[size_t(iDst)].m_bDoor)
+				return;
+			const IoEntity_t& dstEnt = entities[size_t(edge.to)];
+			if (dstEnt.m_sClass == "func_brush" && std::atoi(dstEnt.m_sSolidity.c_str()) != 2)
+			{
+				if (edge.sInput == "disable" || edge.sInput == "turnoff")
+					vSetupDirectDisable[size_t(iDst)] = 1;
+			}
+			else if (dstEnt.m_sClass == "prop_dynamic")
+			{
+				if (edge.sInput == "disable" || edge.sInput == "turnoff")
+					vSetupHide[size_t(iDst)] = 1;
+				else if (edge.sInput == "disablecollision")
+					vSetupDisableCol[size_t(iDst)] = 1;
+			}
+		};
+		for (size_t i = 0; i < entities.size(); ++i)
+		{
+			for (const auto& edge : adj[i])
+			{
+				if (edge.to < 0 || edge.to >= int(entities.size()) || edge.sKey != "onsetupfinished")
+					continue;
+				if (entityObstacle[size_t(edge.to)] >= 0)
+					fRecordSetupObstacle(edge);
+				else if (edge.sInput == "trigger" && fIsEnabledRelay(edge.to) && !vSetupFinish[size_t(edge.to)])
+				{
+					vSetupFinish[size_t(edge.to)] = 1;
+					vSfStack.push_back(edge.to);
+				}
+			}
+		}
+		while (!vSfStack.empty())
+		{
+			const int cur = vSfStack.back();
+			vSfStack.pop_back();
+			for (const auto& edge : adj[size_t(cur)])
+			{
+				if (edge.to < 0 || edge.to >= int(entities.size()) || edge.sKey != "ontrigger")
+					continue;
+				if (entityObstacle[size_t(edge.to)] >= 0)
+					fRecordSetupObstacle(edge);
+				else if (edge.sInput == "trigger" && fIsEnabledRelay(edge.to) && !vSetupFinish[size_t(edge.to)])
+				{
+					vSetupFinish[size_t(edge.to)] = 1;
+					vSfStack.push_back(edge.to);
+				}
+			}
+		}
+		for (size_t oi = 0; oi < m_vScriptObstacles.size(); ++oi)
+		{
+			auto& ob = m_vScriptObstacles[oi];
+			if (!ob.m_bDoor && ob.m_bCanDisable && !vHasAnyEnableOrToggle[oi]
+				&& (vSetupDirectDisable[oi] || (vSetupHide[oi] && vSetupDisableCol[oi])))
+				ob.m_iEventDisableMask = kNavMapEventSetup;
 		}
 	}
 
@@ -686,8 +912,11 @@ void CNavEngineV2::ParseMapEvents(const std::string& sEntities)
 	{
 		return sClass.starts_with("trigger_") || sClass == "func_button" || sClass == "func_rot_button";
 	};
-	auto fIsAxisAlignedBoxModel = [](const model_t* pModel) -> bool
+	auto fExtractTriggerBoxCorners = [](const model_t* pModel, const Vector& lo, const Vector& hi,
+		std::array<Vector, 8>& aLocalCorners) -> bool
 	{
+		for (int c = 0; c < 8; ++c)
+			aLocalCorners[size_t(c)] = { (c & 1) ? hi.x : lo.x, (c & 2) ? hi.y : lo.y, (c & 4) ? hi.z : lo.z };
 		if (!pModel || pModel->type != mod_brush || pModel->brush.nummodelsurfaces != 6)
 			return false;
 		const auto& brush = pModel->brush;
@@ -696,8 +925,8 @@ void CNavEngineV2::ParseMapEvents(const std::string& sEntities)
 			|| brush.firstmodelsurface < 0 || brush.firstmodelsurface > pShared->numsurfaces
 			|| brush.nummodelsurfaces > pShared->numsurfaces - brush.firstmodelsurface)
 			return false;
-		int iSeen[3][2] = {};
-		for (int i = 0; i < brush.nummodelsurfaces; ++i)
+		const cplane_t* aPlanes[6] = {};
+		for (int i = 0; i < 6; ++i)
 		{
 			const msurface2_t& surf = pShared->surfaces2[brush.firstmodelsurface + i];
 			const cplane_t* pPlane = surf.plane;
@@ -706,6 +935,13 @@ void CNavEngineV2::ParseMapEvents(const std::string& sEntities)
 			const Vector& n = pPlane->normal;
 			if (!std::isfinite(n.x) || !std::isfinite(n.y) || !std::isfinite(n.z))
 				return false;
+			aPlanes[i] = pPlane;
+		}
+		int iSeen[3][2] = {};
+		bool bAxisAligned = true;
+		for (int i = 0; i < 6 && bAxisAligned; ++i)
+		{
+			const Vector& n = aPlanes[i]->normal;
 			int iAxis = -1;
 			for (int axis = 0; axis < 3; ++axis)
 				if (std::fabs(n[axis]) > 0.999f)
@@ -714,18 +950,118 @@ void CNavEngineV2::ParseMapEvents(const std::string& sEntities)
 					break;
 				}
 			if (iAxis < 0)
-				return false;
+			{
+				bAxisAligned = false;
+				break;
+			}
 			for (int axis = 0; axis < 3; ++axis)
 				if (axis != iAxis && std::fabs(n[axis]) > 0.01f)
-					return false;
+				{
+					bAxisAligned = false;
+					break;
+				}
+			if (!bAxisAligned)
+				break;
 			const int iSign = n[iAxis] < 0.f ? 1 : 0;
 			if (iSeen[iAxis][iSign])
-				return false;
+			{
+				bAxisAligned = false;
+				break;
+			}
 			iSeen[iAxis][iSign] = 1;
 		}
-		for (int axis = 0; axis < 3; ++axis)
-			if (!iSeen[axis][0] || !iSeen[axis][1])
+		if (bAxisAligned)
+		{
+			for (int axis = 0; axis < 3; ++axis)
+				if (!iSeen[axis][0] || !iSeen[axis][1])
+				{
+					bAxisAligned = false;
+					break;
+				}
+		}
+		if (bAxisAligned)
+			return true;
+
+		// Rotated upright 6-face box: solve exact 8 OBB corners from the 3 plane pairs.
+		std::vector<const cplane_t*> vZ, vH;
+		vZ.reserve(2);
+		vH.reserve(4);
+		for (int i = 0; i < 6; ++i)
+		{
+			const cplane_t* pPlane = aPlanes[i];
+			if (!std::isfinite(pPlane->dist))
 				return false;
+			const Vector& n = pPlane->normal;
+			if (std::fabs(n.z) > 0.999f && std::fabs(n.x) <= 0.01f && std::fabs(n.y) <= 0.01f)
+				vZ.push_back(pPlane);
+			else if (std::fabs(n.z) < 0.01f && (n.x * n.x + n.y * n.y) > 0.98f)
+				vH.push_back(pPlane);
+			else
+				return false;
+		}
+		if (vZ.size() != 2 || vH.size() != 4)
+			return false;
+		auto fDot2D = [](const cplane_t* a, const cplane_t* b) -> double
+		{
+			return double(a->normal.x) * double(b->normal.x) + double(a->normal.y) * double(b->normal.y);
+		};
+		std::vector<const cplane_t*> vG0, vG1;
+		vG0.push_back(vH[0]);
+		for (size_t i = 1; i < 4; ++i)
+		{
+			if (std::fabs(fDot2D(vH[i], vH[0])) > 0.98)
+				vG0.push_back(vH[i]);
+			else
+				vG1.push_back(vH[i]);
+		}
+		if (vG0.size() != 2 || vG1.size() != 2)
+			return false;
+		if (std::fabs(fDot2D(vG1[0], vG1[1])) <= 0.98 || std::fabs(fDot2D(vG0[0], vG1[0])) >= 0.25)
+			return false;
+		auto fSolveTriple = [](const cplane_t* p0, const cplane_t* p1, const cplane_t* p2, Vector& vOut) -> bool
+		{
+			const double a1 = p0->normal.x, b1 = p0->normal.y, c1 = p0->normal.z, d1 = p0->dist;
+			const double a2 = p1->normal.x, b2 = p1->normal.y, c2 = p1->normal.z, d2 = p1->dist;
+			const double a3 = p2->normal.x, b3 = p2->normal.y, c3 = p2->normal.z, d3 = p2->dist;
+			const double m00 = b2 * c3 - b3 * c2;
+			const double m01 = a2 * c3 - a3 * c2;
+			const double m02 = a2 * b3 - a3 * b2;
+			const double det = a1 * m00 - b1 * m01 + c1 * m02;
+			if (!std::isfinite(det) || std::fabs(det) < 1e-4)
+				return false;
+			const double x = (d1 * m00 - b1 * (d2 * c3 - d3 * c2) + c1 * (d2 * b3 - d3 * b2)) / det;
+			const double y = (a1 * (d2 * c3 - d3 * c2) - d1 * m01 + c1 * (a2 * d3 - a3 * d2)) / det;
+			const double z = (a1 * (b2 * d3 - b3 * d2) - b1 * (a2 * d3 - a3 * d2) + d1 * m02) / det;
+			if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z))
+				return false;
+			vOut = { float(x), float(y), float(z) };
+			return true;
+		};
+		std::array<Vector, 8> aSolved{};
+		Vector sMin = { FLT_MAX, FLT_MAX, FLT_MAX }, sMax = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+		for (int iz = 0; iz < 2; ++iz)
+			for (int ib = 0; ib < 2; ++ib)
+				for (int ia = 0; ia < 2; ++ia)
+				{
+					Vector pt{};
+					if (!fSolveTriple(vZ[size_t(iz)], vG0[size_t(ia)], vG1[size_t(ib)], pt))
+						return false;
+					aSolved[size_t((iz << 2) | (ib << 1) | ia)] = pt;
+					sMin.x = std::min(sMin.x, pt.x); sMin.y = std::min(sMin.y, pt.y); sMin.z = std::min(sMin.z, pt.z);
+					sMax.x = std::max(sMax.x, pt.x); sMax.y = std::max(sMax.y, pt.y); sMax.z = std::max(sMax.z, pt.z);
+				}
+		if ((aSolved[1] - aSolved[0]).Length() < 4.f
+			|| (aSolved[2] - aSolved[0]).Length() < 4.f
+			|| (aSolved[4] - aSolved[0]).Length() < 4.f)
+			return false;
+		for (int k = 0; k < 3; ++k)
+		{
+			if (sMax[k] - sMin[k] < 4.f
+				|| std::fabs(sMin[k] - lo[k]) > 4.f
+				|| std::fabs(sMax[k] - hi[k]) > 4.f)
+				return false;
+		}
+		aLocalCorners = aSolved;
 		return true;
 	};
 	auto fFilterConditions = [&](const std::string& sFilter,
@@ -760,12 +1096,13 @@ void CNavEngineV2::ParseMapEvents(const std::string& sEntities)
 		matrix3x4 mat{};
 		Math::AngleMatrix(e.m_vAngles, mat, true);
 		mat[0][3] = e.m_vOrigin.x; mat[1][3] = e.m_vOrigin.y; mat[2][3] = e.m_vOrigin.z;
+		std::array<Vector, 8> aLocalCorners{};
 		ScriptTrigger_t trig;
-		trig.m_bBoxModel = fIsAxisAlignedBoxModel(pModel);
+		trig.m_bBoxModel = fExtractTriggerBoxCorners(pModel, lo, hi, aLocalCorners);
 		Vector mins = { FLT_MAX, FLT_MAX, FLT_MAX }, maxs = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
 		for (int c = 0; c < 8; ++c)
 		{
-			const Vector local = { (c & 1) ? hi.x : lo.x, (c & 2) ? hi.y : lo.y, (c & 4) ? hi.z : lo.z };
+			const Vector& local = aLocalCorners[size_t(c)];
 			const Vector p = {
 				mat[0][0] * local.x + mat[0][1] * local.y + mat[0][2] * local.z + mat[0][3],
 				mat[1][0] * local.x + mat[1][1] * local.y + mat[1][2] * local.z + mat[1][3],
@@ -1147,22 +1484,50 @@ void CNavEngineV2::NotifyMapEvent(uint8_t eventMask)
 	const bool bRoundReset = (eventMask & kNavMapEventRound) != 0 && (eventMask & kNavMapEventSetup) == 0;
 	if (bRoundReset)
 	{
-		m_iFiredMapEventMask = 0;
+		m_iFiredMapEventMask = kNavMapEventRound;
 		for (auto& ob : m_vScriptObstacles)
-			if (ob.m_bDoor && ob.m_bEventOpened)
-				ob.m_bEventOpened = false;
+		{
+			if (!ob.m_bDoor)
+			{
+				ob.m_bActiveCut = false;
+				ob.m_vActiveSubCuts.clear();
+				ob.m_bHasTop = false;
+				ob.m_bHasLastPose = false;
+				ob.m_bHasLastWorldBounds = false;
+				continue;
+			}
+			ob.m_bEventOpened = false;
+			ob.m_iRuntimeLockState = 0;
+		}
 	}
 	else
 		m_iFiredMapEventMask |= eventMask;
 	m_nextCutTick = 0;
 	if (eventMask & (kNavMapEventRound | kNavMapEventSetup))
 		m_bScriptObstaclesNeedMatch = true;
+	const uint8_t uLockEventMask = uint8_t(((eventMask & kNavMapEventSetup) ? (eventMask & ~kNavMapEventRound) : eventMask) & ~kNavMapEventPayload);
 	for (size_t oi = 0; oi < m_vScriptObstacles.size(); ++oi)
 	{
 		auto& ob = m_vScriptObstacles[oi];
 		if (!ob.m_bDoor)
 			continue;
-		if ((ob.m_iEventOpenMask & eventMask) != 0 || ob.m_bEventOpened)
+		bool bQueue = (ob.m_iEventOpenMask & eventMask) != 0 || ob.m_bEventOpened;
+		const bool bUnlockHit = (ob.m_iEventUnlockMask & uLockEventMask) != 0;
+		const bool bLockHit = (ob.m_iEventLockMask & uLockEventMask) != 0;
+		if (bUnlockHit && !bLockHit)
+		{
+			if (ob.m_iRuntimeLockState != -1)
+				bQueue = true;
+			ob.m_iRuntimeLockState = -1;
+		}
+		else if (bLockHit && !bUnlockHit)
+		{
+			if (ob.m_iRuntimeLockState != 1 || ob.m_bEventOpened)
+				bQueue = true;
+			ob.m_iRuntimeLockState = 1;
+			ob.m_bEventOpened = false;
+		}
+		if (bQueue)
 			QueueScriptObstacle(int(oi), true);
 	}
 }
@@ -1191,6 +1556,7 @@ namespace
 	#define NAV_V2_PROXY_WRAPPER(NAME, OLD, FORCE) \
 	void NAME(const CRecvProxyData* pData, void* pStruct, void* pOut) \
 	{ \
+		TRACK_HOOK; \
 		if (OLD) OLD(pData, pStruct, pOut); \
 		if (pStruct && !G::Unload) \
 			F::NavEngineV2.NotifyEntityChanged(reinterpret_cast<CBaseEntity*>(pStruct), FORCE); \
@@ -1200,6 +1566,7 @@ namespace
 	#define NAV_V2_COLLISION_PROXY_WRAPPER(NAME, OLD) \
 	void NAME(const CRecvProxyData* pData, void* pStruct, void* pOut) \
 	{ \
+		TRACK_HOOK; \
 		if (OLD) OLD(pData, pStruct, pOut); \
 		if (pStruct && !G::Unload) \
 		{ \
@@ -1436,7 +1803,19 @@ static bool IsDoorLeafPhysicallyClear(const Vector& closedCutMins, const Vector&
 		|| liveMax.z <= cmin.z + kExitEps || liveMin.z >= cmax.z - kExitEps;
 	const bool bStandGapUnder = (cmax.z - cmin.z) >= TFGame::HULL_HEIGHT
 		&& (liveMin.z - cmin.z) >= TFGame::HULL_HEIGHT;
-	return bLeafExited || bStandGapUnder;
+	const float flDx = cmax.x - cmin.x;
+	const float flDy = cmax.y - cmin.y;
+	const bool bWideX = flDx >= flDy;
+	const float flWidth = bWideX ? flDx : flDy;
+	const float flThick = bWideX ? flDy : flDx;
+	const float flLoGap = bWideX ? (liveMin.x - cmin.x) : (liveMin.y - cmin.y);
+	const float flHiGap = bWideX ? (cmax.x - liveMax.x) : (cmax.y - liveMax.y);
+	const float flSideGap = flLoGap > flHiGap ? flLoGap : flHiGap;
+	const bool bHingeCleared = flWidth > flThick
+		&& flSideGap >= (flWidth - flThick - kExitEps)
+		&& flSideGap >= 50.f
+		&& (cmax.z - cmin.z) >= TFGame::HULL_HEIGHT;
+	return bLeafExited || bStandGapUnder || bHingeCleared;
 }
 
 bool CNavEngineV2::TriggerTeamMatches(const ScriptTrigger_t& trig, int iTeam) const
@@ -1514,7 +1893,7 @@ bool CNavEngineV2::DoorBlockedByTeamOwner(const ScriptObstacle_t&, int iObstacle
 
 uint8_t CNavEngineV2::ClosedDoorOpenDirections(const ScriptObstacle_t& obstacle, int iObstacle, int iTeam) const
 {
-	if (!obstacle.m_bHasClosedPlane || obstacle.m_bInitiallyLocked)
+	if (!obstacle.m_bHasClosedPlane || obstacle.IsLocked())
 		return 0;
 	if (DoorBlockedByTeamOwner(obstacle, iObstacle, iTeam))
 		return 0;
@@ -1656,6 +2035,8 @@ void CNavEngineV2::RevalidateScriptObstacle(ScriptObstacle_t& obstacle, int iObs
 	obstacle.m_vLastAngles = vAngles;
 	obstacle.m_bHasLastPose = true;
 	obstacle.m_bHasTop = false;
+	obstacle.m_bHasLastWorldBounds = false;
+	obstacle.m_vActiveSubCuts.clear();
 
 	ICollideable* pCol = pEnt->GetCollideable();
 	if (!obstacle.m_bDoor && (!pCol || !pCol->IsSolid() || (pCol->GetSolidFlags() & FSOLID_TRIGGER)))
@@ -1730,6 +2111,9 @@ void CNavEngineV2::RevalidateScriptObstacle(ScriptObstacle_t& obstacle, int iObs
 			obstacle.m_bActiveCut = false;
 			return;
 		}
+		obstacle.m_vLastWorldMins = wmin;
+		obstacle.m_vLastWorldMaxs = wmax;
+		obstacle.m_bHasLastWorldBounds = true;
 	}
 
 	// Horizontal moving brush surfaces (retractable bridges, lowering control
@@ -1826,6 +2210,8 @@ void CNavEngineV2::RevalidateScriptObstacle(ScriptObstacle_t& obstacle, int iObs
 			&& IsLowFloorProp(wmin, wmax, pEnt, floorTop))
 		{
 			obstacle.m_bActiveCut = false;
+			if (!obstacle.m_bHasTop)
+				obstacle.m_bHasLastWorldBounds = false;
 			return;
 		}
 		bBlocking = true;
@@ -1836,5 +2222,37 @@ void CNavEngineV2::RevalidateScriptObstacle(ScriptObstacle_t& obstacle, int iObs
 		return;
 	}
 	obstacle.m_tCut = { wmin - Vector(24, 24, 62), wmax + Vector(24, 24, 0) };
+	obstacle.m_vActiveSubCuts.clear();
+	if (!obstacle.m_vLocalSubBounds.empty())
+	{
+		for (const auto& sub : obstacle.m_vLocalSubBounds)
+		{
+			Vector smin = { FLT_MAX, FLT_MAX, FLT_MAX }, smax = { -FLT_MAX, -FLT_MAX, -FLT_MAX };
+			bool bSubOk = true;
+			for (int c = 0; c < 8; ++c)
+			{
+				const Vector local = {
+					(c & 1) ? sub.maxs.x : sub.mins.x,
+					(c & 2) ? sub.maxs.y : sub.mins.y,
+					(c & 4) ? sub.maxs.z : sub.mins.z
+				};
+				const Vector p = fTransform(local);
+				if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z))
+				{
+					bSubOk = false;
+					break;
+				}
+				smin.x = std::min(smin.x, p.x); smin.y = std::min(smin.y, p.y); smin.z = std::min(smin.z, p.z);
+				smax.x = std::max(smax.x, p.x); smax.y = std::max(smax.y, p.y); smax.z = std::max(smax.z, p.z);
+			}
+			if (bSubOk && smax.x > smin.x && smax.y > smin.y && smax.z > smin.z)
+				obstacle.m_vActiveSubCuts.push_back({ smin - Vector(24, 24, 62), smax + Vector(24, 24, 0) });
+		}
+		if (!obstacle.m_vActiveSubCuts.empty())
+		{
+			obstacle.m_bActiveCut = true;
+			return;
+		}
+	}
 	obstacle.m_bActiveCut = true;
 }

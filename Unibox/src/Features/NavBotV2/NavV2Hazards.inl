@@ -428,6 +428,61 @@ void CNavEngineV2::CollectLiveAnchors()
 	}
 }
 
+void CNavEngineV2::PopulateScriptObstacleSubBounds()
+{
+	m_pBspPvs.reset();
+	bool bNeedSubBounds = false;
+	bool bNeedVis = false;
+	for (const auto& ob : m_vScriptObstacles)
+	{
+		if (ob.m_bDoor)
+			continue;
+		if (ob.m_sModel.size() > 1 && ob.m_sModel[0] == '*')
+			bNeedSubBounds = true;
+		if (ob.m_bCanDisable)
+			bNeedVis = true;
+	}
+	if ((!bNeedSubBounds && !bNeedVis) || !I::EngineClient)
+		return;
+	NavV2Geo::CBspBrushSource tBsp;
+	if (!tBsp.Load(I::EngineClient->GetLevelName(), bNeedVis))
+		return;
+	if (bNeedVis)
+	{
+		auto pPvs = std::make_shared<NavV2Geo::BspPvs_t>();
+		if (tBsp.BuildPvs(*pPvs))
+			m_pBspPvs = std::move(pPvs);
+	}
+	if (!bNeedSubBounds)
+		return;
+	for (auto& ob : m_vScriptObstacles)
+	{
+		if (ob.m_bDoor || ob.m_sModel.size() <= 1 || ob.m_sModel[0] != '*')
+			continue;
+		const int iModel = std::atoi(ob.m_sModel.c_str() + 1);
+		if (iModel <= 0)
+			continue;
+		std::vector<std::vector<Vector4D>> vBrushes;
+		if (!tBsp.BuildModelBrushes(iModel, vBrushes) || vBrushes.size() <= 1)
+			continue;
+		ob.m_vLocalSubBounds.clear();
+		for (const auto& vPlanes : vBrushes)
+		{
+			NavV2Geo::Mesh_t tTmp;
+			NavV2Geo::Stats_t tStats{};
+			Vector vLo{}, vHi{};
+			NavV2Geo::AddBrushTriangles(vPlanes, tTmp, tStats, &vLo, &vHi);
+			if (tTmp.m_vVerts.empty())
+				continue;
+			if (!std::isfinite(vLo.x) || !std::isfinite(vLo.y) || !std::isfinite(vLo.z)
+				|| !std::isfinite(vHi.x) || !std::isfinite(vHi.y) || !std::isfinite(vHi.z))
+				continue;
+			if (vHi.x > vLo.x + 0.05f && vHi.y > vLo.y + 0.05f && vHi.z > vLo.z + 0.05f)
+				ob.m_vLocalSubBounds.push_back({ vLo, vHi });
+		}
+	}
+}
+
 void CNavEngineV2::CollectAnchors(const std::string& sEntities, bool bIncludeLive)
 {
 	m_vAnchors.clear();
@@ -441,6 +496,7 @@ void CNavEngineV2::CollectAnchors(const std::string& sEntities, bool bIncludeLiv
 	if (!sEntities.empty())
 		ParseEntityAnchors(sEntities);
 	ParseMapEvents(sEntities);
+	PopulateScriptObstacleSubBounds();
 	g_vStaticDynamicProps.clear();
 	if (!sEntities.empty())
 	{

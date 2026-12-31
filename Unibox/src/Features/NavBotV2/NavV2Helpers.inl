@@ -669,7 +669,7 @@ namespace
 	constexpr float kMaxDrop = 520.f;
 	constexpr float kLinkRunSpeed = 300.f;
 	constexpr float kSpatialCell = 128.f;
-	constexpr uint32_t kCacheVersion = 76;
+	constexpr uint32_t kCacheVersion = 77;
 	constexpr size_t kMaxLinks = 24000;
 
 	// Recast only checks ceiling clearance in each column centre, while the TF2
