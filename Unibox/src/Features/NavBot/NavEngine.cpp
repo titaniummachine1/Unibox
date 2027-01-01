@@ -444,14 +444,10 @@ static void RefreshCrumbTransition(Crumb_t& c, CTFPlayer* pLocal)
 	if (!c.m_bRequiresJump)
 		return;
 
-	// Distance travelled before the front of the hull reaches the landing lip.
-	const float rise = c.m_flJumpHeight > TFGame::JUMP_APEX
-		? std::max(0.f, c.m_flJumpHeight - TFGame::DUCK_LIFT) : c.m_flJumpHeight;
-	const float disc = TFGame::JUMP_SPEED * TFGame::JUMP_SPEED - 2.f * TFGame::GRAVITY * rise;
-	const float time = (TFGame::JUMP_SPEED - std::sqrt(std::max(0.f, disc))) / TFGame::GRAVITY;
-	const float speed = pLocal->m_flMaxspeed();
-	c.m_flJumpLead = TFGame::HULL_HALF_WIDTH + std::clamp(speed > 0.f ? speed : 300.f, 200.f, 520.f) * time
-		+ TFGame::TAKEOFF_EARLY_MARGIN;
+	// Seed planned lead from the takeoff geometry; FollowCrumbs recomputes it
+	// every tick from live origin and velocity toward the landing.
+	const Vector vSpeed = pLocal->m_vecVelocity();
+	c.m_flJumpLead = NavSteering::JumpLead(c.m_vPos, c.m_vLanding, vSpeed);
 }
 
 bool CNavEngine::NavTo(const Vector& vDestination, PriorityListEnum::PriorityListEnum ePriority, bool bShouldRepath, bool bIgnoreTraces)
@@ -556,9 +552,10 @@ bool CNavEngine::NavTo(const Vector& vDestination, PriorityListEnum::PriorityLis
 		{
 			const bool bHadActive = !m_vCrumbs.empty();
 			const uint64_t uRequestId = (++m_uNextRequestId == 0) ? ++m_uNextRequestId : m_uNextRequestId;
+			const char* sV2Fail = "V2 path worker unavailable";
 			if (!F::NavEngineV2.SubmitPath(uRequestId, m_uWorldGeneration, vStart, vDestination,
-				static_cast<int>(ePriority), bShouldRepath, bIgnoreTraces))
-				return Fail("V2 path worker unavailable");
+				static_cast<int>(ePriority), bShouldRepath, bIgnoreTraces, &sV2Fail))
+				return Fail(sV2Fail);
 			m_bHadActivePathBeforePending = bHadActive;
 			m_ePriorityBeforePending = m_eCurrentPriority;
 			m_bRepathBeforePending = m_bRepathOnFail;
@@ -3348,6 +3345,7 @@ void CNavEngine::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 		{
 			m_bRepathRequested = m_sLastFailureReason == "Path worker unavailable"
 				|| m_sLastFailureReason == "V2 path worker unavailable"
+				|| m_sLastFailureReason == "Updating door graph"
 				|| m_sLastFailureReason == "Not ready"
 				|| m_sLastFailureReason == "Warping/Doubletapping";
 			if (m_bRepathRequested)
@@ -4020,18 +4018,23 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 			}
 		}
 
-		if (bJumpCrumb && !tActive.m_vLanding.IsZero()
-			&& (vLocalOrigin.DistTo2D(tActive.m_vPos) <= kJumpReachRadius
-				|| (tActive.m_flJumpLead > 0.f && vLocalOrigin.DistTo2D(tActive.m_vLanding) <= tActive.m_flJumpLead)))
+		if (bJumpCrumb && !tActive.m_vLanding.IsZero())
 		{
-			Vector vToLanding = tActive.m_vLanding - vLocalOrigin;
-			vToLanding.z = 0.f;
-			if (vToLanding.LengthSqr() > 1.f)
+			const bool bSwitchToLanding = tActive.m_flJumpLead > 0.f
+				? (vLocalOrigin.DistTo2D(tActive.m_vPos) <= 12.f
+					|| vLocalOrigin.DistTo2D(tActive.m_vLanding) <= NavSteering::JumpLead(vLocalOrigin, tActive.m_vLanding, vLocalVelocity))
+				: (vLocalOrigin.DistTo2D(tActive.m_vPos) <= kJumpReachRadius);
+			if (bSwitchToLanding)
 			{
-				m_vCurrentPathDir = vToLanding.Normalized();
-				vMoveTarget = { tActive.m_vLanding.x, tActive.m_vLanding.y, vLocalOrigin.z };
-				vTargetVelocity = {}; // The takeoff point no longer owns this target.
-				vLookTarget = vMoveTarget;
+				Vector vToLanding = tActive.m_vLanding - vLocalOrigin;
+				vToLanding.z = 0.f;
+				if (vToLanding.LengthSqr() > 1.f)
+				{
+					m_vCurrentPathDir = vToLanding.Normalized();
+					vMoveTarget = { tActive.m_vLanding.x, tActive.m_vLanding.y, vLocalOrigin.z };
+					vTargetVelocity = {}; // The takeoff point no longer owns this target.
+					vLookTarget = vMoveTarget;
+				}
 			}
 		}
 
@@ -4129,18 +4132,32 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	}
 
 	bool bJumpAhead = false;
-	if (m_tCurrentCrumb.m_bRequiresJump && m_tCurrentCrumb.m_flJumpLead > 0.f && !m_tCurrentCrumb.m_vLanding.IsZero())
+	bool bAtJumpTakeoff = false;
+	if (m_tCurrentCrumb.m_bRequiresJump)
 	{
-		Vector vJumpDir = m_tCurrentCrumb.m_vLanding - vLocalOrigin;
-		vJumpDir.z = 0.f;
-		const float flJumpDirLen = vJumpDir.Length();
-		bJumpAhead = flJumpDirLen > 1.f
-			&& vLocalOrigin.DistTo2D(m_tCurrentCrumb.m_vLanding) <= m_tCurrentCrumb.m_flJumpLead
-			&& m_vCurrentPathDir.Dot(vJumpDir / flJumpDirLen) >= 0.5f;
+		const float flDistTakeoff = vLocalOrigin.DistTo2D(m_tCurrentCrumb.m_vPos);
+		if (m_tCurrentCrumb.m_flJumpLead > 0.f && !m_tCurrentCrumb.m_vLanding.IsZero())
+		{
+			const float flLiveLead = NavSteering::JumpLead(vLocalOrigin, m_tCurrentCrumb.m_vLanding, vLocalVelocity);
+			Vector vJumpDir = m_tCurrentCrumb.m_vLanding - vLocalOrigin;
+			vJumpDir.z = 0.f;
+			const float flJumpDirLen = vJumpDir.Length();
+			bJumpAhead = flJumpDirLen > 1.f
+				&& flJumpDirLen <= flLiveLead
+				&& m_vCurrentPathDir.Dot(vJumpDir / flJumpDirLen) >= 0.5f;
+			// At the takeoff anchor while slow, keep accelerating toward the lip
+			// until live ballistic lead covers the landing (or we reach the wall).
+			bAtJumpTakeoff = flDistTakeoff <= kJumpReachRadius
+				&& (flJumpDirLen <= flLiveLead || flDistTakeoff <= 12.f);
+		}
+		else
+		{
+			bAtJumpTakeoff = flDistTakeoff <= kJumpReachRadius;
+		}
 	}
 	if (m_tCurrentCrumb.m_bRequiresJump && pLocal->OnSolid()
 		&& NavRuntime::CanIssueNavJump(pWeapon, pCmd) && NavRuntime::CanUseNavJump(pLocal, pWeapon)
-		&& (vLocalOrigin.DistTo2D(m_tCurrentCrumb.m_vPos) <= kJumpReachRadius || bJumpAhead))
+		&& (bAtJumpTakeoff || bJumpAhead))
 	{
 		if (!m_iJumpStartTick)
 			m_iJumpStartTick = iNow;

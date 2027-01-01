@@ -1,6 +1,7 @@
 #pragma once
 #include <cfloat>
 #include "../../SDK/Definitions/Types.h"
+#include "TFConstants.h"
 #include <algorithm>
 #include <cmath>
 #include <boost/math/tools/quartic_roots.hpp>
@@ -35,6 +36,26 @@ namespace NavSteering
 			return 0.f;
 		const float wish = std::min(maxWish, speed / factor);
 		return wish * accel >= 100.f * friction ? wish : 0.f;
+	}
+
+	// Closed-form ballistic takeoff lead distance from the landing lip.
+	// Uses live horizontal velocity projected toward the landing (never maxspeed)
+	// so the rising edge clears the obstacle height before the front hull face
+	// touches the lip. Clamps the early margin to the pre-apex half-window so
+	// contact always falls in [t_up, t_apex] even at slow speeds or near max reach.
+	inline float JumpLead(const Vector& origin, const Vector& landing, const Vector& velocity)
+	{
+		const float riseRaw = std::max(0.f, landing.z - origin.z);
+		const float rise = riseRaw > TFGame::JUMP_APEX
+			? std::max(0.f, riseRaw - TFGame::DUCK_LIFT) : riseRaw;
+		const float disc = TFGame::JUMP_SPEED * TFGame::JUMP_SPEED - 2.f * TFGame::GRAVITY * rise;
+		const float halfWindow = std::sqrt(std::max(0.f, disc)) / TFGame::GRAVITY;
+		const float time = TFGame::JUMP_SPEED / TFGame::GRAVITY - halfWindow;
+		const Vector dir = (landing - origin).To2D();
+		const float len = dir.Length2D();
+		const float speedToward = len > 1.f ? std::max(0.f, velocity.To2D().Dot(dir / len)) : 0.f;
+		const float margin = std::min(TFGame::TAKEOFF_EARLY_MARGIN, speedToward * halfWindow);
+		return TFGame::HULL_HALF_WIDTH + speedToward * time + margin;
 	}
 
 	// Only two consecutive samples of the same local point describe its motion.

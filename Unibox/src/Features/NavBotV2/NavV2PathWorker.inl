@@ -346,10 +346,25 @@ void CNavEngineV2::StopPathWorker()
 }
 
 bool CNavEngineV2::SubmitPath(uint64_t uRequestId, uint64_t uWorldGeneration, const Vector& vStart, const Vector& vGoal,
-	int iPriority, bool bRepathOnFail, bool bIgnoreTraces)
+	int iPriority, bool bRepathOnFail, bool bIgnoreTraces, const char** ppFailReason)
 {
-	if (!DoorTopologyUsable() || HasActiveAttachedPads())
+	if (ppFailReason)
+		*ppFailReason = "V2 path worker unavailable";
+	if (!DoorTopologyRevisionCurrent())
+	{
+		if (ppFailReason) *ppFailReason = "Updating door graph";
 		return false;
+	}
+	if (!DoorTopologyUsable())
+	{
+		if (ppFailReason) *ppFailReason = "Door registry mismatch";
+		return false;
+	}
+	if (HasActiveAttachedPads())
+	{
+		if (ppFailReason) *ppFailReason = "Attached pad active";
+		return false;
+	}
 	if (!m_pPathWorker)
 		m_pPathWorker = std::make_unique<V2PathWorker_t>();
 	V2PathWorker_t::Request_t tReq;

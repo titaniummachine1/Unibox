@@ -679,7 +679,7 @@ public:
 	};
 	bool HasActiveAttachedPads() const;
 	bool SubmitPath(uint64_t uRequestId, uint64_t uWorldGeneration, const Vector& vStart, const Vector& vGoal,
-		int iPriority, bool bRepathOnFail, bool bIgnoreTraces);
+		int iPriority, bool bRepathOnFail, bool bIgnoreTraces, const char** ppFailReason = nullptr);
 	bool PollPath(V2PathResult_t& outResult);
 	void CancelPathQueries();
 	struct V2ReachResult_t
