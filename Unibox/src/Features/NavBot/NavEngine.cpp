@@ -861,9 +861,10 @@ void CNavEngine::PollPathWorker(CTFPlayer* pLocal)
 			}
 			if (tRes.m_uRevision != F::NavEngineV2.Revision())
 			{
-				RestoreV2Pending();
+				ClearPathState();
 				m_bHadActivePathBeforePending = false;
 				m_vLastDestination = tRes.m_vDestination;
+				s_tDestinationTicks.m_iLastUpdateTick = 0;
 				m_eCurrentPriority = static_cast<PriorityListEnum::PriorityListEnum>(tRes.m_iPriority);
 				m_bRepathOnFail = tRes.m_bRepathOnFail;
 				m_bIgnoreTraces = tRes.m_bIgnoreTraces;
@@ -3729,6 +3730,22 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 	{
 		FollowWithoutCrumbs(pLocal, pWeapon, pCmd);
 		return;
+	}
+
+	// Do not keep walking a stale V2 route while a replacement path for a
+	// different job/priority or distant destination is still running on the
+	// background worker. Refreshing the same nearby moving target keeps moving.
+	if (Vars::Misc::Movement::NavEngineV2::Enabled.Value && m_uPendingRequestId != 0)
+	{
+		const bool bPriorityChanged = m_ePendingPriority != m_eCurrentPriority;
+		const bool bDestinationJumped = !m_bHadActivePathBeforePending
+			|| m_vPendingDestination.DistToSqr(m_vLastDestination) > 256.f * 256.f;
+		if (bPriorityChanged || bDestinationJumped)
+		{
+			UpdateLandingCrouch(pLocal, pCmd);
+			DoLookAtPath(pLocal, pCmd, {}, false);
+			return;
+		}
 	}
 
 	const Vector vLocalOrigin = pLocal->GetAbsOrigin();
