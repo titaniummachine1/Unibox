@@ -210,7 +210,6 @@
     <ClCompile Include="include\Recast\Source\RecastAssert.cpp" />
     <ClCompile Include="include\Recast\Source\RecastContour.cpp" />
     <ClCompile Include="include\Recast\Source\RecastFilter.cpp" />
-    <ClCompile Include="include\Recast\Source\RecastLayers.cpp" />
     <ClCompile Include="include\Recast\Source\RecastMesh.cpp" />
     <ClCompile Include="include\Recast\Source\RecastMeshDetail.cpp" />
     <ClCompile Include="include\Recast\Source\RecastRasterization.cpp" />
