@@ -391,10 +391,8 @@ namespace
 	// space a standing/crouching hull needs above this floor (wall, too-high step,
 	// low ceiling). Open-air drop-offs return false so narrow ramps/catwalks are
 	// not eroded away from their open sides.
-	bool NavV2NeighborBlocked(const rcCompactHeightfield& chf, const rcHeightfield& hf, int x, int z, const rcCompactSpan& span, int dir)
+	bool NavV2CellBlocked(const rcCompactHeightfield& chf, const rcHeightfield& hf, int nx, int nz, const rcCompactSpan& span)
 	{
-		const int nx = x + rcGetDirOffsetX(dir);
-		const int nz = z + rcGetDirOffsetY(dir);
 		if (nx < 0 || nz < 0 || nx >= hf.width || nz >= hf.height)
 			return true;
 		const int iLo = int(span.y) + chf.walkableClimb;
@@ -407,10 +405,15 @@ namespace
 		return false;
 	}
 
-	// Wall-only erosion: full agent-radius clearance from solid walls/ceilings,
-	// zero erosion from open drop edges. Replaces rcErodeWalkableArea, which
-	// treated open ramp sides exactly like walls and pinched narrow TF2 ramps
-	// and doorways shut.
+	bool NavV2NeighborBlocked(const rcCompactHeightfield& chf, const rcHeightfield& hf, int x, int z, const rcCompactSpan& span, int dir)
+	{
+		return NavV2CellBlocked(chf, hf, x + rcGetDirOffsetX(dir), z + rcGetDirOffsetY(dir), span);
+	}
+
+	// Exact square AABB Minkowski wall erosion (Chebyshev / L-infinity metric):
+	// cardinal and diagonal steps both cost 1 cell so convex corners erode the
+	// full [-25,+25] square hull (24 hu player half-width + 1 hu padding)
+	// instead of an inscribed circle. Open drop edges remain untouched.
 	void NavV2ErodeWalls(rcCompactHeightfield& chf, const rcHeightfield& hf, int iRadius)
 	{
 		const int w = chf.width;
@@ -446,19 +449,29 @@ namespace
 						if (nIdx < 0 || nIdx >= chf.spanCount || chf.areas[nIdx] == RC_NULL_AREA)
 							bWallBoundary = true;
 					}
+					if (!bWallBoundary)
+					{
+						static constexpr int kDiagDX[4] = { -1, 1, 1, -1 };
+						static constexpr int kDiagDZ[4] = { -1, -1, 1, 1 };
+						for (int d = 0; d < 4 && !bWallBoundary; ++d)
+						{
+							if (NavV2CellBlocked(chf, hf, x + kDiagDX[d], z + kDiagDZ[d], span))
+								bWallBoundary = true;
+						}
+					}
 					if (bWallBoundary)
 						dist[size_t(i)] = 0;
 				}
 			}
 		}
 
-		auto relax = [&](int i, int ai, unsigned char uAdd)
+		auto relax = [&](int i, int ai)
 		{
-			const int v = std::min(255, int(dist[size_t(ai)]) + int(uAdd));
+			const int v = std::min(255, int(dist[size_t(ai)]) + 1);
 			if (v < int(dist[size_t(i)]))
 				dist[size_t(i)] = (unsigned char)v;
 		};
-		// Chamfer distance transform (same metric as rcErodeWalkableArea: 2 cardinal, 3 diagonal).
+		// 2-pass Chebyshev (L-infinity) distance transform over 8-connected walkable spans.
 		for (int z = 0; z < h; ++z)
 		{
 			for (int x = 0; x < w; ++x)
@@ -472,11 +485,11 @@ namespace
 						const int ax = x + rcGetDirOffsetX(0), az = z + rcGetDirOffsetY(0);
 						const int ai = int(chf.cells[ax + az * stride].index) + rcGetCon(span, 0);
 						const rcCompactSpan& aSpan = chf.spans[ai];
-						relax(i, ai, 2);
+						relax(i, ai);
 						if (rcGetCon(aSpan, 3) != RC_NOT_CONNECTED)
 						{
 							const int bx = ax + rcGetDirOffsetX(3), bz = az + rcGetDirOffsetY(3);
-							relax(i, int(chf.cells[bx + bz * stride].index) + rcGetCon(aSpan, 3), 3);
+							relax(i, int(chf.cells[bx + bz * stride].index) + rcGetCon(aSpan, 3));
 						}
 					}
 					if (rcGetCon(span, 3) != RC_NOT_CONNECTED)
@@ -484,11 +497,11 @@ namespace
 						const int ax = x + rcGetDirOffsetX(3), az = z + rcGetDirOffsetY(3);
 						const int ai = int(chf.cells[ax + az * stride].index) + rcGetCon(span, 3);
 						const rcCompactSpan& aSpan = chf.spans[ai];
-						relax(i, ai, 2);
+						relax(i, ai);
 						if (rcGetCon(aSpan, 2) != RC_NOT_CONNECTED)
 						{
 							const int bx = ax + rcGetDirOffsetX(2), bz = az + rcGetDirOffsetY(2);
-							relax(i, int(chf.cells[bx + bz * stride].index) + rcGetCon(aSpan, 2), 3);
+							relax(i, int(chf.cells[bx + bz * stride].index) + rcGetCon(aSpan, 2));
 						}
 					}
 				}
@@ -507,11 +520,11 @@ namespace
 						const int ax = x + rcGetDirOffsetX(2), az = z + rcGetDirOffsetY(2);
 						const int ai = int(chf.cells[ax + az * stride].index) + rcGetCon(span, 2);
 						const rcCompactSpan& aSpan = chf.spans[ai];
-						relax(i, ai, 2);
+						relax(i, ai);
 						if (rcGetCon(aSpan, 1) != RC_NOT_CONNECTED)
 						{
 							const int bx = ax + rcGetDirOffsetX(1), bz = az + rcGetDirOffsetY(1);
-							relax(i, int(chf.cells[bx + bz * stride].index) + rcGetCon(aSpan, 1), 3);
+							relax(i, int(chf.cells[bx + bz * stride].index) + rcGetCon(aSpan, 1));
 						}
 					}
 					if (rcGetCon(span, 1) != RC_NOT_CONNECTED)
@@ -519,17 +532,17 @@ namespace
 						const int ax = x + rcGetDirOffsetX(1), az = z + rcGetDirOffsetY(1);
 						const int ai = int(chf.cells[ax + az * stride].index) + rcGetCon(span, 1);
 						const rcCompactSpan& aSpan = chf.spans[ai];
-						relax(i, ai, 2);
+						relax(i, ai);
 						if (rcGetCon(aSpan, 0) != RC_NOT_CONNECTED)
 						{
 							const int bx = ax + rcGetDirOffsetX(0), bz = az + rcGetDirOffsetY(0);
-							relax(i, int(chf.cells[bx + bz * stride].index) + rcGetCon(aSpan, 0), 3);
+							relax(i, int(chf.cells[bx + bz * stride].index) + rcGetCon(aSpan, 0));
 						}
 					}
 				}
 			}
 		}
-		const unsigned char uMinDist = (unsigned char)(iRadius * 2);
+		const unsigned char uMinDist = (unsigned char)std::max(0, iRadius);
 		for (int i = 0; i < chf.spanCount; ++i)
 		{
 			if (dist[size_t(i)] < uMinDist)
@@ -647,16 +660,16 @@ namespace
 
 	constexpr unsigned char kRawAreaSlope = 62; // input triangle slope > 12 deg (below RC_WALKABLE_AREA=63)
 
-	constexpr float kCellSize = 6.f;           // hu per voxel (x/z): finer => keeps 64hu doors/ramps after erosion
+	constexpr float kCellSize = 5.f;           // hu per voxel (x/z): 5*5 = 25 hu exact (24 hu hull + 1 hu pad)
 	constexpr float kCellHeight = 2.f;         // hu per voxel (y): resolves 18hu TF2 stairs
-	constexpr int kTileVoxels = 80;            // 80x80 voxel tiles = 480 hu
+	constexpr int kTileVoxels = 96;            // 96x96 voxel tiles = 480 hu
 	constexpr float kTileWorld = kCellSize * kTileVoxels; // 480 hu
-	constexpr int kWalkRadius = 4;             // 24 hu erosion radius = TF2 hull half-width
+	constexpr int kWalkRadius = 5;             // 25 hu exact square AABB Minkowski erosion (24 + 1)
 	constexpr uint8_t kRenderJump = 4, kRenderDuckJump = 5, kRenderDrop = 6, kRenderCutGhost = 7;
 	constexpr int kWalkHeight = 31;            // 62 hu crouch clearance
 	constexpr int kStandClearanceCells = 41;   // 82 hu standing clearance
-	constexpr int kBorder = kWalkRadius + 3;   // 7 voxel overlap
-	constexpr int kField = kTileVoxels + kBorder * 2; // 94
+	constexpr int kBorder = kWalkRadius + 3;   // 8 voxel overlap (40 hu)
+	constexpr int kField = kTileVoxels + kBorder * 2; // 112
 	constexpr float kWalkableSlope = 45.5f;    // TF2 stands only when normal.z >= 0.7 (~45.57 deg)
 	constexpr int kMaxEdgeLen = kTileVoxels;
 	constexpr float kMaxSimplificationError = 1.3f;
