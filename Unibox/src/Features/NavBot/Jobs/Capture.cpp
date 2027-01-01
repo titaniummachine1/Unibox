@@ -770,11 +770,16 @@ bool CNavBotCapture::GetControlPointGoal(const Vector vLocalOrigin, int iOurTeam
 	else
 		ReleaseCaptureSpotClaim();
 
-	if (vLocalOrigin.DistTo(vAdjustedPos) <= 150.0f)
+	if (vLocalOrigin.DistTo(vAdjustedPos) <= 150.0f
+		&& std::fabs(vAdjustedPos.z - vLocalOrigin.z) <= 48.0f)
 		vAdjustedPos.z = vLocalOrigin.z;
 
+	const bool bVerticallyReached = pCaptureTrigger
+		? IsInsideCaptureTrigger(pCaptureTrigger, vLocalOrigin)
+		: std::fabs(vAdjustedPos.z - vLocalOrigin.z) <= 72.0f;
 	constexpr float flArrivedDistSq = 45.0f * 45.0f;
-	if (Vector2D(vAdjustedPos.x - vLocalOrigin.x, vAdjustedPos.y - vLocalOrigin.y).LengthSqr() <= flArrivedDistSq)
+	if (bVerticallyReached
+		&& Vector2D(vAdjustedPos.x - vLocalOrigin.x, vAdjustedPos.y - vLocalOrigin.y).LengthSqr() <= flArrivedDistSq)
 	{
 		std::pair<int, Vector> tVerify;
 		if (!F::CPController.GetClosestControlPointInfo(vLocalOrigin, iOurTeam, tVerify) || tVerify.first != iControlPointIdx)
@@ -818,7 +823,8 @@ bool CNavBotCapture::GetStagedPointGoal(CTFPlayer* pLocal, int iOurTeam, Vector&
 	}
 	vStage = ObjectiveUtils::AdjustPosToNav(vStage);
 
-	if (vLocalOrigin.DistTo2D(vStage) <= 120.f)
+	if (vLocalOrigin.DistTo2D(vStage) <= 120.f
+		&& std::fabs(vStage.z - vLocalOrigin.z) <= 96.f)
 	{
 		m_bOverwriteCapture = true;
 		m_bWalkTo = false;

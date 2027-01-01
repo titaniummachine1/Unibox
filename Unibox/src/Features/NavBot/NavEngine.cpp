@@ -153,13 +153,33 @@ static Vector AccurateWalkDirection(CTFPlayer* pLocal, const Vector& vDelta, flo
 {
 	const float flDt = I::GlobalVars->interval_per_tick;
 	const float flSurface = pLocal->m_surfaceFriction();
+	const bool bNoClip = pLocal->m_MoveType() == MOVETYPE_NOCLIP;
+	const bool bWater = !bNoClip && pLocal->m_nWaterLevel() >= 2;
 	const float flWish = std::min(450.f * flScale, pLocal->m_flMaxspeed());
-	if (flWish <= 0.f || flSurface <= 0.f || flDt <= 0.f)
-		return vDelta.Normalized2D();
+	if (flDt <= 0.f || (!bNoClip && (flWish <= 0.f || flSurface <= 0.f)))
+		return (bNoClip || bWater) ? vDelta.Normalized() : vDelta.Normalized2D();
 	const Vector vVelocity = pLocal->m_vecVelocity();
+	if (bNoClip)
+	{
+		static auto sv_noclipspeed = H::ConVars.FindVar("sv_noclipspeed");
+		static auto sv_noclipaccelerate = H::ConVars.FindVar("sv_noclipaccelerate");
+		static auto sv_friction = H::ConVars.FindVar("sv_friction");
+		static auto sv_stopspeed = H::ConVars.FindVar("sv_stopspeed");
+		static auto sv_maxspeed = H::ConVars.FindVar("sv_maxspeed");
+		const float flNoClipSpeed = sv_noclipspeed ? sv_noclipspeed->GetFloat() : 5.f;
+		const float flNoClipAccel = sv_noclipaccelerate ? sv_noclipaccelerate->GetFloat() : 5.f;
+		const float flFriction = sv_friction ? sv_friction->GetFloat() : 4.f;
+		const float flStopSpeed = sv_stopspeed ? sv_stopspeed->GetFloat() : 100.f;
+		const float flMaxSpeed = std::max(sv_maxspeed ? sv_maxspeed->GetFloat() : 320.f, pLocal->m_flMaxspeed());
+		const float flNoClipWish = std::min(450.f * flScale, flMaxSpeed) * flNoClipSpeed;
+		if (!(flNoClipWish > 0.f))
+			return vDelta.Normalized();
+		const Vector vDrift = NavSteering::FrictionVelocity3D(vVelocity, flFriction, flStopSpeed, flDt);
+		return NavSteering::Align3D(vDelta, vDrift, flNoClipAccel * flNoClipWish * flDt, flNoClipWish, -vTargetVelocity);
+	}
 	// Solve in the target frame without changing Source's player-relative speed cap.
 	const Vector vBase = pLocal->m_vecBaseVelocity() - vTargetVelocity;
-	if (pLocal->m_nWaterLevel() >= 2)
+	if (bWater)
 	{
 		// WaterMove limits gain by remaining swim speed, not by projection.
 		static auto sv_friction = H::ConVars.FindVar("sv_friction");
@@ -169,7 +189,7 @@ static Vector AccurateWalkDirection(CTFPlayer* pLocal, const Vector& vDelta, flo
 		const Vector vDrift = vVelocity * std::max(0.f, 1.f - flFriction * flSurface * flDt);
 		const float flSwim = flWish * 0.8f;
 		const float flGain = std::min(flAccel * flSwim * flDt * flSurface, flSwim - vDrift.Length());
-		return NavSteering::Align(vDelta, vDrift, flGain, FLT_MAX, vBase);
+		return NavSteering::Align3D(vDelta, vDrift, flGain, FLT_MAX, vBase);
 	}
 	if (bJump || !pLocal->IsOnGround())
 	{
@@ -3326,7 +3346,9 @@ void CNavEngine::Run(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCmd* pCmd)
 		const Vector destination = m_vLastDestination;
 		if (!NavTo(destination, m_eCurrentPriority, m_bRepathOnFail, m_bIgnoreTraces))
 		{
-			m_bRepathRequested = m_sLastFailureReason == "Path worker unavailable" || m_sLastFailureReason == "Not ready"
+			m_bRepathRequested = m_sLastFailureReason == "Path worker unavailable"
+				|| m_sLastFailureReason == "V2 path worker unavailable"
+				|| m_sLastFailureReason == "Not ready"
 				|| m_sLastFailureReason == "Warping/Doubletapping";
 			if (m_bRepathRequested)
 				m_iNextRepathTick = TICKCOUNT_TIMESTAMP(0.25f);
@@ -3929,7 +3951,8 @@ void CNavEngine::FollowCrumbs(CTFPlayer* pLocal, CTFWeaponBase* pWeapon, CUserCm
 		}
 
 		const bool bStopHere = bStopAtGoal && uRemaining == 1 && !tActive.m_iLinkType && !tActive.m_uPosHandle
-			&& !bDropCrumb && !bJumpCrumb && !(pCmd->buttons & IN_JUMP) && pLocal->m_nWaterLevel() < 2
+			&& !bDropCrumb && !bJumpCrumb && !(pCmd->buttons & IN_JUMP)
+			&& pLocal->m_nWaterLevel() < 2 && pLocal->m_MoveType() != MOVETYPE_NOCLIP
 			&& !pLocal->InCond(TF_COND_SHIELD_CHARGE) && pLocal->m_flMaxspeed() > 1.f
 			&& pLocal->m_vecBaseVelocity().Length2DSqr() < 1.f && HasGroundSupport(pLocal, 0);
 		if (!bDropCrumb && !bJumpCrumb && vLocalOrigin.DistToSqr(tActive.m_vPos) < kReachRadius * kReachRadius

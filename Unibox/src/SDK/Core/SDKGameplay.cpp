@@ -378,19 +378,55 @@ void SDK::FixMovement(CUserCmd* pCmd, const Vec3& vTargetAngle)
 Vec3 SDK::ComputeMove(const CUserCmd* pCmd, CTFPlayer* pLocal, const Vec3& vFrom, const Vec3& vTo)
 {
 	const Vec3 vDiff = vTo - vFrom;
+	const bool b3DMove = pLocal && (pLocal->m_nWaterLevel() >= 2 || pLocal->m_MoveType() == MOVETYPE_NOCLIP);
+	if (b3DMove)
+	{
+		const float flLen = vDiff.Length();
+		if (!(flLen > 0.f) || !std::isfinite(flLen))
+			return {};
+
+		const Vec3 vDir = vDiff / flLen;
+		Vec3 vFwd{}, vRight{};
+		Math::AngleVectors(pCmd->viewangles, &vFwd, &vRight, nullptr);
+
+		// Invert Source's WaterMove / FullNoClipMove wishvel = f*vFwd + s*vRight + (0,0,u)
+		// without dividing by cos(pitch) so steep view pitches never blow up.
+		const float flDet = vFwd.x * vRight.y - vFwd.y * vRight.x;
+		Vec3 vRaw{};
+		float flWishLen = 0.f;
+		if (std::fabs(flDet) > 1e-4f)
+		{
+			const float flSign = flDet < 0.f ? -1.f : 1.f;
+			const float flAbsDet = std::fabs(flDet);
+			vRaw.x = (vDir.x * vRight.y - vDir.y * vRight.x) * flSign;
+			vRaw.y = (vFwd.x * vDir.y - vFwd.y * vDir.x) * flSign;
+			vRaw.z = flAbsDet * vDir.z - vRaw.x * vFwd.z - vRaw.y * vRight.z;
+			flWishLen = flAbsDet;
+		}
+		else
+		{
+			vRaw.x = 0.f;
+			vRaw.y = vDir.x * vRight.x + vDir.y * vRight.y;
+			vRaw.z = vDir.z - vRaw.y * vRight.z;
+			flWishLen = std::sqrt(vRaw.y * vRaw.y + vRaw.z * vRaw.z);
+		}
+		const float flMaxComp = std::max(std::max(std::fabs(vRaw.x), std::fabs(vRaw.y)), std::fabs(vRaw.z));
+		if (!(flMaxComp > 1e-6f))
+			return {};
+		const float flGain = (flWishLen > 1e-6f)
+			? std::min(450.f / flWishLen, 450.f / flMaxComp)
+			: (450.f / flMaxComp);
+		return vRaw * flGain;
+	}
+
 	if (!vDiff.Length2D())
 		return {};
 
 	Vec3 vSilent = vDiff.To2D();
 	Vec3 vAngle = Math::VectorAngles(vSilent);
 	const float flYaw = Math::Deg2Rad(vAngle.y - pCmd->viewangles.y);
-	const float flPitch = Math::Deg2Rad(vAngle.x - pCmd->viewangles.x);
 
-	Vec3 vMove = { cos(flYaw) * 450.f, -sin(flYaw) * 450.f, -cos(flPitch) * 450.f };
-	if (!(I::EngineTrace->GetPointContents(pLocal->GetShootPos()) & CONTENTS_WATER)) // only apply upmove in water
-		vMove.z = pCmd->upmove;
-
-	return vMove;
+	return { cos(flYaw) * 450.f, -sin(flYaw) * 450.f, pCmd->upmove };
 }
 
 void SDK::WalkTo(CUserCmd* pCmd, CTFPlayer* pLocal, const Vec3& vFrom, const Vec3& vTo, float flScale)

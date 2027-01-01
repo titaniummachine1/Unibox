@@ -1797,10 +1797,20 @@ static bool IsDoorLeafPhysicallyClear(const Vector& closedCutMins, const Vector&
 		return false;
 	if (!(cmax.x > cmin.x && cmax.y > cmin.y && cmax.z > cmin.z))
 		return false;
-	constexpr float kExitEps = 2.f;
-	const bool bLeafExited = liveMax.x <= cmin.x + kExitEps || liveMin.x >= cmax.x - kExitEps
-		|| liveMax.y <= cmin.y + kExitEps || liveMin.y >= cmax.y - kExitEps
-		|| liveMax.z <= cmin.z + kExitEps || liveMin.z >= cmax.z - kExitEps;
+	static constexpr float kExitEps = 2.f;
+	auto fExitedAxis = [](float cLo, float cHi, float lLo, float lHi) -> bool
+	{
+		const float flExtent = cHi - cLo;
+		// Source pads brush OBBs by +/-1hu (+2hu total) and Valve doors often
+		// keep a 4-8hu lip when fully open. Allow up to 10.5hu residual overlap
+		// on travel axes (>= 32hu), while keeping thin slab axes strict so a
+		// stationary thin door never satisfies exit along its normal.
+		const float flEps = flExtent >= 32.f ? 10.5f : std::min(kExitEps, flExtent * 0.25f);
+		return lHi <= cLo + flEps || lLo >= cHi - flEps;
+	};
+	const bool bLeafExited = fExitedAxis(cmin.x, cmax.x, liveMin.x, liveMax.x)
+		|| fExitedAxis(cmin.y, cmax.y, liveMin.y, liveMax.y)
+		|| fExitedAxis(cmin.z, cmax.z, liveMin.z, liveMax.z);
 	const bool bStandGapUnder = (cmax.z - cmin.z) >= TFGame::HULL_HEIGHT
 		&& (liveMin.z - cmin.z) >= TFGame::HULL_HEIGHT;
 	const float flDx = cmax.x - cmin.x;
@@ -2187,14 +2197,14 @@ void CNavEngineV2::RevalidateScriptObstacle(ScriptObstacle_t& obstacle, int iObs
 		const bool bEventAllowed = (obstacle.m_iEventOpenMask & m_iFiredMapEventMask) != 0;
 		const bool bMovedOpen = obstacle.m_bHasCutClosed
 			&& IsDoorLeafPhysicallyClear(obstacle.m_tCutClosed.mins, obstacle.m_tCutClosed.maxs, wmin, wmax);
-		const bool bNewEventOpened = bEventAllowed && bMovedOpen && !bTeamBlocked
+		const bool bNewEventOpened = bEventAllowed && bMovedOpen && !bTeamBlocked && !obstacle.IsLocked()
 			&& (obstacle.m_bEventOpened || obstacle.m_uOpenDirections == 0);
 		if (obstacle.m_bEventOpened != bNewEventOpened)
 		{
 			obstacle.m_bEventOpened = bNewEventOpened;
 			m_doorPolicyDirty = true;
 		}
-		if (obstacle.m_bEventOpened && !bTeamBlocked)
+		if (obstacle.m_bEventOpened && !bTeamBlocked && !obstacle.IsLocked())
 			obstacle.m_bActiveCut = false;
 		else
 			ApplyDoorCutPolicy(obstacle);

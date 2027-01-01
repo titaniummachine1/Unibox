@@ -17,6 +17,15 @@ namespace NavSteering
 		return velocity * (std::max(0.f, speed - drop) / speed);
 	}
 
+	inline Vector FrictionVelocity3D(Vector velocity, float friction, float stopSpeed, float dt)
+	{
+		const float speed = velocity.Length();
+		if (speed < 0.1f)
+			return velocity;
+		const float drop = std::max(speed, stopSpeed) * friction * dt;
+		return velocity * (std::max(0.f, speed - drop) / speed);
+	}
+
 	// Invert the ground acceleration step for a stationary arrival. Below the
 	// low-speed assist threshold, coasting is safer than reversing direction.
 	inline float BrakeInput(float speed, float maxWish, float accel, float surface, float friction, float dt)
@@ -129,6 +138,42 @@ namespace NavSteering
 		if (best < 1.0 - 1e-7)
 			roots((w + v) * (w + v - dx), 2 * dy * (w + 2 * v), 6 * v * dx - 2 * v * v + 2 * w * w,
 				2 * dy * (w - 2 * v), (w - v) * (w - v + dx)); // cross(q, dq/dtheta) = 0
+		return wish;
+	}
+
+	// 3D equivalent of Align for WaterMove and FullNoClipMove. The target ray
+	// and 3D drift span a 2D plane, so solving in that orthonormal basis yields
+	// the exact 3D unit wish direction.
+	inline Vector Align3D(const Vector& delta, const Vector& velocity, float gain, float cap, const Vector& base = {})
+	{
+		const float length = delta.Length();
+		if (!(length > 0.f) || !std::isfinite(length))
+			return {};
+		const Vector forward = delta / length;
+		const Vector drift = velocity + base;
+		const float x = drift.Dot(forward);
+		const Vector lateral = drift - forward * x;
+		const float y = lateral.Length();
+		Vector side;
+		if (y > 1e-6f)
+			side = lateral / y;
+		else if (std::fabs(forward.z) < 0.9f)
+			side = Vector(-forward.y, forward.x, 0.f).Normalized();
+		else
+			side = Vector(0.f, -forward.z, forward.y).Normalized();
+
+		Vector u2;
+		if (cap >= FLT_MAX * 0.5f)
+			u2 = Align({ 1.f, 0.f, 0.f }, { x, y, 0.f }, gain, FLT_MAX);
+		else
+		{
+			const float vx = velocity.Dot(forward);
+			const float vy = velocity.Dot(side);
+			u2 = Align({ 1.f, 0.f, 0.f }, { vx, vy, 0.f }, gain, cap, { x - vx, y - vy, 0.f });
+		}
+		const Vector wish = forward * u2.x + side * u2.y;
+		if (!std::isfinite(wish.x) || !std::isfinite(wish.y) || !std::isfinite(wish.z))
+			return forward;
 		return wish;
 	}
 }
